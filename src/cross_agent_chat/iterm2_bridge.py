@@ -19,6 +19,7 @@ from cross_agent_chat.core import (
     Registry,
     Route,
     atomic_json,
+    process_facts,
     require_private_file,
     session_key,
     state_lock,
@@ -143,6 +144,9 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
     if not 0 <= y < screen.number_of_lines:
         return False
     line = screen.line(y).string
+    if provider == "agy":
+        # iTerm2 represents an unoccupied terminal cell with NUL. Keep its column.
+        line = line.replace("\x00", " ")
     glyphs = {"agy": ">", "claude": "❯", "codex": "›", "devin": "❯>"}.get(provider, "")  # noqa: RUF001
     stripped = line.lstrip(" ")
     if not stripped or stripped[0] not in glyphs:
@@ -156,9 +160,13 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
             return False
         # Require the input box, not an identically prefixed line in model output.
         for i in (y - 1, y + 1):
-            if re.fullmatch(r"─{5,}", screen.line(i).string.strip()) is None:
+            if re.fullmatch(r"─{5,}", screen.line(i).string.strip(" \x00")) is None:
                 return False
-        return tail in {"", "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"}
+        return tail in {
+            "",
+            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+        }
     if tail or y + 1 >= screen.number_of_lines:
         return False
     # A multi-line draft can have its cursor on an empty first line. Only
@@ -193,6 +201,32 @@ def _foreground(pid: int, tty: object) -> bool:
     )
 
 
+def _foreground_job(route: Route, job: object, tty: object) -> bool:
+    from cross_agent_chat.runtime import _hook_invoker_binary
+
+    pid = route.client.pid if route.client is not None else route.pid
+    if not _foreground(pid, tty):
+        return False
+    if str(job) == str(pid):
+        return True
+    # iTerm2 can report the system sleep inhibitor instead of the TUI. It is
+    # input-transparent only in the provider's own foreground job.
+    if re.fullmatch(r"[1-9][0-9]{0,8}", str(job)) is None:
+        return False
+    helper_pid = int(str(job))
+    with suppress(OSError):
+        if os.getpgid(helper_pid) != os.getpgid(pid):
+            return False
+        if _hook_invoker_binary(helper_pid) != Path("/usr/bin/caffeinate"):
+            return False
+        facts = process_facts(helper_pid)
+        return facts is not None and (
+            facts.ppid == pid
+            or (route.client is not None and facts.ppid == route.client.launcher_pid)
+        )
+    return False
+
+
 async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, ident: str) -> bool:
     from cross_agent_chat.runtime import _route_current
 
@@ -206,16 +240,19 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
     async with api.Transaction(connection):
         # Only the process of this exact generation may own input. A shell
         # prompt, a child command, an SSH client, and another pane all fail closed.
-        input_pid = route.client.pid if route.client is not None else route.pid
-        if str(await session.async_get_variable("jobPid")) != str(input_pid):
-            return False
+        job = await session.async_get_variable("jobPid")
+        tty = await session.async_get_variable("tty")
         if op == "register":
             title = await session.async_get_variable("name")
             if not isinstance(title, str) or not title:
                 return False
             with state_lock(root, "routes"):
                 epoch = _enabled(root)
-                if not _route_current(root, route) or not epoch:
+                if (
+                    not epoch
+                    or not _route_current(root, route)
+                    or not _foreground_job(route, job, tty)
+                ):
                     return False
                 existing = _pane(root, route)
                 if existing and existing.get("iterm_session_id") != ident:
@@ -236,7 +273,6 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
             return False
         if not _empty_prompt(route.provider, await session.async_get_screen_contents()):
             return False
-        tty = await session.async_get_variable("tty")
         inbox = Inbox(root, route)
         # Inbox writers use atomic replace and the routes lock. A changed inode
         # between peek and claiming the cue invalidates this snapshot.
@@ -252,7 +288,7 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
                 or pane.get("iterm_session_id") != ident
                 or pane.get("parked") is not True
                 or messages[0]["event_id"] == pane.get("wake_event")
-                or not _foreground(input_pid, tty)
+                or not _foreground_job(route, job, tty)
             ):
                 return False
             # Claim before the first possible input byte. A lost API reply must

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import plistlib
+import pwd
 import re
 import shlex
 import shutil
@@ -1571,16 +1572,22 @@ def register(
     session_id = valid_session_id(provider, cast(str, raw["session_id"]))
     root = state_root(state_root_value)
     alias = alias if alias is not None else (os.environ.get("CAC_ALIAS") or None)
-    if alias and provider == "claude" and (claude_runtime.child_session() or raw.get("agent_id")):
-        # A hidden child's SessionStart must never steal an inherited mailbox.
-        try:
-            exact_agent(session_id, cast(str, raw["cwd"]))
-        except ClaudeAgentUnlisted:
-            alias = None
     if (provider == "codex" and _codex_child(raw)) or (
         provider == "claude" and raw.get("agent_id")
     ):
         return None
+    if provider == "claude":
+        # A top-level Claude hook can carry the same marker as a nested CLI.
+        # A registered strict ancestor establishes the nesting, even when the
+        # native inventory also lists the short-lived child as addressable.
+        marked = claude_runtime.child_session()
+        if any(marked or r.session_id != session_id for r in _ancestor_routes(root, provider, pid)):
+            return None
+        if alias and marked:
+            try:
+                exact_agent(session_id, cast(str, raw["cwd"]))
+            except ClaudeAgentUnlisted:
+                return None
     shared_hook = False
     if provider == "codex":
         # Standalone sessions may outlive a stale daemon socket.
@@ -7459,55 +7466,78 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
     )
 
 
+def _ancestor_routes(
+    root: Path, provider: str, pid: int, session_id: str | None = None
+) -> Iterator[Route]:
+    routes = [
+        r
+        for r in Registry(root).routes()
+        if r.provider == provider and (session_id is None or r.session_id == session_id)
+    ]
+    if not routes:
+        return
+    for _ in range(32):
+        try:
+            facts = process_facts(pid)
+        except OSError:
+            return
+        if facts is None or facts.ppid <= 1 or facts.ppid == pid:
+            return
+        pid = facts.ppid
+        matches = [r for r in routes if r.pid == pid and _route_current(root, r)]
+        if len(matches) > 1:
+            raise ChatError("addressable parent is ambiguous")
+        yield from matches
+
+
+def _installed_native_claude_caller(pid: int) -> bool:
+    # A native child may start its MCP server without the child marker. Use
+    # the account's installed executable, independent of caller-supplied env.
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        installed = (home / ".local/bin/claude").resolve(strict=True)
+        if installed.parent != (home / ".local/share/claude/versions").resolve(strict=True):
+            return False
+        if _hook_invoker_binary(pid) != installed:
+            return False
+        image = installed.stat()
+        return _owner_image_vnode(pid) == (image.st_dev, image.st_ino)
+    except (ChatError, KeyError, OSError, RuntimeError):
+        return False
+
+
 def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) -> Route | None:
     """Select only a unique addressable ancestor, never a caller-chosen peer."""
-    origin = None
-    if provider == "claude":
-        if not claude_runtime.child_session():
-            return None
-    elif provider == "codex":
+    if provider == "codex":
         origin = os.environ.get("CODEX_THREAD_ID")
         if not origin or not thread_id or origin == thread_id:
             return None
         valid_uuid(thread_id, "Codex host thread identity")
-    else:
+        return next(_ancestor_routes(root, provider, pid, origin), None)
+    if provider != "claude":
         return None
-    caller_pid = pid
-    routes = [
-        r
-        for r in Registry(root).routes()
-        if r.provider == provider and (origin is None or r.session_id == origin)
-    ]
-    if not routes:
-        return None
-    for _ in range(32):
-        matches = [r for r in routes if r.pid == pid and _route_current(root, r)]
-        if len(matches) > 1:
-            raise ChatError("addressable parent is ambiguous")
-        if provider == "codex" and pid == caller_pid:
-            matches = []  # A shared app-server PID alone does not establish thread ancestry.
-        if matches:
-            route = matches[0]
-            if provider == "codex":
-                return route
-            try:
-                exact_agent(route.session_id, route.cwd)
-            except ClaudeAgentUnlisted:
-                pass
-            else:
-                return None if route.pid == caller_pid else route
+    selected = None
+    nested = False
+    for route in _ancestor_routes(root, provider, pid):
+        if (
+            not nested
+            and not claude_runtime.child_session()
+            and not _installed_native_claude_caller(pid)
+        ):
+            return None
+        nested = True
         try:
-            facts = process_facts(pid)
-        except OSError:
-            break
-        if facts is None or facts.ppid <= 1 or facts.ppid == pid:
-            break
-        pid = facts.ppid
-    if provider == "claude" and os.environ.get("CLAUDE_CODE_TEAM_NAME"):
+            exact_agent(route.session_id, route.cwd)
+        except ClaudeAgentUnlisted:
+            continue
+        if selected is not None:
+            raise ChatError("addressable parent is ambiguous")
+        selected = route
+    if selected is None and (nested or os.environ.get("CLAUDE_CODE_TEAM_NAME")):
         raise ChatError(
             "no addressable CAC parent in the process ancestry; ask the native team-lead to relay"
         )
-    return None
+    return selected
 
 
 def authenticate_mcp_sender(

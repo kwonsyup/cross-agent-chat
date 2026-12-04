@@ -1,4 +1,4 @@
-"""Antigravity's named hook groups and eager MCP server share normal install custody."""
+"""Antigravity's named hook groups and eager MCP tools share normal install custody."""
 
 from __future__ import annotations
 
@@ -66,12 +66,22 @@ def test_setup_doctor_and_uninstall_preserve_other_entries(
         assert cli.parser().parse_args([*arguments[1:-1], "22"]).pid == 22
     servers = json.loads(mcp.read_bytes())
     expected = servers["mcpServers"]["cross-agent-chat"]
-    assert expected["eager"] is True and expected["command"] == str(installer.executable)
+    assert "eager" not in expected and expected["command"] == str(installer.executable)
+    tools = {name: {"eager": True} for name in ("chat_peers", "chat_send", "chat_status")}
+    assert expected["tools"] == tools
     assert cli.parser().parse_args(expected["args"]).provider == "agy"
-    expected["eager"] = False
+    expected["tools"]["chat_send"]["eager"] = False
+    mcp.write_text(json.dumps(servers))
+    assert not installer.verify_configuration()
+    # Upgrade a previously managed entry from server-level to per-tool eager settings.
+    del expected["tools"]
+    expected["eager"] = True
     mcp.write_text(json.dumps(servers))
     assert not installer.verify_configuration()
     installer.setup()
+    migrated = json.loads(mcp.read_bytes())["mcpServers"]["cross-agent-chat"]
+    assert "eager" not in migrated and migrated["tools"] == tools
+    assert installer.verify_configuration()
     monkeypatch.setattr(installer, "broker_is_loaded", lambda: False)
     monkeypatch.setattr(installer, "_stop_broker", lambda: None)
     installer.uninstall()
