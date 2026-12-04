@@ -23,7 +23,7 @@ secrets those files hold (see [setup and data handling](SECURITY.md)).
 Adding `CROSS_AGENT_CHAT_PROVIDERS=claude,codex` to the install command
 limits the set.
 
-Install v0.6.0 on each participating Mac.
+The v0.6.0 installer below is a prerelease pending signed-in iTerm2 acceptance.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.0/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
@@ -102,6 +102,22 @@ address. For example, launch `CAC_ALIAS=example-peer agy` and use the same
 alias when restarting that conversation under a different account. A known
 local alias can accept mail between processes. A fresh registration binds it
 to the new generation. A `cac2.` handle stays bound to its original generation.
+
+Source builds reporting `0.6.1rc1` include the shared-daemon binding command.
+The launcher can bind its remote Codex TUI with
+`cross-agent-chat codex-bind --thread-id UUID --client-pid PID` after matching
+that client’s successful `thread/start`, `thread/resume`, or root `thread/fork` response.
+Run the command and the native `codex --remote unix:///…` TUI as children of
+the same launcher with the intended `CAC_ALIAS` and `CODEX_HOME`. Serialize
+switches in request order and use only the selected thread's response. Before
+forwarding that response or invoking CAC, atomically replace `cac-selection`
+beside the launcher's Unix socket with the selected UUID and one newline.
+Use a private per-client directory (0700) and selection file (0600). Remove
+the selection if the current thread becomes uncertain. CAC reads the socket
+path from the native client's argv and checks the selection before input. The
+JSON receipt includes its exact handle and generation. Closing the TUI takes
+the alias offline even when the shared daemon continues running. Finish or
+close bound clients before running an older CAC version against the same state.
 
 The local inbox stores unread envelopes under
 `~/.local/state/cross-agent-chat/inbox/<alias-or-session-key>.jsonl`.

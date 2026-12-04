@@ -31,7 +31,7 @@ from cross_agent_chat.mcp_server import (
     normalize_send_arguments,
     serve,
 )
-from cross_agent_chat.recipient import local_reply_to
+from cross_agent_chat.recipient import local_reply_to, local_token
 from cross_agent_chat.runtime import (
     authenticate_devin_capability,
     authenticate_mcp_sender,
@@ -904,6 +904,11 @@ def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="cross-agent-chat")
     root.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = root.add_subparsers(dest="command", required=True)
+    bind = commands.add_parser(
+        "codex-bind", help="bind a native Codex remote TUI to its launch alias"
+    )
+    bind.add_argument("--thread-id", required=True)
+    bind.add_argument("--client-pid", required=True, type=int)
     external = commands.add_parser("external", help="manage owner-enrolled external endpoints")
     external.add_argument("--state-root")
     external_commands = external.add_subparsers(dest="external_command", required=True)
@@ -1109,6 +1114,37 @@ def parser() -> argparse.ArgumentParser:
 
 def run(arguments: argparse.Namespace) -> int:
     command = cast(str, arguments.command)
+    if command == "codex-bind":
+        from cross_agent_chat.core import session_key
+        from cross_agent_chat.install import installed_device
+        from cross_agent_chat.runtime import bind_codex_client, recipient_profile_root
+
+        device = installed_device(
+            home=Path.home(),
+            codex_home=Path(recipient_profile_root("codex")),
+            claude_config_dir=None,
+            providers=("codex",),
+        )
+        if device is None:
+            raise ChatError("no installed Codex device identity in this profile")
+        root = state_root()
+        route = bind_codex_client(root, device, arguments.thread_id, arguments.client_pid)
+        print(
+            json.dumps(
+                {
+                    "status": "bound",
+                    "thread_id": route.session_id,
+                    "client_pid": arguments.client_pid,
+                    "alias": route.logical_alias,
+                    "handle": local_token(
+                        root, session_key("codex", route.session_id), route.generation
+                    ),
+                    "generation": route.generation,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
     if command == "external-call":
         root = state_root(arguments.state_root)
         credential = read_credential(arguments.credential_file)

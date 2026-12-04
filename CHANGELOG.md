@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1rc1 - Unreleased
+
+- Bind durable aliases to terminal clients using a shared Codex daemon. Native
+  input retains the daemon’s active-turn steering and idle queue. An expired
+  client selection takes its alias offline for durable inbox delivery.
+
 ## 0.6.0 - 2026-12-03
 
 - Bind a local logical recipient with `CAC_ALIAS`. A new process can reclaim

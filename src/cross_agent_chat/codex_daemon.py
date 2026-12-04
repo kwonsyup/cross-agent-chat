@@ -22,9 +22,13 @@ from typing import Final, cast
 from cross_agent_chat import __version__
 from cross_agent_chat.core import (
     ChatError,
+    CodexClient,
+    Registry,
     Route,
     UnknownDeliveryError,
     bounded_message,
+    canonical_cwd,
+    state_lock,
     valid_uuid,
 )
 
@@ -38,30 +42,54 @@ class DaemonMethodUnavailable(ChatError):
     """The authenticated owner rejected an unknown method before any effect."""
 
 
+def _profile_socket(profile: str) -> Path:
+    return Path(profile) / "app-server-control" / "app-server-control.sock"
+
+
+def _connect_owner(sock: socket.socket, endpoint: Path) -> int:
+    resolved = endpoint.resolve(strict=True)
+    info, parent = resolved.stat(), resolved.parent.stat()
+    if (
+        not stat.S_ISSOCK(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+        or parent.st_uid != os.geteuid()
+        or parent.st_mode & 0o077
+    ):
+        raise ChatError("Codex owning daemon socket is unsafe")
+    sock.connect(str(resolved))
+    peer = struct.unpack("i", sock.getsockopt(0, LOCAL_PEERPID, 4))[0]
+    if peer <= 0:
+        raise ChatError("Codex daemon owner is unavailable")
+    return int(peer)
+
+
+def is_profile_daemon(profile: str, pid: int) -> bool:
+    """A shared daemon's environment cannot identify a particular terminal."""
+    endpoint = _profile_socket(profile)
+    if not endpoint.exists():
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(PROBE_SECONDS)
+        return _connect_owner(sock, endpoint) == pid
+
+
 class _Client:
     """One bounded RFC6455 connection authenticated to the route's owner PID."""
 
-    def __init__(self, endpoint: Path, route: Route, timeout: float) -> None:
+    def __init__(
+        self, endpoint: Path, profile: str, timeout: float, pid: int | None = None
+    ) -> None:
         self.deadline = time.monotonic() + timeout
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.buffer = b""
         self.identifier = 0
         self.effect_attempted = False
+        self.launch_binding: tuple[Path, Route] | None = None
         try:
-            resolved = endpoint.resolve(strict=True)
-            info, parent = resolved.stat(), resolved.parent.stat()
-            if (
-                not stat.S_ISSOCK(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077
-                or parent.st_uid != os.geteuid()
-                or parent.st_mode & 0o077
-            ):
-                raise ChatError("Codex owning daemon socket is unsafe")
             self.socket.settimeout(self.remaining())
-            self.socket.connect(str(resolved))
-            peer = struct.unpack("i", self.socket.getsockopt(0, LOCAL_PEERPID, 4))[0]
-            if peer != route.pid:
+            self.peer_pid = _connect_owner(self.socket, endpoint)
+            if pid is not None and self.peer_pid != pid:
                 raise ChatError("Codex daemon does not own this original")
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             request = (
@@ -97,8 +125,7 @@ class _Client:
             )
             if (
                 not isinstance(initialized.get("codexHome"), str)
-                or Path(str(initialized["codexHome"])).resolve()
-                != Path(str(route.profile_root)).resolve()
+                or Path(str(initialized["codexHome"])).resolve() != Path(profile).resolve()
             ):
                 raise ChatError("Codex daemon profile changed")
             self._frame({"method": "initialized"})
@@ -187,8 +214,19 @@ class _Client:
         self.identifier += 1
         identifier = self.identifier
         # Set before the first byte: a partial write is also an uncertain effect.
-        self.effect_attempted |= effect
-        self._frame({"id": identifier, "method": method, "params": params})
+        request = {"id": identifier, "method": method, "params": params}
+        if effect and self.launch_binding is not None:
+            root, route = self.launch_binding
+            # Serialize only the effect write against rebinding. No registry
+            # lock is held while the provider executes or responds.
+            with state_lock(root, "routes"):
+                if not route.process_is_live() or not Registry(root).current(route):
+                    raise ChatError("Codex client changed before input")
+                self.effect_attempted = True
+                self._frame(request)
+        else:
+            self.effect_attempted |= effect
+            self._frame(request)
         while True:
             value = self._read_message()
             if not isinstance(value, dict):
@@ -226,6 +264,43 @@ class _Client:
                 raise ChatError("Codex daemon response is invalid")
             return cast(dict[str, object], result)
 
+    def thread(self, thread_id: str, launch_client: CodexClient | None = None) -> dict[str, object]:
+        result = self.call("thread/read", {"threadId": thread_id, "includeTurns": False})
+        thread = result.get("thread")
+        if (
+            not isinstance(thread, dict)
+            or thread.get("id") != thread_id
+            or not isinstance(thread.get("cwd"), str)
+            or thread.get("canAcceptDirectInput") is not True
+            or (launch_client is None and thread.get("originator") != "codex-tui")
+            or not isinstance(thread.get("status"), dict)
+            or thread["status"].get("type") not in {"idle", "active"}
+        ):
+            raise ChatError("Codex daemon original input is unavailable")
+        if launch_client is not None and (
+            # On an already running daemon, originator can name its first
+            # observer. Bind the TUI through its live launch selection and
+            # require an original interactive thread on every input attempt.
+            not launch_client.current(thread_id)
+            or not isinstance(thread.get("originator"), str)
+            or "parentThreadId" not in thread
+            or thread["parentThreadId"] is not None
+            or thread.get("attachedToThreadId") is not None
+            or thread.get("source") not in ("cli", "vscode")
+        ):
+            raise ChatError("Codex launch did not select an original TUI thread")
+        return cast(dict[str, object], thread)
+
+
+def read_launch_thread(profile: str, thread_id: str, launch_client: CodexClient) -> tuple[int, str]:
+    """Read a root TUI thread and the kernel PID serving this profile."""
+    client = _Client(_profile_socket(profile), profile, PROBE_SECONDS)
+    try:
+        thread = client.thread(thread_id, launch_client)
+        return client.peer_pid, canonical_cwd(cast(str, thread["cwd"]))
+    finally:
+        client.close()
+
 
 class CodexDaemonIngress:
     """An exact route already owned by the qualified provider daemon."""
@@ -235,24 +310,13 @@ class CodexDaemonIngress:
         self.available = True
 
     def _thread(self, client: _Client) -> dict[str, object]:
-        result = client.call(
-            "thread/read", {"threadId": self.route.session_id, "includeTurns": False}
-        )
-        thread = result.get("thread")
-        if (
-            not isinstance(thread, dict)
-            or thread.get("id") != self.route.session_id
-            or thread.get("cwd") != self.route.cwd
-            or thread.get("canAcceptDirectInput") is not True
-            or thread.get("originator") != "codex-tui"
-            or not isinstance(thread.get("status"), dict)
-            or thread["status"].get("type") not in {"idle", "active"}
-        ):
-            raise ChatError("Codex daemon original input is unavailable")
-        return cast(dict[str, object], thread)
+        thread = client.thread(self.route.session_id, self.route.client)
+        if thread["cwd"] != self.route.cwd:
+            raise ChatError("Codex daemon original cwd changed")
+        return thread
 
     def check(self) -> None:
-        client = _Client(self.endpoint, self.route, PROBE_SECONDS)
+        client = _Client(self.endpoint, str(self.route.profile_root), PROBE_SECONDS, self.route.pid)
         try:
             self._thread(client)
             try:
@@ -263,11 +327,17 @@ class CodexDaemonIngress:
         finally:
             client.close()
 
-    def accept(self, event_id: str, message: str) -> dict[str, object]:
+    def accept(self, event_id: str, message: str, *, root: Path | None = None) -> dict[str, object]:
         identifier, body = valid_uuid(event_id, "event id"), bounded_message(message)
         client: _Client | None = None
         try:
-            client = _Client(self.endpoint, self.route, ACCEPT_SECONDS)
+            client = _Client(
+                self.endpoint, str(self.route.profile_root), ACCEPT_SECONDS, self.route.pid
+            )
+            if self.route.client is not None:
+                if root is None:
+                    raise ChatError("Codex launch binding is unavailable")
+                client.launch_binding = (root, self.route)
             thread = self._thread(client)
             inputs = [{"type": "text", "text": body, "text_elements": []}]
             params: dict[str, object] = {

@@ -7,7 +7,6 @@ is never retried here.
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import json
 import math
@@ -15,7 +14,6 @@ import os
 import re
 import secrets
 import shutil
-import sys
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -36,6 +34,8 @@ from cross_agent_chat.core import (
     valid_session_id,
     valid_uuid,
 )
+from cross_agent_chat.core import ProcessFacts as ProcessFacts
+from cross_agent_chat.core import process_facts as process_facts
 
 
 class DevinCapabilityExpiredError(ChatError):
@@ -112,35 +112,6 @@ def devin_profile_root(home: Path | None = None) -> Path:
 
     base = Path.home() if home is None else home
     return (base / ".config" / "devin").resolve(strict=False)
-
-
-_PROC_PIDTBSDINFO: Final = 3
-_PROC_BSDINFO_SIZE: Final = 136
-
-
-@dataclass(frozen=True, slots=True)
-class ProcessFacts:
-    ppid: int
-    start_seconds: int
-    start_microseconds: int
-
-
-def process_facts(pid: int) -> ProcessFacts | None:
-    """Return the parent and BSD birth time of one live same-uid process."""
-
-    if isinstance(pid, bool) or pid <= 0:
-        return None
-    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    info = ctypes.create_string_buffer(_PROC_BSDINFO_SIZE)
-    if libproc.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, info, len(info)) != _PROC_BSDINFO_SIZE:
-        return None
-    if int.from_bytes(info.raw[20:24], sys.byteorder) != os.getuid():
-        return None
-    return ProcessFacts(
-        ppid=int.from_bytes(info.raw[16:20], sys.byteorder),
-        start_seconds=int.from_bytes(info.raw[120:128], sys.byteorder),
-        start_microseconds=int.from_bytes(info.raw[128:136], sys.byteorder),
-    )
 
 
 # The adapter refreshes its attestation well inside this lease; a record

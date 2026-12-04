@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 import unicodedata
@@ -222,6 +224,99 @@ def _parse_timestamp(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+_PROC_PIDTBSDINFO: Final = 3
+_PROC_BSDINFO_SIZE: Final = 136
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessFacts:
+    ppid: int
+    start_seconds: int
+    start_microseconds: int
+
+
+def process_facts(pid: int) -> ProcessFacts | None:
+    """Return the parent and BSD birth time of one live same-uid process."""
+
+    if isinstance(pid, bool) or pid <= 0:
+        return None
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    info = ctypes.create_string_buffer(_PROC_BSDINFO_SIZE)
+    if libproc.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, info, len(info)) != _PROC_BSDINFO_SIZE:
+        return None
+    if int.from_bytes(info.raw[20:24], sys.byteorder) != os.getuid():
+        return None
+    return ProcessFacts(
+        ppid=int.from_bytes(info.raw[16:20], sys.byteorder),
+        start_seconds=int.from_bytes(info.raw[120:128], sys.byteorder),
+        start_microseconds=int.from_bytes(info.raw[128:136], sys.byteorder),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CodexClient:
+    """The per-terminal client of a shared daemon. A PID alone is reusable."""
+
+    pid: int
+    start_seconds: int
+    start_microseconds: int
+    socket_path: str
+    launcher_pid: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.socket_path, str)
+            or not Path(self.socket_path).is_absolute()
+            or ".." in Path(self.socket_path).parts
+            or "\x00" in self.socket_path
+        ):
+            fail("invalid Codex client socket")
+        if (
+            any(
+                type(v) is not int
+                for v in (self.pid, self.start_seconds, self.start_microseconds, self.launcher_pid)
+            )
+            or self.pid <= 0
+            or self.launcher_pid <= 1
+            or self.start_seconds <= 0
+            or not 0 <= self.start_microseconds < 1_000_000
+        ):
+            fail("invalid Codex client identity")
+
+    def alive(self) -> bool:
+        try:
+            facts = process_facts(self.pid)
+        except OSError:
+            return False
+        return facts == ProcessFacts(self.launcher_pid, self.start_seconds, self.start_microseconds)
+
+    def current(self, thread_id: str) -> bool:
+        if not self.alive():
+            return False
+        endpoint = Path(self.socket_path)
+        try:
+            directory, sock = endpoint.parent.lstat(), endpoint.lstat()
+            if (
+                not stat.S_ISDIR(directory.st_mode)
+                or directory.st_uid != os.getuid()
+                or stat.S_IMODE(directory.st_mode) != 0o700
+                or not stat.S_ISSOCK(sock.st_mode)
+                or sock.st_uid != os.getuid()
+            ):
+                return False
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(endpoint.with_name("cac-selection"), flags), "rb") as selection:
+                mark = os.fstat(selection.fileno())
+                return (
+                    stat.S_ISREG(mark.st_mode)
+                    and mark.st_uid == os.getuid()
+                    and stat.S_IMODE(mark.st_mode) == 0o600
+                    and selection.read(38) == (thread_id + "\n").encode("ascii")
+                )
+        except OSError:
+            return False
+
+
 @dataclass(frozen=True, slots=True)
 class Route:
     """One generation of one live provider process."""
@@ -240,8 +335,11 @@ class Route:
     profile_root: str | None = None
 
     logical_alias: str | None = None
+    client: CodexClient | None = None
 
     def __post_init__(self) -> None:
+        if self.client is not None and (self.provider != "codex" or not self.logical_alias):
+            fail("a client binding requires a Codex logical alias")
         if (
             self.logical_alias is not None
             and logical_alias(self.logical_alias) != self.logical_alias
@@ -396,6 +494,8 @@ class Route:
 
     def process_is_live(self) -> bool:
         try:
+            if self.client is not None and not self.client.current(self.session_id):
+                return False
             os.kill(self.pid, 0)
         except ProcessLookupError:
             return False
@@ -533,11 +633,11 @@ class Registry:
         for path in (self.root / "aliases").glob("*.json"):
             prior, was_active = self._binding(path)
             if was_active and prior.logical_alias not in active:
-                atomic_json(path, {"route": prior.to_dict(), "active": False})
+                atomic_json(path, self._binding_data(prior, False))
         for alias, route in active.items():
             path = self.root / "aliases" / (alias + ".json")
             if not path.exists() or self._binding(path) != (route, True):
-                atomic_json(path, {"route": route.to_dict(), "active": True})
+                atomic_json(path, self._binding_data(route, True))
         unaliased = [item for item in routes if not item.logical_alias]
         legacy = [item.to_dict() for item in unaliased if item.provider in {"claude", "codex"}]
         atomic_json(self.path, legacy)
@@ -575,12 +675,32 @@ class Registry:
             atomic_json(owner_anchor_path(self.root, route.generation), anchor)
 
     @staticmethod
+    def _binding_data(route: Route, active: bool) -> dict[str, object]:
+        # Keep the legacy Route serialization consumable during upgrades.
+        binding: dict[str, object] = {"route": route.to_dict(), "active": active}
+        if route.client is not None:
+            client = route.client
+            binding["client"] = [
+                client.pid,
+                client.start_seconds,
+                client.start_microseconds,
+                client.socket_path,
+                client.launcher_pid,
+            ]
+        return binding
+
+    @staticmethod
     def _binding(path: Path) -> tuple[Route, bool]:
         require_private_file(path)
         try:
             obj = json.loads(path.read_text(encoding="utf-8"))
             route = Route.from_object(obj["route"])
             active = obj["active"]
+            if "client" in obj:
+                client = obj["client"]
+                if not isinstance(client, list) or len(client) != 5:
+                    fail("invalid Codex client identity")
+                route = replace(route, client=CodexClient(*client))
         except (ValueError, KeyError, TypeError) as error:
             raise ChatError("invalid logical alias binding") from error
         if route.logical_alias != path.stem or not isinstance(active, bool):
@@ -594,6 +714,44 @@ class Registry:
     def _publish(
         self, existing: list[Route], route: Route, anchor: dict[str, object] | None
     ) -> None:
+        if route.logical_alias is not None:
+            prior = self.bound_alias(route.logical_alias)
+            if (
+                prior is not None
+                and prior.client is not None
+                and prior.client != route.client
+                and prior.client.alive()
+            ):
+                raise AliasInUse("the alias still belongs to another live Codex client")
+        if route.client is not None:
+            if not route.client.current(route.session_id):
+                fail("Codex client exited before binding")
+            # A route first registered by its ordinary SessionStart hook may
+            # already hold unread mail at the session key. Keep it drainable.
+            prior_inbox = Inbox(self.root, replace(route, logical_alias=None, client=None))
+            if prior_inbox.has_unread_locked():
+                fail("the original Codex inbox must drain before assigning its alias")
+        for item in existing:
+            same_alias = (
+                route.logical_alias is not None and route.logical_alias == item.logical_alias
+            )
+            same_thread = (item.provider, item.session_id) == (route.provider, route.session_id)
+            if route.client is not None and item.client == route.client and not same_alias:
+                raise AliasInUse("the Codex client already owns a different alias")
+            if not (same_alias or same_thread) or not (item.client or route.client):
+                continue
+            if item.client == route.client and same_alias and item.pid == route.pid:
+                continue
+            adopts_ordinary_hook = (
+                item.client is None
+                and same_thread
+                and item.pid == route.pid
+                and (not item.logical_alias or same_alias)
+                and item.owner_identity == route.owner_identity
+                and item.profile_root == route.profile_root
+            )
+            if item.process_is_live() and not adopts_ordinary_hook:
+                raise AliasInUse("the Codex thread or alias already belongs to a live session")
         retained = [
             item
             for item in existing
@@ -633,6 +791,7 @@ class Registry:
                 and item.cwd == route.cwd
                 and item.pid == route.pid
                 and item.logical_alias == route.logical_alias
+                and item.client == route.client
                 and item.owner_identity is not None
                 and item.owner_identity == route.owner_identity
             ]
@@ -693,6 +852,9 @@ class Inbox:
             self._write(keep)
         return keep
 
+    def has_unread_locked(self) -> bool:
+        return any("message" in row for row in self._read())
+
     def _write(self, rows: list[dict[str, Any]]) -> None:
         atomic_bytes(self.path, "".join(json.dumps(row) + "\n" for row in rows).encode())
 
@@ -703,7 +865,10 @@ class Inbox:
             and registry.bound_alias(self.route.logical_alias) != self.route
         ):
             fail("logical alias has been rebound")
-        if not (offline and self.route.logical_alias) and not registry.current(self.route):
+        if not (offline and self.route.logical_alias) and (
+            not registry.current(self.route)
+            or (self.route.client and not self.route.client.current(self.route.session_id))
+        ):
             fail("inbox generation has changed")
 
     def prepare(self) -> None:
