@@ -197,7 +197,7 @@ def write_acp_host(
 
 
 def acp_host_observed(root: Path, route: Route) -> bool:
-    """Whether a live CAC ACP adapter relays this exact Devin route's session.
+    """Whether a live CAC ACP adapter relays this exact engine and session.
 
     True only when the route's engine process is alive, its private
     attestation names that same birth and lists the route's session as one the
@@ -207,7 +207,7 @@ def acp_host_observed(root: Path, route: Route) -> bool:
     or foreign record, is False.
     """
 
-    if route.provider != "devin":
+    if route.provider not in {"devin", "agy"}:
         return False
     engine = process_facts(route.pid)
     if engine is None:

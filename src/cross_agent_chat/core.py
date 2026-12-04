@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, NoReturn, cast
 from uuid import UUID, uuid4
 
-Provider = Literal["claude", "codex", "devin"]
+Provider = Literal["claude", "codex", "devin", "agy"]
 IntentStatus = Literal[
     "PENDING",
     "REMOTE_AUTHORIZED",
@@ -46,6 +46,10 @@ DEVIN_SESSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{7,127}\Z")
 
 class ChatError(RuntimeError):
     """A deterministic Cross Agent Chat rejection."""
+
+
+class AliasInUse(ChatError):
+    """A live replacement already owns the name inherited by a late hook."""
 
 
 class UnknownDeliveryError(ChatError):
@@ -245,7 +249,7 @@ class Route:
             fail("logical alias is not canonical")
         if self.schema_version != SCHEMA_VERSION:
             fail("route schema is unsupported")
-        if self.provider not in {"claude", "codex", "devin"}:
+        if self.provider not in {"claude", "codex", "devin", "agy"}:
             fail("route provider is invalid")
         valid_session_id(self.provider, self.session_id)
         valid_uuid(self.generation, "route generation")
@@ -283,7 +287,7 @@ class Route:
         owner_identity: str | None = None,
         profile_root: str | None = None,
     ) -> Route:
-        if provider not in {"claude", "codex", "devin"}:
+        if provider not in {"claude", "codex", "devin", "agy"}:
             fail("route provider is invalid")
         typed_provider = cast(Provider, provider)
         canonical = canonical_cwd(cwd)
@@ -333,7 +337,7 @@ class Route:
         if (
             not isinstance(values["schema_version"], int)
             or isinstance(values["schema_version"], bool)
-            or values["provider"] not in {"claude", "codex", "devin"}
+            or values["provider"] not in {"claude", "codex", "devin", "agy"}
             or not all(
                 isinstance(values[key], str)
                 for key in (
@@ -480,6 +484,7 @@ class Registry:
     def routes(self) -> list[Route]:
         routes = self._read(self.path, expected_provider="legacy")
         routes.extend(self._read(self.devin_path, expected_provider="devin"))
+        routes.extend(self._read(self.root / "agy-routes.json", expected_provider="agy"))
         for path in (self.root / "aliases").glob("*.json"):
             route, active = self._binding(path)
             if active:
@@ -497,7 +502,9 @@ class Registry:
             fail("route registry contains duplicate identities")
         return routes
 
-    def _read(self, path: Path, *, expected_provider: Literal["legacy", "devin"]) -> list[Route]:
+    def _read(
+        self, path: Path, *, expected_provider: Literal["legacy", "devin", "agy"]
+    ) -> list[Route]:
         if not path.exists():
             return []
         require_private_file(path)
@@ -508,10 +515,14 @@ class Registry:
         if not isinstance(raw, list):
             fail("route registry schema is unsupported")
         routes = [Route.from_object(item) for item in raw]
-        if expected_provider == "legacy" and any(item.provider == "devin" for item in routes):
+        if expected_provider == "legacy" and any(
+            item.provider not in {"claude", "codex"} for item in routes
+        ):
             fail("legacy route registry contains unsupported provider")
-        if expected_provider == "devin" and any(item.provider != "devin" for item in routes):
-            fail("Devin route registry contains unsupported provider")
+        if expected_provider != "legacy" and any(
+            item.provider != expected_provider for item in routes
+        ):
+            fail(f"{expected_provider.title()} route registry contains unsupported provider")
         return routes
 
     def _write(self, routes: list[Route]) -> None:
@@ -527,13 +538,15 @@ class Registry:
             path = self.root / "aliases" / (alias + ".json")
             if not path.exists() or self._binding(path) != (route, True):
                 atomic_json(path, {"route": route.to_dict(), "active": True})
-        legacy = [item for item in routes if item.provider != "devin" and not item.logical_alias]
-        devin = [item for item in routes if item.provider == "devin" and not item.logical_alias]
-        atomic_json(self.path, [item.to_dict() for item in legacy])
-        if devin:
-            atomic_json(self.devin_path, [item.to_dict() for item in devin])
-        else:
-            self.devin_path.unlink(missing_ok=True)
+        unaliased = [item for item in routes if not item.logical_alias]
+        legacy = [item.to_dict() for item in unaliased if item.provider in {"claude", "codex"}]
+        atomic_json(self.path, legacy)
+        for provider, path in (("devin", self.devin_path), ("agy", self.root / "agy-routes.json")):
+            records = [item.to_dict() for item in unaliased if item.provider == provider]
+            if records:
+                atomic_json(path, records)
+            else:
+                path.unlink(missing_ok=True)
         self._prune_owner_anchors(routes)
 
     def _prune_owner_anchors(self, retained: list[Route]) -> None:
@@ -595,11 +608,22 @@ class Registry:
             self._publish(self.routes(), route, anchor)
 
     def upsert_or_reuse_live_owner(
-        self, route: Route, *, anchor: dict[str, object] | None = None
+        self, route: Route, *, anchor: dict[str, object] | None = None, lazy: bool = False
     ) -> Route:
         """Preserve a live generation when an identical provider hook repeats."""
         with state_lock(self.root, "routes"):
             existing = self.routes()
+            if (
+                lazy
+                and route.logical_alias
+                and any(
+                    item.logical_alias == route.logical_alias
+                    and item.pid != route.pid
+                    and item.process_is_live()
+                    for item in existing
+                )
+            ):
+                raise AliasInUse("logical alias already belongs to a live process")
             matching = [
                 item
                 for item in existing
@@ -1442,7 +1466,7 @@ class DeliveryReceiptStore:
                 and re.fullmatch(r"[0-9a-f]{64}", target["target_key"]) is not None
                 and isinstance(target["target_generation"], str)
                 and UUID_RE.fullmatch(target["target_generation"]) is not None
-                and target["provider"] in {"claude", "codex", "devin"}
+                and target["provider"] in {"claude", "codex", "devin", "agy"}
                 for target in raw["targets"]
             )
             or not isinstance(raw.get("recorded_at"), str)
@@ -1512,7 +1536,7 @@ class DeliveryReceiptStore:
 def authenticate_sender(
     routes: list[Route], provider: str, parent_pid: int, host_thread_id: str | None
 ) -> Route:
-    if provider in {"claude", "devin"}:
+    if provider in {"claude", "devin", "agy"}:
         matches = [item for item in routes if item.provider == provider and item.pid == parent_pid]
         if len(matches) != 1:
             fail(f"exact {provider.capitalize()} sender is unavailable")

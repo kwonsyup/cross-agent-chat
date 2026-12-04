@@ -1798,6 +1798,8 @@ def test_wire_request_and_response_key_sets_are_unchanged(
     assert all(
         set(payload)
         in (
+            {"schema_version", "operation", "handle", "include_devin", "include_agy"}
+            | acp_boundary,
             {"schema_version", "operation", "handle", "include_devin"} | acp_boundary,
             {"schema_version", "operation", "handle", "include_devin"} | acp_host,
             {"schema_version", "operation", "handle", "include_devin"} | boundary,

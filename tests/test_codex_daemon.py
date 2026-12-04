@@ -27,6 +27,7 @@ from cross_agent_chat.codex_daemon import CodexDaemonIngress
 from cross_agent_chat.core import (
     ChatError,
     DeliveryReceiptStore,
+    Inbox,
     Registry,
     Route,
     UnknownDeliveryError,
@@ -47,6 +48,7 @@ def provider(
     active: bool = False,
     reply: Callable[[dict[str, Any]], object] | None = None,
     profile_changed: bool = False,
+    missing_method: str | None = None,
 ) -> Iterator[tuple[CodexDaemonIngress, list[dict[str, Any]], str]]:
     root = tmp_path / "profile"
     root.mkdir(mode=0o700)
@@ -155,6 +157,20 @@ def provider(
                         elif method == "thread/turns/list":
                             assert params["itemsView"] == "notLoaded"
                             result = {"data": [{"id": turn, "status": "inProgress", "items": []}]}
+                        elif not params and method in {"turn/steer", "thread/queue/add"}:
+                            error = (
+                                {
+                                    "code": -32600,
+                                    "message": f"Invalid request: unknown variant `{method}`",
+                                }
+                                if method == missing_method
+                                else {
+                                    "code": -32600,
+                                    "message": "Invalid request: missing field `threadId`",
+                                }
+                            )
+                            send({"id": request["id"], "error": error})
+                            continue
                         else:
                             if reply is not None:
                                 response = reply(request)
@@ -317,83 +333,33 @@ def test_new_ingress_mode_is_negotiated_and_old_health_consumers_keep_their_shap
         )
 
 
-@pytest.mark.parametrize(
-    "version", ["0.160.1", "0.162.0", "0.162.1", "0.163.0", "0.167.0", "0.169.0"]
-)
-def test_default_qualification_does_not_start_a_daemon(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+def test_unversioned_daemon_qualifies_by_input_capabilities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with provider(tmp_path) as (ingress, calls, _):
         commands: list[list[str]] = []
 
         def running(command: list[str], **_: object) -> object:
-            import subprocess
-
             commands.append(command)
             return subprocess.CompletedProcess(
                 command,
                 0,
-                json.dumps(
-                    {
-                        "status": "running",
-                        "appServerVersion": version,
-                        "socketPath": str(ingress.endpoint),
-                    }
-                ),
+                json.dumps({"status": "running", "socketPath": str(ingress.endpoint)}),
                 "",
             )
 
         monkeypatch.setattr(codex_daemon.subprocess, "run", running)
         selected = codex_daemon.discover_daemon_ingress(Path("/bound/codex"), {}, ingress.route)
-        assert selected is not None
+        assert selected is not None and selected.available
         assert commands == [["/bound/codex", "app-server", "daemon", "version"]]
-        assert all(c["method"] in {"initialize", "initialized", "thread/read"} for c in calls)
-
-
-@pytest.mark.parametrize(
-    "version",
-    [
-        "0.161.0",
-        "0.162.2",
-        "0.163.1",
-        "0.164.0",
-        "0.167.1",
-        "0.167.0-alpha",
-        "0.163.0-alpha.10.2",
-        "0.162.1-alpha",
-        "0.162.1-alpha.1",
-        "0.162",
-        "0.162.1 ",
-        " 0.162.1",
-        "v0.162.1",
-        None,
-        ["0.162.1"],
-    ],
-)
-def test_unqualified_daemon_version_refuses_without_input(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: object
-) -> None:
-    with provider(tmp_path) as (ingress, calls, _):
-        import subprocess
-
-        monkeypatch.setattr(
-            codex_daemon.subprocess,
-            "run",
-            lambda *args, **kwargs: subprocess.CompletedProcess(
-                args[0],
-                0,
-                json.dumps(
-                    {
-                        "status": "running",
-                        "appServerVersion": version,
-                        "socketPath": str(ingress.endpoint),
-                    }
-                ),
-                "",
-            ),
-        )
-        assert codex_daemon.discover_daemon_ingress(Path("/bound/codex"), {}, ingress.route) is None
-        assert calls == []
+        assert [c["method"] for c in calls] == [
+            "initialize",
+            "initialized",
+            "thread/read",
+            "thread/queue/add",
+            "turn/steer",
+        ]
+        assert calls[-1]["params"] == calls[-2]["params"] == {}
 
 
 def test_negotiated_daemon_roster_reaches_sender_capabilities_and_legacy_parser_stays_usable(
@@ -543,7 +509,7 @@ def test_courier_accept_prefers_daemon_ingress_over_configured_queue(
             ingress.route, courier, event, "through the owner", daemon_ingress=ingress
         )
         assert result["status"] == "TRANSPORT_ACCEPTED"
-        assert [c["method"] for c in calls].count("thread/queue/add") == 1
+        assert sum(c["method"] == "thread/queue/add" and bool(c["params"]) for c in calls) == 1
 
 
 def test_experimental_env_yields_to_exact_qualified_owning_daemon(
@@ -560,7 +526,7 @@ def test_experimental_env_yields_to_exact_qualified_owning_daemon(
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
-            _running_daemon_report("0.162.1", ingress.endpoint),
+            _running_daemon_report("unversioned", ingress.endpoint),
         )
         monkeypatch.setattr(
             "cross_agent_chat.codex.queue_native_input",
@@ -604,15 +570,14 @@ def test_experimental_env_yields_to_exact_qualified_owning_daemon(
             assert health["delivery_mechanism"] == "owning_daemon"
         finally:
             _stop_courier(root, ingress.route, worker)
-        assert [c["method"] for c in calls].count("thread/queue/add") == 1
+        assert sum(c["method"] == "thread/queue/add" and bool(c["params"]) for c in calls) == 1
 
 
-@pytest.mark.parametrize("version", ["0.162.2", "0.162.1-alpha"])
-def test_experimental_env_keeps_queue_when_daemon_is_unqualified(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+@pytest.mark.parametrize("missing", ["thread/queue/add", "turn/steer"])
+def test_missing_daemon_method_falls_back_to_durable_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
 ) -> None:
-    """An unqualified owner report never displaces the explicit queue selection."""
-    with provider(tmp_path) as (ingress, calls, _):
+    with provider(tmp_path, missing_method=missing) as (ingress, calls, _):
         root = tmp_path / "state"
         Registry(root).upsert(ingress.route)
         monkeypatch.setenv(NATIVE_QUEUE_ENV_VAR, NATIVE_QUEUE_ENV_VALUE)
@@ -622,7 +587,7 @@ def test_experimental_env_keeps_queue_when_daemon_is_unqualified(
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
-            _running_daemon_report(version, ingress.endpoint),
+            _running_daemon_report("unversioned", ingress.endpoint),
         )
         queued: list[dict[str, object]] = []
         monkeypatch.setattr(
@@ -640,7 +605,7 @@ def test_experimental_env_keeps_queue_when_daemon_is_unqualified(
                     "operation": "accept",
                     "generation": ingress.route.generation,
                     "event_id": event,
-                    "message": "through the explicit experimental queue",
+                    "message": "inbox fallback",
                 },
                 timeout=30.0,
             )
@@ -663,14 +628,41 @@ def test_experimental_env_keeps_queue_when_daemon_is_unqualified(
                 },
                 timeout=5.0,
             )
-            assert health["delivery_mode"] == "codex_experimental_queue"
-            assert health["delivery_mechanism"] == "direct_queue"
+            assert health["delivery_mode"] == "codex_stop_bound"
+            assert health["delivery_mechanism"] == "stop_bound"
+            assert Inbox(root, ingress.route).peek() == [
+                {"event_id": event, "message": "inbox fallback"}
+            ]
         finally:
             _stop_courier(root, ingress.route, worker)
-        assert len(queued) == 1
-        assert queued[0]["thread_id"] == ingress.route.session_id
-        assert queued[0]["event_id"] == event
-        assert calls == []
+        assert not queued
+        assert all(
+            not c["params"] for c in calls if c["method"] in {"thread/queue/add", "turn/steer"}
+        )
+
+
+def test_removed_method_at_send_falls_back_once(tmp_path: Path) -> None:
+    with provider(tmp_path, reply=lambda req: {"id": req["id"], "error": {"code": -32601}}) as (
+        ingress,
+        calls,
+        _,
+    ):
+        root = tmp_path / "state"
+        Registry(root).upsert(ingress.route)
+        inbox = Inbox(root, ingress.route)
+        courier = CodexCourier(
+            alias=ingress.route.alias, generation=ingress.route.generation, inbox=inbox
+        )
+        ingress.check()
+        assert ingress.available
+        event = str(uuid4())
+        result = runtime.courier_accept(
+            ingress.route, courier, event, "hello", daemon_ingress=ingress
+        )
+        assert result["status"] == "TRANSPORT_ACCEPTED"
+        assert not ingress.available
+        assert inbox.peek() == [{"event_id": event, "message": "hello"}]
+        assert sum(c["method"] == "thread/queue/add" and bool(c["params"]) for c in calls) == 1
 
 
 def test_no_env_and_no_owning_daemon_stays_stop_bound(
@@ -742,7 +734,7 @@ def test_daemon_ingress_accept_lands_the_receipt_before_the_answer(
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
-            _running_daemon_report("0.167.0", ingress.endpoint),
+            _running_daemon_report("development", ingress.endpoint),
         )
         worker = _started_courier(root, ingress.route)
         path = runtime.socket_path(root, ingress.route)
@@ -771,7 +763,7 @@ def test_daemon_ingress_accept_lands_the_receipt_before_the_answer(
             )
             is not None
         )
-        assert [c["method"] for c in calls].count("thread/queue/add") == 1
+        assert sum(c["method"] == "thread/queue/add" and bool(c["params"]) for c in calls) == 1
 
 
 def test_uncertain_daemon_effect_never_falls_through_to_the_queue(
@@ -800,7 +792,7 @@ def test_uncertain_daemon_effect_never_falls_through_to_the_queue(
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
-            _running_daemon_report("0.162.1", ingress.endpoint),
+            _running_daemon_report("unversioned", ingress.endpoint),
         )
         monkeypatch.setattr(
             "cross_agent_chat.codex.queue_native_input",
@@ -829,4 +821,4 @@ def test_uncertain_daemon_effect_never_falls_through_to_the_queue(
             }
         finally:
             _stop_courier(root, ingress.route, worker)
-        assert [c["method"] for c in calls].count("thread/queue/add") == 1
+        assert sum(c["method"] == "thread/queue/add" and bool(c["params"]) for c in calls) == 1
