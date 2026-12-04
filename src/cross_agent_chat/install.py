@@ -6,6 +6,7 @@ import base64
 import copy
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -31,8 +32,9 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from cross_agent_chat import __version__
-from cross_agent_chat.core import ChatError, atomic_json, ensure_private_dir, valid_device
+from cross_agent_chat.core import ChatError, atomic_json, ensure_private_dir, require_private_file, valid_device
 from cross_agent_chat.devin import devin_profile_root
+from cross_agent_chat.iterm2_bridge import MARKER as ITERM2_MARKER
 from cross_agent_chat.native_helper import (
     NATIVE_BOOTSTRAP_MATCHER,
     NATIVE_CREATE_TOOL,
@@ -1302,6 +1304,8 @@ class Installer:
         self.codex_native_queue = codex_native_queue
         self.devin_global = devin_global
         self.state = self.home / ".local" / "state" / SERVER_NAME
+        self.iterm2_bridge: bool | None = None
+        self.bridge_marker = self.state / ITERM2_MARKER
         self.install_state = _profile_install_state(
             self.home, self.codex_home, self.claude_config_dir
         )
@@ -1340,6 +1344,10 @@ class Installer:
         if "codex" in self.providers:
             paths += [self.codex_config, self.codex_hooks]
         paths += [self.launch_agent, self.install_state]
+        if self.iterm2_bridge is not None or self.bridge_marker.exists():
+            if self.bridge_marker.is_symlink():
+                raise SettingsError("iTerm2 bridge setting must be a private regular file")
+            paths.append(self.bridge_marker)
         if self.devin_hooks is not None:
             paths += [self.devin_mcp, self.devin_hooks]
         if "agy" in self.providers:
@@ -1347,7 +1355,7 @@ class Installer:
         return tuple(paths)
 
     def _shared_configuration_paths(self) -> set[Path]:
-        return set(self.config_paths) - {self.launch_agent, self.install_state}
+        return set(self.config_paths) - {self.launch_agent, self.install_state, self.bridge_marker}
 
     def provider_root(self, provider: str) -> Path:
         if provider == "claude":
@@ -1396,6 +1404,10 @@ class Installer:
             "Write a full local backup of each managed configuration file under "
             f"{self.cache / 'backups'} (backup files may contain secrets)."
         )
+        if self.iterm2_bridge is True:
+            effects.append("Enable iTerm2 pane identity and idle-agent wake cues on this Mac.")
+        elif self.iterm2_bridge is False:
+            effects.append("Disable iTerm2 pane identity and wake cues on this Mac.")
         if staged:
             effects.append(
                 f"Install the runtime under {self.runtime_root} and repoint the "
@@ -2023,6 +2035,13 @@ class Installer:
             payloads[self.codex_hooks] = _json_bytes(codex_hooks)
 
         payloads[self.launch_agent] = self._launch_agent_payload()
+        if self.iterm2_bridge is not None:
+            if self.iterm2_bridge and importlib.util.find_spec("iterm2") is None:
+                raise SettingsError(
+                    "The bridge requires the optional iterm2 package in this runtime. "
+                    "Use install.sh --enable-iterm2-bridge or install cross-agent-chat[iterm2]."
+                )
+            payloads[self.bridge_marker] = b"1\n" if self.iterm2_bridge else b"0\n"
         payloads[self.install_state] = _json_bytes(install_metadata)
 
         if self.devin_hooks is not None:
@@ -2909,6 +2928,13 @@ class Installer:
 
     def verify_configuration(self) -> bool:
         try:
+            if self.bridge_marker.exists() or self.bridge_marker.is_symlink():
+                require_private_file(self.bridge_marker)
+                marker = self.bridge_marker.read_bytes()
+                if marker not in {b"0\n", b"1\n"}:
+                    return False
+                if marker == b"1\n" and importlib.util.find_spec("iterm2") is None:
+                    return False
             settings = _json_object(self.claude_settings) if "claude" in self.providers else {}
             hook_expectations: list[tuple[dict[str, object], str, tuple[str, ...], bool]] = []
             if "claude" in self.providers:
@@ -3866,6 +3892,7 @@ class Installer:
                     writes=uninstall_writes,
                 )
             if not other_profile_installs:
+                self.bridge_marker.unlink(missing_ok=True)
                 current_destinations[self.launch_agent].unlink(missing_ok=True)
                 self.legacy_peers.unlink(missing_ok=True)
             if self.cache.exists() and not other_profile_installs:
