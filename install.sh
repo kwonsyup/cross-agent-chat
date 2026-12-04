@@ -32,6 +32,13 @@ fi
 { [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] && [ -d "$HOME" ] && [ -O "$HOME" ] &&
     [ -w "$HOME" ]; } || fail 'Cross Agent Chat requires a safe owned HOME directory.'
 
+bridge_flag=
+case "$#:${1:-}" in
+    0:) ;;
+    1:--enable-iterm2-bridge|1:--disable-iterm2-bridge) bridge_flag=$1 ;;
+    *) fail 'Usage: sh install.sh [--enable-iterm2-bridge | --disable-iterm2-bridge]' ;;
+esac
+
 provider_args=
 if [ -n "${CROSS_AGENT_CHAT_PROVIDERS:-}" ]; then
     saved_ifs=$IFS
@@ -147,10 +154,17 @@ if [ -n "$uv_command" ]; then
 else
     python3 -m venv "$staged_runtime"
 fi
+set -- "$source_ref"
+if [ "$bridge_flag" = "--enable-iterm2-bridge" ] || {
+    [ -z "$bridge_flag" ] && [ -f "$home_root/.local/state/cross-agent-chat/iterm2-bridge.enabled" ] &&
+        grep -qx 1 "$home_root/.local/state/cross-agent-chat/iterm2-bridge.enabled"
+}; then
+    set -- "$@" 'iterm2>=2.9,<3'
+fi
 if [ -n "$uv_command" ]; then
-    "$uv_command" pip install --python "$staged_runtime/bin/python" "$source_ref"
+    "$uv_command" pip install --python "$staged_runtime/bin/python" "$@"
 else
-    "$staged_runtime/bin/python" -m pip install "$source_ref"
+    "$staged_runtime/bin/python" -m pip install "$@"
 fi
 
 stable_entrypoint=$home_root/.local/bin/cross-agent-chat
@@ -169,6 +183,9 @@ fi
 set -- \
     --staged-runtime "$staged_runtime" \
     --stable-entrypoint "$stable_entrypoint"
+if [ -n "$bridge_flag" ]; then
+    set -- "$@" "$bridge_flag"
+fi
 if [ -n "${CROSS_AGENT_CHAT_DEVICE:-}" ]; then
     set -- "$@" --device "$CROSS_AGENT_CHAT_DEVICE"
 fi

@@ -1096,6 +1096,16 @@ def parser() -> argparse.ArgumentParser:
         "--provider", choices=("claude", "codex", "devin", "agy"), action="append", default=None
     )
     staged_install.add_argument("--yes", action="store_true")
+    for command_parser in (setup, staged_install):
+        bridge = command_parser.add_mutually_exclusive_group()
+        bridge.add_argument(
+            "--enable-iterm2-bridge",
+            dest="iterm2_bridge",
+            action="store_true",
+            help="capture iTerm2 pane identity and wake an idle agent with unread messages",
+        )
+        bridge.add_argument("--disable-iterm2-bridge", dest="iterm2_bridge", action="store_false")
+        command_parser.set_defaults(iterm2_bridge=None)
     return root
 
 
@@ -1205,6 +1215,7 @@ def run(arguments: argparse.Namespace) -> int:
             codex_native_queue=codex_native_queue,
             requested=arguments.provider,
         )
+        installer.iterm2_bridge = arguments.iterm2_bridge
         # The read-only plan discloses exact roots and effects before any
         # Installer lock, parent creation, config, or service operation.
         plan = installer.plan()
@@ -1491,6 +1502,7 @@ def run(arguments: argparse.Namespace) -> int:
             devin_global=True,
             providers=selected,
         )
+        installer.iterm2_bridge = arguments.iterm2_bridge
         print(installer.plan(staged=True).describe())
         installer.install_staged(arguments.staged_runtime, arguments.stable_entrypoint)
         _print_setup_completion(installer)

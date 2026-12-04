@@ -25,6 +25,7 @@ Source = "https://github.com/kwonsyup/cross-agent-chat"
 Issues = "https://github.com/kwonsyup/cross-agent-chat/issues"
 
 [project.optional-dependencies]
+iterm2 = ["iterm2>=2.9,<3"]
 dev = [
   "build>=1.2",
   "mypy>=1.15",

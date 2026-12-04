@@ -7,7 +7,7 @@ import os
 import shutil
 from pathlib import Path
 
-from cross_agent_chat import devin_acp
+from cross_agent_chat import devin_acp, iterm2_bridge
 from cross_agent_chat.codex import hook_context
 from cross_agent_chat.core import AliasInUse, ChatError, Inbox, Registry, canonical_cwd, valid_uuid
 from cross_agent_chat.devin import process_facts
@@ -91,12 +91,14 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
             return
         # Stop reasons are injected as system messages. The continuation only
         # requests a wake; the next PreInvocation emits peer text as user input.
-        if (
+        idle = (
             raw.get("fullyIdle") is True
             and raw.get("continuationActive") is not True
             and raw.get("terminationReason") not in {"USER_CANCELED", "ERROR"}
-            and Inbox(root, route).peek()
-        ):
+        )
+        iterm2_bridge.set_parked(root, route, idle)
+        if idle and Inbox(root, route).peek():
+            iterm2_bridge.set_parked(root, route, False)
             print(
                 json.dumps({"decision": "continue", "reason": "Check cross-agent-chat inbox"}),
                 flush=True,
@@ -119,6 +121,8 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
     except AliasInUse:
         print("{}", flush=True)
         return
+    iterm2_bridge.register_pane(root, route)
+    iterm2_bridge.set_parked(root, route, False)
     # PostToolUse has no context-injection output. Its lazy registration keeps
     # the original reachable; pending text is retained for PreInvocation.
     if event == "PostToolUse":
