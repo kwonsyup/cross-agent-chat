@@ -32,7 +32,13 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from cross_agent_chat import __version__
-from cross_agent_chat.core import ChatError, atomic_json, ensure_private_dir, require_private_file, valid_device
+from cross_agent_chat.core import (
+    ChatError,
+    atomic_json,
+    ensure_private_dir,
+    require_private_file,
+    valid_device,
+)
 from cross_agent_chat.devin import devin_profile_root
 from cross_agent_chat.iterm2_bridge import MARKER as ITERM2_MARKER
 from cross_agent_chat.native_helper import (
