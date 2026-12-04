@@ -242,10 +242,17 @@ def _doctor_installer(device: str | None) -> Installer | None:
         return None
 
 
-_PROVIDER_NAMES: Final = {"claude": "Claude Code", "codex": "Codex", "devin": "Devin"}
+_PROVIDER_NAMES: Final = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "devin": "Devin",
+    "agy": "Antigravity CLI",
+}
 # Devin treats hook exit code 2 as a block; these hooks must never deny the action.
-NON_BLOCKING_HOOK_COMMANDS: Final = frozenset({"_devin-prompt", "_devin-posttool", "_devin-stop"})
-_SESSION_PROVIDERS: Final = frozenset({"claude", "codex"})
+NON_BLOCKING_HOOK_COMMANDS: Final = frozenset(
+    {"_devin-prompt", "_devin-posttool", "_devin-stop", "_agy-register", "_agy-drain", "_agy-stop"}
+)
+_SESSION_PROVIDERS: Final = frozenset({"claude", "codex", "agy"})
 
 
 def _provider_names(providers: Iterable[str]) -> str:
@@ -265,6 +272,10 @@ def _session_adoption_guidance(providers: Iterable[str]) -> str:
         clauses.append(
             "Codex: use a fresh provider/app-server process or explicit MCP reload; "
             "resume alone may retain loaded CAC tools"
+        )
+    if "agy" in selected:
+        clauses.append(
+            "Antigravity: start a fresh CLI session to load the inbox hooks and MCP tools"
         )
     if "devin" in selected:
         clauses.append(
@@ -929,7 +940,7 @@ def parser() -> argparse.ArgumentParser:
     setup.add_argument("--device")
     setup.add_argument(
         "--provider",
-        choices=("claude", "codex", "devin"),
+        choices=("claude", "codex", "devin", "agy"),
         action="append",
         default=None,
         help="integrate only the named provider roots; repeatable",
@@ -986,6 +997,15 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     resolve_parser.add_argument("event_id")
+    agy_acp = commands.add_parser(
+        "agy-acp", help="host an Antigravity ACP session with idle inbox delivery"
+    )
+    agy_acp.add_argument("--state-root")
+    for operation in ("register", "drain", "stop"):
+        agy_hook = commands.add_parser("_agy-" + operation)
+        agy_hook.add_argument("--device", required=True)
+        agy_hook.add_argument("--pid", type=int, required=True)
+        agy_hook.add_argument("--state-root")
     devin_acp_parser = commands.add_parser(
         "devin-acp",
         help=(
@@ -1052,7 +1072,7 @@ def parser() -> argparse.ArgumentParser:
     devin_posttool_parser.add_argument("--pid", type=int, required=True)
     devin_posttool_parser.add_argument("--state-root")
     courier = commands.add_parser("_courier")
-    courier.add_argument("--provider", choices=("claude", "codex", "devin"), required=True)
+    courier.add_argument("--provider", choices=("claude", "codex", "devin", "agy"), required=True)
     courier.add_argument("--state-root", required=True)
     courier.add_argument("--session-id", required=True)
     courier.add_argument("--cwd", required=True)
@@ -1061,7 +1081,9 @@ def parser() -> argparse.ArgumentParser:
     broker = commands.add_parser("_broker")
     broker.add_argument("--state-root")
     mcp_parser = commands.add_parser("_mcp")
-    mcp_parser.add_argument("--provider", choices=("claude", "codex", "devin"), required=True)
+    mcp_parser.add_argument(
+        "--provider", choices=("claude", "codex", "devin", "agy"), required=True
+    )
     mcp_parser.add_argument("--device", required=True)
     mcp_parser.add_argument("--state-root")
     pretool = commands.add_parser("_pretool")
@@ -1071,7 +1093,7 @@ def parser() -> argparse.ArgumentParser:
     staged_install.add_argument("--stable-entrypoint", type=Path, required=True)
     staged_install.add_argument("--device")
     staged_install.add_argument(
-        "--provider", choices=("claude", "codex", "devin"), action="append", default=None
+        "--provider", choices=("claude", "codex", "devin", "agy"), action="append", default=None
     )
     staged_install.add_argument("--yes", action="store_true")
     return root
@@ -1313,6 +1335,14 @@ def run(arguments: argparse.Namespace) -> int:
             )
             + "Do not re-send that same task under a new event, wording, or transport."
         )
+    elif command.startswith("_agy-"):
+        from cross_agent_chat.agy import hook
+
+        hook(command.removeprefix("_agy-"), arguments.device, arguments.pid, arguments.state_root)
+    elif command == "agy-acp":
+        from cross_agent_chat.agy import run_acp
+
+        return run_acp(arguments.state_root)
     elif command == "devin-acp":
         from cross_agent_chat import devin_acp
 

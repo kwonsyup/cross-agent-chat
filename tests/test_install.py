@@ -186,7 +186,6 @@ def test_native_helper_create_hook_reads_private_mcp_metadata() -> None:
     assert input_value == {
         "prompt": "${tool_response._meta.create_thread.prompt}",
         "target": "${tool_response._meta.create_thread.target}",
-        "model": "${tool_response._meta.create_thread.model}",
         "thinking": "${tool_response._meta.create_thread.thinking}",
         "title": "${tool_response._meta.create_thread.title}",
     }
