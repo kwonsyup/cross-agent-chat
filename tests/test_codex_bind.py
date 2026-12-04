@@ -319,15 +319,16 @@ def test_launch_read_rejects_other_threads(
         codex_daemon.read_launch_thread(str(tmp_path), tid)
 
 
-def test_separate_native_installations_require_same_mapped_release(
+def test_distinct_mapped_native_packages_in_the_selected_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    profile = tmp_path / "profile"
     binaries = {}
-    for pid in (1, 2):
-        base = tmp_path / str(pid)
-        base.mkdir()
+    for pid, package in ((1, "standalone"), (2, "app-server-daemon")):
+        base = profile / "packages" / package / "releases" / str(pid) / "bin"
+        base.mkdir(parents=True)
         binary = base / "codex"
-        binary.write_bytes(b"same selected release")
+        binary.write_bytes(package.encode())
         binaries[pid] = binary
 
     def vnode(pid: int) -> tuple[int, int]:
@@ -335,9 +336,10 @@ def test_separate_native_installations_require_same_mapped_release(
         return st.st_dev, st.st_ino
 
     monkeypatch.setattr(runtime, "_owner_image_vnode", vnode)
-    assert runtime._same_codex_release(1, binaries[1], 2, binaries[2])
-    binaries[2].write_bytes(b"diff selected release")
-    assert not runtime._same_codex_release(1, binaries[1], 2, binaries[2])
-    binaries[2].write_bytes(b"same selected release")
+    assert runtime._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])
+    assert not runtime._codex_launch_binaries(tmp_path, 1, binaries[1], 2, binaries[2])
+    binaries[2].chmod(0o666)
+    assert not runtime._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])
+    binaries[2].chmod(0o755)
     monkeypatch.setattr(runtime, "_owner_image_vnode", lambda pid: (0, 0))
-    assert not runtime._same_codex_release(1, binaries[1], 2, binaries[2])
+    assert not runtime._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])

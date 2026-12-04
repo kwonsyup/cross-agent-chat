@@ -1642,21 +1642,36 @@ def _darwin_process_argv(pid: int) -> list[str]:
         raise ChatError("Codex process argv is invalid") from error
 
 
-def _same_codex_release(client_pid: int, client: Path, owner_pid: int, owner: Path) -> bool:
-    # Codex may install separate copies of one release for the TUI and daemon.
-    # Compare bytes from the mapped executable vnodes, never version labels.
+def _codex_launch_binaries(
+    profile: Path, client_pid: int, client: Path, owner_pid: int, owner: Path
+) -> bool:
+    """Verify the mapped images belong to this profile's native packages."""
     if client.name != "codex" or owner.name != "codex":
         return False
-    with client.open("rb") as tui, owner.open("rb") as daemon:
-        left, right = os.fstat(tui.fileno()), os.fstat(daemon.fileno())
-        for pid, metadata in ((client_pid, left), (owner_pid, right)):
-            if _owner_image_vnode(pid) != (metadata.st_dev, metadata.st_ino):
+    for pid, binary in ((client_pid, client), (owner_pid, owner)):
+        st = binary.stat()
+        if _owner_image_vnode(pid) != (st.st_dev, st.st_ino):
+            return False
+    if client.samefile(owner):
+        return True
+    for binary, package in ((client, "standalone"), (owner, "app-server-daemon")):
+        package_root = profile / "packages" / package / "releases"
+        if not binary.is_relative_to(package_root):
+            return False
+        parts = binary.relative_to(package_root).parts
+        if len(parts) not in (2, 3) or parts[1:] not in (("codex",), ("bin", "codex")):
+            return False
+        # Updates may leave the daemon and TUI on independent releases. Only
+        # owner-controlled native install directories provide this exception.
+        path = binary
+        while True:
+            metadata = path.lstat()
+            if metadata.st_uid not in (0, os.getuid()) or metadata.st_mode & 0o022:
                 return False
-        return os.path.samestat(left, right) or (
-            left.st_size == right.st_size
-            and hashlib.file_digest(tui, "sha256").digest()
-            == hashlib.file_digest(daemon, "sha256").digest()
-        )
+            if path == profile:
+                break
+            path = path.parent
+    return True
 
 
 def bind_codex_client(root: Path, device: str, thread_id: str, client_pid: int) -> Route:
@@ -1693,7 +1708,7 @@ def bind_codex_client(root: Path, device: str, thread_id: str, client_pid: int) 
     identity, daemon_binary = recipient_owner_identity("codex", pid, profile)
     if (
         pid == client_pid
-        or not _same_codex_release(client_pid, binary, pid, daemon_binary)
+        or not _codex_launch_binaries(Path(profile), client_pid, binary, pid, daemon_binary)
         or not client.current(thread_id)
     ):
         raise ChatError("Codex client and daemon executable ownership did not match")
