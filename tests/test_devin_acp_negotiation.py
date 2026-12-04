@@ -264,8 +264,9 @@ def test_new_reader_negotiates_acp_host_and_stays_conservative_with_old_brokers(
         assert receiving["mode"] == "devin_acp_hosted"
     else:
         # Fell back to the tool-boundary shape this broker still understands.
-        assert len(requests) == 3
-        assert "include_devin_acp_host" not in requests[2]
+        assert requests[0].get("include_agy") is True
+        assert len(requests) == 4
+        assert "include_devin_acp_host" not in requests[3]
         assert receiving["mode"] == "devin_tool_boundary"
         assert receiving["parked_wake"] is False
         assert receiving["active_turn_input"] is True

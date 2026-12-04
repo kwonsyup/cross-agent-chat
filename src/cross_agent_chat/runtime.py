@@ -238,6 +238,8 @@ UNIQ_UUID_OFFSET: Final = 0
 UNIQ_UNIQUEID_OFFSET: Final = 16
 UNIQ_IDVERSION_OFFSET: Final = 32
 DeliveryMode = Literal[
+    "agy_acp_hosted",
+    "agy_invocation_bound",
     "claude_native_cross_session",
     "codex_stop_bound",
     "codex_experimental_queue",
@@ -247,6 +249,7 @@ DeliveryMode = Literal[
     "devin_acp_hosted",
 ]
 DeliveryMechanism = Literal[
+    "agy_hook",
     "claude_native",
     "native_helper",
     "direct_queue",
@@ -258,6 +261,7 @@ DeliveryMechanism = Literal[
 ]
 DELIVERY_MECHANISMS: Final = frozenset(
     {
+        "agy_hook",
         "claude_native",
         "devin_prompt_bound",
         "devin_tool_boundary",
@@ -278,6 +282,8 @@ class RegistrationInterrupted(SystemExit):
 
 
 def recipient_profile_root(provider: str) -> str:
+    if provider == "agy":
+        return str((Path.home() / ".gemini" / "antigravity-cli").resolve())
     if provider == "devin":
         return str(devin_profile_root())
     value = os.environ.get("CODEX_HOME" if provider == "codex" else "CLAUDE_CONFIG_DIR")
@@ -309,6 +315,8 @@ def recipient_owner_identity(
         raise ChatError("provider process identity is unavailable")
     uid, start_seconds, start_microseconds = _process_identity_facts(pid)
     binary = Path(path_buffer.value.decode()).resolve(strict=True)
+    if provider == "agy" and binary != _provider_binary("agy"):
+        raise ChatError("process does not own the installed Antigravity CLI")
     if provider == "devin" and binary not in devin_binaries():
         raise ChatError("provider process identity is unavailable")
     root = Path(profile_root or recipient_profile_root(provider)).expanduser().resolve(strict=False)
@@ -665,6 +673,13 @@ def _provider_binary(provider: str) -> Path | None:
     if provider == "devin":
         try:
             return devin_binary()
+        except ChatError:
+            return None
+    if provider == "agy":
+        from cross_agent_chat import agy
+
+        try:
+            return agy.binary()
         except ChatError:
             return None
     found = shutil.which("codex")
@@ -1562,6 +1577,20 @@ def register(
         provider == "claude" and raw.get("agent_id")
     ):
         return None
+    return register_route(provider, device, pid, root, session_id, cast(str, raw["cwd"]), alias)
+
+
+def register_route(
+    provider: str,
+    device: str,
+    pid: int,
+    root: Path,
+    session_id: str,
+    cwd: str,
+    alias: str | None,
+    *,
+    lazy: bool = False,
+) -> Route:
     with (
         _registration_sigterm_scope(),
         state_lock(root, "register-" + session_key(cast(Provider, provider), session_id)),
@@ -1581,7 +1610,7 @@ def register(
             provider=provider,
             session_id=session_id,
             device=valid_device(device),
-            cwd=cast(str, raw["cwd"]),
+            cwd=cwd,
             pid=pid,
             owner_identity=owner_identity,
             profile_root=recipient_profile_root(provider),
@@ -1612,7 +1641,7 @@ def register(
                 prior_route
                 if prior_route is not None
                 else registry.upsert_or_reuse_live_owner(
-                    route, anchor=_owner_anchor_document(root, route, owner_binary)
+                    route, anchor=_owner_anchor_document(root, route, owner_binary), lazy=lazy
                 )
             )
             if registered != route:
@@ -2219,9 +2248,9 @@ def courier_accept(
             if courier is None:
                 raise ChatError("Codex courier is unavailable")
             return courier.accept(identifier, body)
-        if route.provider == "devin":
+        if route.provider in {"devin", "agy"}:
             if courier is None:
-                raise ChatError("Devin inbox is unavailable")
+                raise ChatError(f"{route.provider.title()} inbox is unavailable")
             return courier.accept(identifier, body)
         agent = exact_agent(route.session_id, route.cwd)
         target_ref = discover_target_ref(agent["name"])
@@ -2447,6 +2476,8 @@ def _delivery_mode(
 ) -> DeliveryMode:
     if route.provider == "claude":
         return "claude_native_cross_session"
+    if route.provider == "agy":
+        return "agy_invocation_bound"
     if route.provider == "devin":
         return "devin_stop_or_prompt_bound"
     return (
@@ -2463,6 +2494,8 @@ def _delivery_mechanism(
 
     if route.provider == "claude":
         return "claude_native"
+    if route.provider == "agy":
+        return "agy_hook"
     if route.provider == "devin":
         return "devin_prompt_bound"
     if native_helper:
@@ -2484,6 +2517,7 @@ def courier_health(
     devin_tool_boundary_observed: bool = False,
     include_devin_acp_host: bool = False,
     devin_acp_host_observed: bool = False,
+    agy_acp_host_observed: bool = False,
     include_current_boundary: bool = False,
     devin_current_boundary: DevinCurrentBoundary | None = None,
     consumer_kind: CodexConsumerKind | None = None,
@@ -2532,6 +2566,8 @@ def courier_health(
             response["delivery_mode"] = "codex_daemon_input"
         if include_delivery_mechanism:
             response["delivery_mechanism"] = "owning_daemon"
+    if route.provider == "agy" and agy_acp_host_observed and include_delivery_mode:
+        response["delivery_mode"] = "agy_acp_hosted"
     if route.provider == "devin" and include_devin_tool_boundary and devin_tool_boundary_observed:
         # Affirmed only by a receiver whose loaded Devin session has run the
         # tool-boundary hook; an older receiver never sends these values.
@@ -2676,7 +2712,7 @@ def courier_server(
             provider=cast(Provider, provider),
             consumer_kind=consumer_kind,
         )
-        if provider in {"codex", "devin"}
+        if provider in {"codex", "devin", "agy"}
         else None
     )
     daemon_ingress = None
@@ -2843,6 +2879,9 @@ def courier_server(
                                 ),
                                 include_devin_acp_host=(
                                     request.get("include_devin_acp_host") is True
+                                ),
+                                agy_acp_host_observed=(
+                                    route.provider == "agy" and acp_host_observed(root, route)
                                 ),
                                 devin_acp_host_observed=(
                                     route.provider == "devin" and acp_host_observed(root, route)
@@ -3261,6 +3300,8 @@ def _local_target_probe(
             observed_mode is not None
             and observed_mode
             not in {
+                "agy_acp_hosted",
+                "agy_invocation_bound",
                 "claude_native_cross_session",
                 "codex_stop_bound",
                 "codex_experimental_queue",
@@ -3513,6 +3554,7 @@ def _targets_from_tailnet(
     include_devin_acp_host: bool = False,
     include_current_boundary: bool = False,
     include_devin: bool = False,
+    include_agy: bool = False,
     include_external: bool = False,
     include_local_discovery: bool = False,
     node_id: str | None = None,
@@ -3563,8 +3605,9 @@ def _targets_from_tailnet(
         )
         if (
             not isinstance(provider, str)
-            or provider not in {"claude", "codex", "devin", "external"}
+            or provider not in {"claude", "codex", "devin", "agy", "external"}
             or (provider == "external" and not include_external)
+            or (provider == "agy" and not include_agy)
             or (provider == "devin" and not include_devin)
             or not all(isinstance(value, str) for value in values)
             or item.get("status") != "available"
@@ -3575,6 +3618,8 @@ def _targets_from_tailnet(
                     not isinstance(item["delivery_mode"], str)
                     or item["delivery_mode"]
                     not in {
+                        "agy_acp_hosted",
+                        "agy_invocation_bound",
                         "claude_native_cross_session",
                         "codex_stop_bound",
                         "codex_experimental_queue",
@@ -3735,6 +3780,9 @@ def _remote_node_targets(
     if handle is None:
         first, mode_requested = variants[0]
         variants.insert(0, ({**first, "include_local_discovery": True}, mode_requested))
+    if include_devin or include_external:
+        first, mode_requested = variants[0]
+        variants.insert(0, ({**first, "include_agy": True}, mode_requested))
     base: list[Target] | None = None
     base_complete = False
     coverage_negotiated = False
@@ -3786,6 +3834,7 @@ def _remote_node_targets(
                 address,
                 raw,
                 include_delivery_mode=mode_requested,
+                include_agy="include_agy" in payload,
                 **(
                     {"include_delivery_mechanism": True}
                     if "include_delivery_mechanism" in payload
@@ -3846,6 +3895,8 @@ def _remote_node_targets(
             rich_payload["include_current_boundary"] = True
         if include_devin:
             rich_payload["include_devin"] = True
+        if "include_agy" in payload:
+            rich_payload["include_agy"] = True
         if external_negotiated:
             rich_payload["include_external"] = True
         if handle is not None:
@@ -3863,6 +3914,7 @@ def _remote_node_targets(
             include_delivery_mode=True,
             **({"include_delivery_mechanism": True} if mechanism_negotiated else {}),
             include_title=True,
+            include_agy="include_agy" in rich_payload,
             **({"include_owning_daemon": True} if owning_negotiated else {}),
             **({"include_devin_tool_boundary": True} if tool_boundary_negotiated else {}),
             **({"include_devin_acp_host": True} if acp_host_negotiated else {}),
@@ -4032,6 +4084,8 @@ def _delivery_principal(target_provider: str) -> str:
         return "the configured Cross Agent Chat Codex courier"
     if target_provider == "external":
         return "the owner-enrolled Cross Agent Chat external callback"
+    if target_provider == "agy":
+        return "the registered Antigravity inbox"
     if target_provider == "devin":
         return "the configured Cross Agent Chat Devin inbox"
     raise ChatError("target provider is invalid")
@@ -4266,6 +4320,10 @@ def _receiving_qualification(
     }
     tool_boundary = mode == "devin_tool_boundary" and mechanism == "devin_tool_boundary"
     deferred = mode in {"codex_stop_bound", "devin_stop_or_prompt_bound"}
+    if mode == "agy_acp_hosted" and mechanism == "agy_hook":
+        return True, True, "while_idle"
+    if mode == "agy_invocation_bound" and mechanism == "agy_hook":
+        return False, True, "next_turn"
     if owning_daemon:
         return True, True, "while_idle"
     if acp_hosted:
@@ -4359,7 +4417,7 @@ def canonical_source_alias(
         raise ChatError("sender route changed before transport acceptance")
     if isinstance(source, ExternalEndpoint):
         return source.alias
-    if source.provider in {"codex", "devin"}:
+    if source.provider in {"codex", "devin", "agy"}:
         return source.logical_alias or source.alias
     attempt_timeout = (
         AGENTS_TIMEOUT_SECONDS
@@ -5167,7 +5225,7 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
         if binding is None or binding.generation != generation:
             raise ChatError("remote target changed before transport acceptance")
         target_provider = binding.provider
-    if target_provider not in {"claude", "codex", "devin", "external"}:
+    if target_provider not in {"claude", "codex", "devin", "agy", "external"}:
         raise ChatError("remote target provider is invalid")
     failure_reason = REMOTE_TARGET_VALIDATION_FAILURE
     try:
@@ -5589,6 +5647,7 @@ def peers(
     include_devin_acp_host: bool = False,
     include_current_boundary: bool = False,
     include_devin: bool = True,
+    include_agy: bool | None = None,
     include_external: bool = False,
     include_local_discovery: bool = False,
     handle: str | None = None,
@@ -5646,6 +5705,8 @@ def peers(
             # authenticated external sender still refuses the corrupt state.
             external_discovery = "unavailable"
             local_complete = False
+    if include_agy is False or (internal and include_agy is None):
+        targets = [target for target in targets if target.provider != "agy"]
     if not include_devin:
         targets = [target for target in targets if target.provider != "devin"]
     handles = [target.session_key for target in targets]
@@ -7237,4 +7298,11 @@ def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) 
 def authenticate_mcp_sender(
     root: Path, provider: str, parent_pid: int, thread_id: str | None
 ) -> Route:
+    if provider == "agy":
+        from cross_agent_chat import agy
+
+        owner = agy.owner_pid(parent_pid)
+        if owner is None:
+            raise ChatError("exact Antigravity sender is unavailable")
+        parent_pid = owner
     return authenticate_sender(Registry(root).routes(), provider, parent_pid, thread_id)
