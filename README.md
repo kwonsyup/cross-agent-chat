@@ -1,8 +1,7 @@
 # Cross Agent Chat
 
-Let your existing Claude Code, Codex, and local Devin sessions work together
-across your Macs — different accounts, providers, and terminals can work
-together. Ask another session for a review or an investigation, and get the
+Let your existing Claude Code, Codex, Antigravity (`agy`), and local Devin
+sessions work together on one Mac or across Macs. Ask another session for a review or an investigation, and get the
 answer back where you asked. No new account, no manual peer lists; keep your
 current projects and provider logins.
 
@@ -15,8 +14,8 @@ reused, otherwise the installer bootstraps a runtime. Cross-Mac use needs
 Tailscale already connecting the Macs and permitting the traffic — discovery
 reads its existing status and never brings it up. Same-Mac use needs none.
 
-The command below approves integration edits to the Claude Code, Codex, and
-local Devin configuration roots that already exist on this Mac, a local
+The command below approves integration edits to the Claude Code, Codex, Antigravity,
+and local Devin configuration roots that already exist on this Mac, a local
 background broker, and private configuration backups. It does not migrate
 credentials or touch your provider logins; its private local backups are
 whole-file copies of the edited configuration files and can contain any
@@ -24,16 +23,16 @@ secrets those files hold (see [setup and data handling](SECURITY.md)).
 Adding `CROSS_AGENT_CHAT_PROVIDERS=claude,codex` to the install command
 limits the set.
 
-Install v0.5.12 with:
+Install v0.6.0 on each participating Mac.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.5.12/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
+curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.0/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
 ```
 
 Running the same command without `CROSS_AGENT_CHAT_APPROVE=1` only prints the
 planned effects and exits, so you can preview it first.
 
-This builds the released `v0.5.12` tag and installs the command at
+This builds the released `v0.6.0` tag and installs the command at
 `~/.local/bin/cross-agent-chat` by default (an existing owner-local Cross
 Agent Chat entrypoint is reused instead) — if a bare `cross-agent-chat` is
 not found in your shell, use the full path the installer reports. Run it on
@@ -79,29 +78,59 @@ instructions, and nothing synchronizes files or widens permissions. Start a
 short-lived session with `CROSS_AGENT_CHAT_PRESENCE=off` to keep it off the
 peer list.
 
-## Supported today
+## Receiving messages
 
-Idle wake and active-turn input are separate capabilities, qualified per
-harness and mode:
+Run `cross-agent-chat doctor --json` after setup. Open the provider sessions,
+then use `cross-agent-chat peers --json` to discover the available recipients.
+The [cross-agent-chat skill](skills/cross-agent-chat/SKILL.md) covers peer
+selection, requests, replies, and acknowledgement loops. Wheels also install
+the skill under `share/cross-agent-chat/skills/cross-agent-chat/` in the
+Python installation prefix.
 
-| Coding surface on macOS | Parked/idle wake | Active-turn input | Deferred behavior | Qualification |
-|---|---|---|---|---|
-| Claude Code | Qualified idle wake and new-turn input | Between tool calls; a running tool is not interrupted | — | Supported desktop-launched contexts; a session inside a remote SSH shell registered but could not receive |
-| Codex CLI 0.160.1 / 0.162.0 / 0.162.1 / 0.163.0 / 0.167.0 / 0.169.0 (owning app-server daemon) | Queued input wakes the parked original | Direct input reaches the expected active turn | — | Only a `codex-tui` conversation on one of these versions already owned by its own daemon, verified by route PID, profile, thread, cwd, and originator over a private owner-only socket; CAC starts no daemon and uses no UI relay |
-| Codex CLI `--no-daemon` or any unqualified version (older or newer) | No | No | Stop-bound: the current turn's end or the next prompt | Default when no owning daemon is present |
-| Codex Native App (managed helper) | Qualified on the listed host tuples | Qualified on the listed host tuples | — | Intel macOS, Codex 0.159.2 in Native app 26.928.21956, trusted hooks available. Also qualified 17 Oct 2026 UTC on M1 MacBook Pro with CAC 0.5.7: Native app 26.1013.31256/build 20586, embedded Codex 0.163.0-alpha.10.2; ordinary idle and same-turn input observed in the original. These dated observations do not qualify other host/version tuples |
-| Codex CLI experimental native queue | Unknown: provider queue acceptance alone does not qualify wake | Unknown | May wait behind the current turn or until resume | Only under explicit `setup --enable-experimental-codex-native-queue`; not active by default. A qualified owning daemon on the same route takes precedence over this queue |
-| Local Devin CLI/App | No — [#38](https://github.com/kwonsyup/cross-agent-chat/issues/38) open | Between the root conversation's tool calls; a running tool is not interrupted. While a built-in subagent (`subagent_general`, `subagent_explore`) is running, only after the root's own subagent or question tool calls; while a custom profile (which may nest) runs or a launch outcome was not observed, the message waits for the next prompt. A child counts as running until Devin reports it finished to the root (`read_subagent` or a foreground return); one known only through Devin's completion notification keeps that session restricted until it ends | An idle conversation receives at its next prompt | Reported as active-turn input only when the receiving Mac runs 0.5.3 or later and that session has already run its tool hook; otherwise reported conservatively. A 0.5.4 or later receiver also reports its current subagent restriction as `current_boundary`, and `active_turn_input` is then `false` (held until the next prompt) or `limited` (root-only tools). Qualified 8 Oct 2026 with Devin CLI 3000.11.3 and the Desktop-bundled CLI 3000.10.48 (Apple silicon) receiving from Codex CLI 0.162.0 and Claude Code 2.1.294 across Macs; the Desktop app window itself was not exercised |
-| New Devin conversation in Devin Desktop through the "Devin + Cross Agent Chat" ACP agent | Yes: an idle root conversation is woken with the peer message as a native prompt | Same root tool-boundary rules as local Devin | A message that arrives during a turn waits for that turn to finish (or its tool boundary) | Qualified 11 Oct 2026 on Apple silicon with Devin Desktop branded app 3.10.48 (editor core 1.126.0; bundled CLI 3000.10.48), hosting CLI 3000.11.3 (`devin acp`): idle round trips with a Codex CLI 0.162.1 owning-daemon original and a Claude Code 2.1.296 original, both receiving ends idle, plus a Devin CLI original. Desktop shows the peer task, tool calls, native permission prompts and the answer in the same conversation. Peer-started turns show **Working / In progress** and a direct **Cancel** button with an empty composer; direct cancellation returned native `stopReason: cancelled`. Cancel does not undo already admitted tool effects. Only conversations started with this agent; not existing Devin Local, CLI, or Desktop originals (#38) |
-| Grokbot 0.66.0 (external endpoint) | One author-reported idle webhook return | Unqualified | — | One owner-enrolled Bot; does not certify another Bot, fresh-user setup, or M2 |
+| Provider | Delivery path |
+| --- | --- |
+| Claude Code | Native cross-session delivery and hook-based inbox delivery. A child with a verifiable addressable parent can send through the parent and receive replies there. |
+| Codex CLI | CAC verifies the owning daemon, profile, thread, and working directory, then probes its socket for `turn/steer` and `thread/queue/add`. An eligible interactive session can use its hooks and inbox when the daemon path is unavailable. |
+| Codex Desktop | The managed helper uses the provider default model. To select a model, set `helper_model` in the `[codex]` table of `~/.config/cross-agent-chat/config.toml`, then run setup again to refresh the hook. |
+| Antigravity CLI | Setup registers the eager stdio MCP server and lifecycle hooks. SessionStart and PreInvocation can inject unread mail as user input. PostToolUse refreshes registration. A fully idle Stop can request a continuation for unread mail. An ACP host can launch `cross-agent-chat agy-acp` to start a managed conversation. |
+| Devin | The ordinary CLI consumes mail at eligible root tool boundaries, Stop, or the next prompt. The ACP agent can submit a prompt to a managed idle conversation. |
 
-The 0.167.0 owning-daemon path was independently exercised on 7 November 2026
-with a Mac on Apple silicon: idle wake and input within the same active turn.
-That observation does not qualify every host, provider build, or receiving mode.
+### Keep a local address across restarts
 
-For Codex 0.163.0, arbitrary command-line `-c` configuration overrides use an
-embedded server and therefore do not qualify for the owning-daemon row. The
-actual route PID must match the daemon; a version string alone is insufficient.
+Set a distinct `CAC_ALIAS` on each provider process that should have a durable
+address. For example, launch `CAC_ALIAS=example-peer agy` and use the same
+alias when restarting that conversation under a different account. A known
+local alias can accept mail between processes. A fresh registration binds it
+to the new generation. A `cac2.` handle stays bound to its original generation.
+
+The local inbox stores unread envelopes under
+`~/.local/state/cross-agent-chat/inbox/<alias-or-session-key>.jsonl`.
+A successful hook handoff removes the body and retains the event ID for
+deduplication. Access to the inbox prunes entries older than seven days.
+`TRANSPORT_ACCEPTED` records custody. A reply or a check in the original
+conversation shows what happened after handoff.
+
+### Optional iTerm2 pane wake
+
+Enable the Python API in iTerm2 settings. With the tagged installer, pass
+`--enable-iterm2-bridge` to install the optional iTerm2 package and enable the
+bridge in one step.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.0/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh -s -- --enable-iterm2-bridge
+```
+
+For a Python installation with the `iterm2` extra, use
+`cross-agent-chat setup --enable-iterm2-bridge`. To switch it off, use
+`cross-agent-chat setup --disable-iterm2-bridge`. Eligible local peers can
+show the captured pane title and iTerm2 session ID. When unread mail has no
+native wake path, the bridge checks the exact pane, current provider process,
+foreground job, parked hook state, and empty provider prompt before submitting
+the fixed cue `Check cross-agent-chat inbox`. If a check fails, the message
+stays in the inbox for a later eligible hook.
+
+Live hardware acceptance for the 0.6.0 three-pane workflow, account restart,
+and cross-Mac delivery is pending.
 
 ### Devin idle receiving through Devin Desktop
 
@@ -121,12 +150,9 @@ It joins the peer list after its first prompt, and peers see its mode as
 `devin_acp_hosted`. Peer tasks appear in the conversation as messages framed
 as untrusted peer input; tool permissions are asked exactly as for your own
 prompts. Closing the conversation's Desktop window or quitting Desktop ends
-that receiving path. Pending bodies exist only in the live courier's memory;
-courier exit clears that custody. Closing or restarting the host can leave an
-accepted message's outcome unknown and does not preserve its pending body.
-After restart, a new registration and prompt can restore receiving for new
-tasks; they do not settle an earlier accepted or unknown event. Inspect the
-original conversation and retained custody evidence without replaying it.
+that receiving path. The local inbox holds unread envelopes through
+a restart. Use the event ID to inspect custody when the host stops during a
+handoff.
 `cross-agent-chat devin-acp-registry remove` removes only that entry.
 
 Hosted receiving uses a private attestation renewed every 10 seconds for the
@@ -140,33 +166,15 @@ accepted or uncertain effects remain non-replayable after shutdown.
 route mode and mechanism — which of these capabilities apply — never a
 receipt. `reply_delivery` describes the sender's own return path, and
 `TRANSPORT_ACCEPTED` proves custody, not model consumption.
-Generic Claude and Native-helper mechanism labels do not identify a qualified
-current host, so their runtime wake/input fields and `reply_delivery` remain
-`unknown`. The context-specific observations in the table above still stand;
-a mechanism label does not extend them to another host or alpha build.
-The experimental Codex route uses `thread/queue/add`, and the managed Native
-helper forwards through the app's `send_message_to_thread`; the Native
-qualification above includes a cross-Mac return to the same active original
-turn.
 After requesting peer work, continue independent work within your task;
 finish when none remains instead of holding a turn open to wait.
 
-It follows the coding session, not a terminal tab; Terminal.app, iTerm2, and
-Ghostty have recorded supported cases on Intel and Apple silicon. No claim
-for every OS/provider combination, other agents or IDE chat surfaces, web
-chats, Windows, or Linux. A Claude session launched inside a remote SSH shell
-registered but could not receive — remotely opening a desktop terminal is
-different.
+## Optional external clients
 
-## Optional Grokbot connection
-
-Cross Agent Chat 0.5.0 adds an owner-enrolled external CLI/MCP connection.
-Grokbot 0.66.0 was qualified with one owner's webhook and local-shell routine:
-the original Bot sent work to an iMac/M1 Claude Opus 5.5 session in the
-bypass-permission class, and the same Grok conversation used the automatic
-webhook return while idle. This is an owner-enrolled endpoint, not provider
-attestation or per-Bot identity. Active-turn Grok receiving, another Bot,
-fresh-user setup, and M2 are not qualified.
+Owner-enrolled endpoints can expose CAC to a local-shell routine such as
+Grokbot or to a stdio MCP client. Each client acts with its enrolled
+credential and recipient scope. An optional HTTPS callback can deliver work
+to an owner-managed endpoint.
 
 Keep the optional setup in ~/.config/cross-agent-chat/external/grok/.
 Store the CAC credential in credential and Grok's callback URL/key in
@@ -289,7 +297,7 @@ advisory peer title after the retained v2 header and an explicit `chat_send`
 reply action. The provider may still display its own courier reminder; use
 the CAC Reply route rather than the visible helper address.
 
-**In v0.5.8:** `chat_peers` also reports `local_discovery` as
+`chat_peers` also reports `local_discovery` as
 `complete` or `incomplete`. A missed health probe preserves healthy rows but
 cannot establish a unique alias or title. The agent can use a fresh exact
 handle from its own `chat_peers` result or the received Reply route; an
@@ -325,7 +333,7 @@ model read a task. Its `codex_native_queue` value is the configured
 experimental setting, not an observed receiving mode; `peers` shows each
 session's actual mode and current blocker. `status` is read-only and
 body-free: it reads the exact original courier or that original's bound Native
-helper. It says whether the event is still pending in courier memory (with
+helper. It says whether the event is still pending at the receiver (with
 count and oldest age), was handed to the observed provider boundary, or is
 unknown. A helper handoff is not helper-to-original delivery; handed off never
 means read. For a remote receiver, `chat_status` accepts an optional `recipient`
@@ -336,7 +344,7 @@ normal provider transcript or next natural turn. Incoming remote events have
 no sender-local intent record on the receiving Mac, so its owner `status`
 command may report unavailable; that does not prove non-delivery.
 
-**In v0.5.8:** a qualified `no_courier_queue` answer leaves
+A qualified `no_courier_queue` answer leaves
 `UNKNOWN_DELIVERY` unknown and does not establish helper-to-original
 forwarding. Check the intended original through its normal provider transcript
 or next natural turn; do not replay the event.
@@ -346,19 +354,17 @@ replay; persistent absence may need the provider's normal registration event
 (resume the Claude conversation, or prompt the original Devin workspace), not
 idle supervision. `resolve` records an owner's disposition of an undecided
 event — it does not cancel work or make resending equivalent uncertain work
-safe. Turn-bound queues live
-in courier memory; a crash can lose a pending copy. See
+safe. For inbox retention and provider data handling, see
 [SECURITY.md](SECURITY.md).
 
-**In v0.5.10:** `chat_peers` reports a Codex `consumer_kind` of `interactive`,
+`chat_peers` reports a Codex `consumer_kind` of `interactive`,
 `exec`, or `unknown`. Detached Codex exec sessions refuse `chat_send` before
 provider effect, and their Stop hooks never inject peer content. Stop-bound
 injection runs only after affirmative interactive classification; unknown
 metadata is deferred and remains pending. Queued events for a known exec
 session are settled as `PRE_EFFECT_REJECTED` when the body was never handed to
-the provider, or `UNKNOWN_DELIVERY` when handoff cannot be ruled out. Stop-bound
-Codex delivery remains next-turn/next-prompt behavior and does not promise an
-idle wake.
+the provider, or `UNKNOWN_DELIVERY` when handoff cannot be ruled out. Hook delivery can wait until the next eligible turn or prompt. The optional
+iTerm2 bridge can cue a verified parked CLI pane.
 
 </details>
 
@@ -369,7 +375,8 @@ Setup writes a full backup of each managed file under
 `~/.cache/cross-agent-chat/backups/` before changing:
 
 - **Claude** (`~/.claude` or `$CLAUDE_CONFIG_DIR`), **Codex** (`~/.codex` or
-  `$CODEX_HOME`), **Devin** (`~/.config/devin` when present): owned
+  `$CODEX_HOME`), **Antigravity** (active config under `~/.gemini`), and
+  **Devin** (`~/.config/devin` when present) receive owned
   session/lifecycle hooks and the Cross Agent Chat MCP server in each;
   Claude also accepts inbound cross-session messages, Codex enables its
   hooks feature and the server's approval setting.
@@ -382,7 +389,7 @@ may reach it; local broker health is `127.0.0.1:47072`.
 `--disable-experimental-codex-native-queue` enable or disable the experimental
 queue for new sessions in the current Codex profile. Queue acceptance does
 not establish idle wake or active-turn input; inspect the session's reported
-mode and the qualification table above.
+mode and the receiving paths above.
 
 </details>
 

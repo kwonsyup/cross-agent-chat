@@ -8,17 +8,17 @@ console script (`cli:main`).
 
 ```text
 provider session start/prompt hooks
-  → _register / _devin-prompt          (cli.py → runtime.py, devin.py)
-  → route + generation persisted        (core.py)
+  → _register / _devin-prompt / _agy-register   (cli.py → runtime.py, agy.py)
+  → route, generation and optional alias       (core.py)
 
 chat_peers / chat_send / chat_status    (MCP stdio: mcp_server.py session +
                                         cli.py tool dispatch)
   → sender authentication               (runtime.py, devin.py capability)
   → exact destination resolution        (recipient.py tokens + runtime.py
                                          re-attestation)
-  → local courier or remote broker      (runtime.py → tailnet_broker.py)
+  → local courier, inbox or remote broker (runtime.py → core.py / tailnet_broker.py)
   → recipient-local delivery            (claude_runtime.py, codex.py,
-                                         native_helper.py, devin.py;
+                                         native_helper.py, agy.py, devin.py;
                                          Devin: _devin-posttool between tool
                                          calls, _devin-stop, _devin-prompt)
 
@@ -40,7 +40,7 @@ install/setup/uninstall                 (install.sh → cli.py _install-staged
 | `cli.py` | Argument parsing, public commands (`setup`, `doctor`, `peers`, `status`, `resolve`, `uninstall`), owner-managed `external enroll/configure-scope/configure-callback/rotate/revoke`, one-shot `external-call`, stdio `external-mcp`, hidden provider hook/service entrypoints (`_`-prefixed), and MCP tool dispatch. |
 | `mcp_server.py` | The stdio MCP surface itself: bounded frame reading, JSON-RPC batch handling, strict initialize lifecycle, request-ID validation, ping, and `chat_send` argument normalization. |
 | `recipient.py` | Versioned opaque recipient endpoint tokens (`cac2.`): minting and strict parsing. A remote token pins session key + route generation to a stable Tailnet node; a local token pins them to the issuing state root. |
-| `core.py` | Route identity, content-free intent records, validation, private atomic persistence, state locks, and the private per-generation owner image anchor sidecar (`owner-<generation>.json`). This is where durable product state is defined. |
+| `core.py` | Route identity, durable local alias bindings, atomic per-recipient JSONL inboxes, body-free intent records, locks, and the private per-generation owner image anchor (`owner-<generation>.json`). |
 | `external.py` | Owner-enrolled endpoint IDs, credential verifiers, generation, exact recipient scope, generation-fenced scope replacement, revocation/rotation, and private callback references. Revocation removes CAC's callback copy, not the owner's credential/config source files. The context label is not provider attestation; these records live outside the native route registry. |
 | `external_callback.py` | Owner-configured bounded HTTPS POST with hostname/TLS checks, no redirects, and content-free outcome. A busy endpoint is an explicit pre-effect refusal; a 2xx is transport custody only, not model receipt, wake, or completion. |
 | `runtime.py` | Hook registration, native and owner-enrolled sender authentication, peer discovery, token minting during listing and re-attestation during send, local/external recipients, local couriers (bounded per-connection worker seats; one serialized effect at a time, with admission fenced against shutdown acknowledgement and route rotation), socket framing/transport, Codex native queue plumbing, owner image anchors (built at registration; read by the anchored owner checks), reply-readiness reporting. Largest module; several responsibilities share it. |
@@ -48,8 +48,10 @@ install/setup/uninstall                 (install.sh → cli.py _install-staged
 | `tailnet_broker.py` | Owner-local broker: listener, admission, per-request authorization dispatch, refusal lane. |
 | `remote.py` / `transport.py` | Strict parsing and serialization of the trusted Tailnet envelope (`remote` parses inbound, `transport` builds outbound). |
 | `claude_runtime.py` | Claude Code discovery, constrained helper couriers, the exact argument-supply delivery gate, transient body file, receipt classification. |
-| `codex.py` | Codex CLI process-memory courier and Stop-bound handoff, stdio app-server metadata and experimental queue operations. |
-| `codex_daemon.py` | Owning-daemon ingress for `codex-tui` 0.160.1, 0.162.0, 0.162.1, 0.163.0, 0.167.0, and 0.169.0 originals: a private owner-only Unix WebSocket admitted by route-owner PID with exact profile, thread, cwd, and originator checks; `thread/queue/add` wakes a parked original and `turn/steer` with a pinned `expectedTurnId` inputs the expected active turn. CAC starts no daemon, resumes no thread, changes no permission, and never retries an uncertain effect; missing or unqualified routes stay Stop-bound. |
+| `agy.py` | Antigravity process ownership, registration, PreInvocation inbox delivery, Stop continuation cue, and the managed ACP entry point. |
+| `iterm2_bridge.py` | Optional pane registration, foreground and empty-prompt checks, generation fencing, and one wake cue for an unread event in a parked pane. |
+| `codex.py` | Codex courier, hook-bound handoff, provider metadata, and experimental queue operations. |
+| `codex_daemon.py` | Checks the private socket owner and thread, probes `thread/queue/add` and `turn/steer`, and directs input to the expected original turn. Ambiguous effects remain uncertain. |
 | `native_helper.py` | Shared provider hook recipes/defaults and the private, body-free binding between original Codex conversations and managed native helpers. |
 | `devin.py` | Devin lifecycle-hook parsing, the filesystem-backed single-use capability store, and the content-free subagent lifecycle record that holds Stop/PostToolUse delivery to root-only boundaries (built-in profiles) or to the next prompt (custom profiles, unobserved launches) while a subagent may run (`atomic_json` + `state_lock`). |
 | `devin_acp.py` | `devin-acp` ACP mediator between a host and the native `devin acp` engine it launches: remaps host request ids into one adapter-owned id space, passes engine permission requests through, writes every engine-bound frame from one ordered queue, serializes prompts per session, and while a session is idle acknowledges one message from that exact route's courier and submits it as a native `session/prompt` (host prompts wait for real completion; a host cancel stops the peer turn and answers queued prompts). Also adds/removes only its own local ACP registry entry. The private `devin-acp-host-*` attestation in `devin.py` lets the courier report `devin_acp_hosted` only while that adapter is alive, is the engine's parent, and relays that exact session. |
@@ -106,9 +108,9 @@ alone proves that an active recipient consumed an envelope.
 - **Exact recipient selection:** `recipient.py` mints/parses endpoint tokens;
   `runtime.py` re-attests session key + generation + presenting endpoint at
   send time. Raw pre-upgrade handles, stale generations, ambiguous names, and
-  name selection against an incomplete roster refuse before effect; an exact
-  token needs only its own endpoint to answer. There is no binding store —
-  tokens are self-contained. Codex peers also accept an exact provider title
+  roster-based name selection against an incomplete roster refuse before effect; an exact
+  token needs only its own endpoint to answer. Tokens are self-contained.
+  Local logical aliases resolve through durable generation bindings in `aliases/`. Codex peers also accept an exact provider title
   and owner-enrolled external endpoints their exact endpoint name, but only
   when the metadata is complete and exactly one matches; incomplete metadata
   or duplicates refuse before any effect.
@@ -141,9 +143,14 @@ alone proves that an active recipient consumed an envelope.
   so every event id stays uniquely owned and checkable.
 - **Owned configuration writes:** `install.py:_payloads` and the transaction
   layer around it; backups in `_backup` under `~/.cache/cross-agent-chat/`.
-- **Message bodies:** transient gate file (`claude_runtime.py`), courier
-  memory (`codex.py`), provider queue/transcript (experimental path) — never
-  durable product state.
+- **Inbox custody.** `core.py:Inbox` stores unread bodies under
+  `inbox/<alias-or-session-key>.jsonl`. Alias registration and hook drain
+  share a lock. Handoff removes the body. Event IDs and digests survive for
+  deduplication until TTL pruning on inbox access. Native Claude delivery
+  uses a transient gate file, and providers may keep their own queue or transcript.
+- **Bundled skill.** `skills/cross-agent-chat/SKILL.md` contains peer selection
+  and reply guidance. The wheel installs the same file under
+  `share/cross-agent-chat/skills/cross-agent-chat/`.
 
 ## External-client contract
 
@@ -197,7 +204,9 @@ attestation or per-Bot isolation.
 
 | Area | Files |
 |---|---|
-| State/identity/recipient tokens | `test_core.py`, `test_recipient_binding.py`, `test_recipient_selection.py`, `test_issue9_regressions.py` |
+| Antigravity hooks and MCP setup | `test_agy_runtime.py`, `test_agy_setup.py` |
+| Optional iTerm2 adapter | `test_iterm2_bridge.py`, `test_iterm2_setup.py` |
+| State/identity/recipient tokens | `test_durable_inbox.py`, `test_core.py`, `test_recipient_binding.py`, `test_recipient_selection.py`, `test_issue9_regressions.py` |
 | Owner-enrolled external endpoints (including the optional Grok CLI/MCP path) | `test_external.py` |
 | Owner anchor / update continuity | `test_owner_anchor.py` |
 | MCP protocol/tools | `test_mcp.py`, `test_mcp_protocol.py`, `test_native_helper_mcp.py` |
@@ -212,33 +221,9 @@ the matching `test_*` imports before reorganizing.
 
 ## Local Devin idle receiving
 
-Devin CLI 3000.11.3 and the Desktop-bundled CLI 3000.10.48 expose lifecycle
-hooks and `devin acp`. Their supported interfaces do not establish an
-external attachment to the already-running local original's owned session.
-Hooks run at prompts or active-turn boundaries, so they do not wake an idle
-original. `--resume` in another process and the Cloud message API do not
-prove this outcome. [Issue #38](https://github.com/kwonsyup/cross-agent-chat/issues/38)
-remains open.
-
-A host can instead create its original through ACP and retain that input
-channel from launch. `devin_acp.py` implements that explicit lifecycle for
-Devin Desktop's local ACP registry: conversations started with the
-"Devin + Cross Agent Chat" agent receive while idle. This does not attach to
-an already-running ordinary CLI or built-in Desktop original, so #38 stays
-open for those. The earlier Desktop 3.10.48 qualification did not expose
-busy/Stop for peer turns. The current mediator projects its existing prompt
-lifecycle through that Desktop v1 consumer's notification-level
-`cognition.ai/session` metadata, allowing direct `session/cancel` without a
-synthetic human prompt. Other client names or protocol versions receive no
-Desktop status projection; no unnegotiated v2 `state_update` is sent. The
-current live Desktop qualification observed Working / In progress and direct
-Cancel with an empty composer, followed by native `stopReason: cancelled`;
-already admitted tool effects can still complete. The branded app was 3.10.48,
-editor core 1.126.0, bundled CLI 3000.10.48, and hosted CLI 3000.11.3.
-
-The adapter renews the private current nonclosing-session membership every
-10 seconds. Process birth and parentage checks remain load-bearing; a 45-second
-freshness lease limits stale qualification if both rewrite and unlink fail.
-Shutdown serializes invalidation where possible, bounds lock/drain/terminate/
-kill/reap waits, and aborts a nonblocking writer on escalation before closing
-its input. A surviving pipe reader cannot retain the writer indefinitely.
+Ordinary Devin conversations consume unread mail at eligible root hook
+boundaries. With the optional iTerm2 bridge, a verified parked CLI pane can
+receive a wake cue. An ACP host can instead start a managed `devin acp`
+conversation through `cross-agent-chat devin-acp`. The adapter checks process
+birth, parentage, current membership, and a 45-second attestation lease before
+advertising hosted wake. Closing the host ends that managed input path.

@@ -2748,7 +2748,7 @@ def courier_server(
     )
     # One opaque incarnation per courier process: a same-generation restart
     # answers inspect with a different value, so a reader can tell the courier
-    # that holds pending memory now from the one that may have accepted it.
+    # answering now from the one that may have accepted an earlier event.
     incarnation = str(uuid4())
     bound = path.lstat()
     # Many listers probe health at once while a delivery occupies the effect
@@ -2839,7 +2839,7 @@ def courier_server(
                             return
                         # Read-only and body-free: inspect never enqueues,
                         # wakes, acknowledges, or reorders anything, and the
-                        # answer carries only volatile custody state.
+                        # answer contains only custody metadata.
                         observation = (
                             courier.inspect(identifier)
                             if courier is not None
@@ -4384,8 +4384,8 @@ def destination_receiving(target: Target | None) -> dict[str, object]:
     A Stop/prompt boundary cannot wake a parked original or inject into its active
     turn. Queue and native mechanisms need host-specific proof for those stronger
     promises; a health response alone does not provide that proof. The owning
-    daemon's admitted versions are separately qualified for parked queue wake and
-    expected-active-turn steer; qualification still is not an event receipt.
+    daemon path verifies the actual socket owner, original thread, and support
+    for queue and expected-active-turn steer before advertising either capability.
     A Devin route reports active-turn input only as the negotiated
     ``devin_tool_boundary`` mode, which its receiver affirms after its loaded
     session ran the tool hook; the legacy Devin mode stays deferred. Neither

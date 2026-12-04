@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0 - 2026-12-03
+
+- Bind a local logical recipient with `CAC_ALIAS`. A new process can reclaim
+  the alias after a restart, including after a provider account switch.
+  Local JSONL inboxes retain unread messages, deduplicate event IDs, and
+  prune expired rows on access. Verified child sessions can send through an
+  addressable parent and return a parent reply route.
+- Add Antigravity CLI registration, hook-based user input, eager MCP tools,
+  and the `agy-acp` entry point for managed ACP conversations.
+- Probe the owning Codex socket for input methods. Ineligible sessions use
+  their available hook/inbox path. The Codex Desktop helper uses the provider
+  model default or an explicit `[codex].helper_model` setting.
+- Add opt-in iTerm2 pane identification and a guarded parked-session wake
+  cue. The iTerm2 Python package is an optional extra.
+- Include the public cross-agent-chat skill in the source archive and wheel.
+  Live hardware acceptance for the three-pane and cross-Mac scenarios is pending.
+
 ## 0.5.12 - 2026-11-22
 
 - Silence the Claude-provider hook when another harness invokes it. Devin CLI
@@ -297,9 +314,9 @@
   use, including exact recipient scoping, secure credential-file handling,
   configurable HTTPS callback delivery, and revoke/rotation controls.
 - Grokbot 0.66.0 completed one owner-enrolled webhook/local-shell round trip
-  to an iMac/M1 Claude Opus 5.5 original in bypass-permission mode and used
+  to a macOS Claude Opus 5.5 original in bypass-permission mode and used
   the automatic idle return in the same Grok conversation. This does not
-  qualify active-turn Grok receiving, other Bots, fresh-user setup, M2, or
+  qualify active-turn Grok receiving, other Bots, fresh-user setup, other hosts, or
   provider-attested Bot identity. Existing Native and owner CLI Stop-bound
   behaviors retain their prior scoped evidence.
 
@@ -349,8 +366,8 @@
 - `chat_send` no longer fuzzy-resolves a non-handle recipient: `to` must be
   an opaque handle or match exactly one discovered peer's alias
   (case-insensitive), else it refuses before any intent or provider effect.
-  Near aliases such as `...:Kluro` can no longer silently land on
-  `...:W_Kluro_2Oct1PM`. The human CLI keeps its fuzzy `send_local` path.
+  A partial project name can no longer silently select a similarly named
+  session. The human CLI keeps its fuzzy `send_local` path.
 - A send whose bounded pre-effect retry pause spends the last deadline room
   now marks its intent `PRE_EFFECT_REJECTED` and raises the decided
   busy/capacity error instead of leaving the row pending.

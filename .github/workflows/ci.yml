@@ -28,14 +28,15 @@ jobs:
           python -m venv "$RUNNER_TEMP/wheel-smoke"
           "$RUNNER_TEMP/wheel-smoke/bin/python" -m pip install --upgrade pip 'setuptools>=84.1.0'
           "$RUNNER_TEMP/wheel-smoke/bin/python" -m pip install dist/*.whl
-          test "$("$RUNNER_TEMP/wheel-smoke/bin/cross-agent-chat" --version)" = "cross-agent-chat 0.5.12"
+          expected_version=$(python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')
+          test "$("$RUNNER_TEMP/wheel-smoke/bin/cross-agent-chat" --version)" = "cross-agent-chat $expected_version"
           mkdir -p "$RUNNER_TEMP/doctor-home"
           set +e
           HOME="$RUNNER_TEMP/doctor-home" "$RUNNER_TEMP/wheel-smoke/bin/cross-agent-chat" doctor --json > "$RUNNER_TEMP/doctor.json"
           status=$?
           set -e
           test "$status" -eq 1
-          python -c 'import json,sys; value=json.load(open(sys.argv[1])); assert value == {"codex_native_queue":"stop-bound","integration":"needs setup","local_broker":"unavailable","next":"cross-agent-chat setup","remote_trust":"tailscale_acl","version":"0.5.12"}' "$RUNNER_TEMP/doctor.json"
+          python -c 'import json,sys; value=json.load(open(sys.argv[1])); assert value == {"codex_native_queue":"stop-bound","integration":"needs setup","local_broker":"unavailable","next":"cross-agent-chat setup","remote_trust":"tailscale_acl","version":sys.argv[2]}' "$RUNNER_TEMP/doctor.json" "$expected_version"
       - name: Inspect wheel and sdist contents
         run: |
           python - <<'PY'
@@ -49,15 +50,22 @@ jobs:
               wheel_names = archive.namelist()
           with tarfile.open(sdist) as archive:
               sdist_names = archive.getnames()
+          skill = "skills/cross-agent-chat/SKILL.md"
+          assert any(name.endswith("/share/cross-agent-chat/" + skill) for name in wheel_names)
+          assert any(name.endswith("/" + skill) for name in sdist_names)
           names = wheel_names + sdist_names
           prohibited = (
               ".product-proof.json",
               "current-phase.json",
               "evidence/current-slice.md",
               "AGENTS.md",
-              "Kwon-AI-Workflows",
           )
           assert not any(marker in name for marker in prohibited for name in names)
+          wheel_roots = {name.split("/", 1)[0] for name in wheel_names}
+          assert wheel_roots == {
+              "cross_agent_chat", wheel.name.split("-py3")[0] + ".dist-info",
+              wheel.name.split("-py3")[0] + ".data",
+          }
           assert any(name.endswith("/SECURITY.md") for name in sdist_names)
           assert any(name.endswith("/CHANGELOG.md") for name in sdist_names)
           PY

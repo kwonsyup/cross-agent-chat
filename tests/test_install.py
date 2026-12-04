@@ -25,7 +25,7 @@ import pytest
 import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
-from cross_agent_chat import cli, runtime
+from cross_agent_chat import __version__, cli, runtime
 from cross_agent_chat.cli import parser
 from cross_agent_chat.codex import CodexCourier
 from cross_agent_chat.core import ChatError, Registry, Route
@@ -286,7 +286,7 @@ def test_published_install_references_match_package_version() -> None:
     install_script = (root / "install.sh").read_text()
     assert f"git+https://github.com/kwonsyup/cross-agent-chat.git@v{version}" in install_script
     readme = (root / "README.md").read_text()
-    assert f"Install v{version} with:" in readme
+    assert f"Install v{version} on each participating Mac." in readme
     install_url = (
         f"https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v{version}/install.sh"
     )
@@ -299,9 +299,6 @@ def test_published_install_references_match_package_version() -> None:
     from cross_agent_chat.codex import _client_info
 
     assert _client_info() == {"name": "cross-agent-chat", "version": version}
-    ci = (root / ".github/workflows/ci.yml").read_text()
-    assert re.findall(r"cross-agent-chat (\d+\.\d+\.\d+)", ci) == [version]
-    assert re.findall(r'"version":"(\d+\.\d+\.\d+)"', ci) == [version]
 
 
 def test_staged_install_parser_accepts_explicit_device(tmp_path: Path) -> None:
@@ -713,7 +710,7 @@ def test_doctor_reports_the_selected_profile_queue_mode(
         "restore may work, but verify CAC tools with a version or discovery check; "
         "approve the new Cross Agent Chat hooks if Codex asks (Codex CLI: /hooks)",
         "remote_trust": "tailscale_acl",
-        "version": "0.5.12",
+        "version": __version__,
     }
 
 
@@ -838,7 +835,7 @@ def test_doctor_omits_the_terminal_diagnostic_without_the_marker(
         "restore may work, but verify CAC tools with a version or discovery check; "
         "approve the new Cross Agent Chat hooks if Codex asks (Codex CLI: /hooks)",
         "remote_trust": "tailscale_acl",
-        "version": "0.5.12",
+        "version": __version__,
     }
 
     assert cli.run(parser().parse_args(["doctor"])) == 0
@@ -4089,7 +4086,7 @@ def test_staged_install_executes_non_relocated_venv_after_cutover(
         f"#!{stage / 'bin' / 'python'}\n"
         "import sys\n"
         "if sys.argv[1:] == ['--version']:\n"
-        "    print('cross-agent-chat 0.5.12')\n"
+        f"    print('cross-agent-chat {__version__}')\n"
         "elif sys.argv[1:] == ['_broker', '--help']:\n"
         "    print('broker help')\n"
         "else:\n"
@@ -4115,7 +4112,7 @@ def test_staged_install_executes_non_relocated_venv_after_cutover(
         check=False,
     )
     assert completed.returncode == 0
-    assert completed.stdout.strip() == "cross-agent-chat 0.5.12"
+    assert completed.stdout.strip() == f"cross-agent-chat {__version__}"
     assert stage.exists()
 
 
@@ -5557,7 +5554,7 @@ def test_verify_requires_loaded_responsive_background_broker(
             "schema_version": 1,
             "status": "READY",
             "pid": 4242,
-            "version": "0.5.12",
+            "version": __version__,
             "module_path": str(module),
         },
     )
@@ -5735,7 +5732,7 @@ def test_broker_health_uses_bounded_ten_second_local_request(
             "schema_version": 1,
             "status": "READY",
             "pid": 4242,
-            "version": "0.5.12",
+            "version": __version__,
             "module_path": str(module),
         }
 

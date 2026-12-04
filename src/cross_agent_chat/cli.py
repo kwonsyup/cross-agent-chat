@@ -954,7 +954,7 @@ def parser() -> argparse.ArgumentParser:
     setup_native_queue.add_argument(
         "--enable-experimental-codex-native-queue",
         action="store_true",
-        help="persist the version-bound experimental Codex queue for this active profile",
+        help="enable the experimental Codex queue for this active profile",
     )
     setup_native_queue.add_argument(
         "--disable-experimental-codex-native-queue",
