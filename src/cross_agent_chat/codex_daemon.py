@@ -1,10 +1,8 @@
 """Exact original input through an already running, owning Codex CLI daemon.
 
 No daemon is started, thread resumed, permission changed, or failed effect retried.
-The qualified 0.160.1, 0.162.0, 0.162.1, 0.163.0, 0.167.0, and 0.169.0 protocols use
-a private Unix WebSocket.
-queue/add wakes an idle TUI original; steer targets the exact active turn without
-interrupting tools.
+The private owner socket is checked for queue/add and steer support before use.
+Idle input targets the original queue and active input targets the exact turn.
 """
 
 from __future__ import annotations
@@ -30,13 +28,14 @@ from cross_agent_chat.core import (
     valid_uuid,
 )
 
-SUPPORTED_VERSIONS: Final = frozenset(
-    {"0.160.1", "0.162.0", "0.162.1", "0.163.0", "0.167.0", "0.169.0"}
-)
 PROBE_SECONDS: Final = 2.0
 ACCEPT_SECONDS: Final = 10.0
 MAX_RESPONSE_BYTES: Final = 256 * 1024
 LOCAL_PEERPID: Final = 2  # Darwin sys/un.h, SOL_LOCAL = 0
+
+
+class DaemonMethodUnavailable(ChatError):
+    """The authenticated owner rejected an unknown method before any effect."""
 
 
 class _Client:
@@ -183,7 +182,7 @@ class _Client:
                 return json.loads(message.decode("utf-8"))
 
     def call(
-        self, method: str, params: dict[str, object], *, effect: bool = False
+        self, method: str, params: dict[str, object], *, effect: bool = False, probe: bool = False
     ) -> dict[str, object]:
         self.identifier += 1
         identifier = self.identifier
@@ -203,12 +202,27 @@ class _Client:
                 raise ChatError("Codex daemon response is contradictory")
             error = value.get("error")
             if isinstance(error, dict):
-                if not effect or error.get("code") in {-32600, -32601, -32602}:
+                code, message = error.get("code"), error.get("message")
+                if probe and (
+                    code == -32602
+                    or (code == -32600 and message == "Invalid request: missing field `threadId`")
+                ):
+                    # Empty params identify a recognized method without naming
+                    # a thread, selecting a turn, or submitting any input.
+                    return {}
+                if code == -32601 or (
+                    code == -32600
+                    and isinstance(message, str)
+                    and message.startswith(f"Invalid request: unknown variant `{method}`")
+                ):
+                    self.effect_attempted = False
+                    raise DaemonMethodUnavailable("Codex daemon input method is unavailable")
+                if not effect or code in {-32600, -32602}:
                     self.effect_attempted = False
                     raise ChatError("Codex daemon rejected input before acceptance")
                 raise UnknownDeliveryError("Codex owning daemon delivery is unknown")
             result = value.get("result")
-            if "error" in value or not isinstance(result, dict):
+            if probe or "error" in value or not isinstance(result, dict):
                 raise ChatError("Codex daemon response is invalid")
             return cast(dict[str, object], result)
 
@@ -218,6 +232,7 @@ class CodexDaemonIngress:
 
     def __init__(self, endpoint: Path, route: Route) -> None:
         self.endpoint, self.route = endpoint, route
+        self.available = True
 
     def _thread(self, client: _Client) -> dict[str, object]:
         result = client.call(
@@ -240,6 +255,11 @@ class CodexDaemonIngress:
         client = _Client(self.endpoint, self.route, PROBE_SECONDS)
         try:
             self._thread(client)
+            try:
+                for method in ("thread/queue/add", "turn/steer"):
+                    client.call(method, {}, probe=True)
+            except (ChatError, OSError, EOFError, ValueError):
+                self.available = False
         finally:
             client.close()
 
@@ -292,6 +312,9 @@ class CodexDaemonIngress:
                 "to": self.route.logical_alias or self.route.alias,
                 "provider": "codex",
             }
+        except DaemonMethodUnavailable:
+            self.available = False
+            raise
         except (OSError, EOFError, ValueError, ChatError) as error:
             if isinstance(error, UnknownDeliveryError) or (client and client.effect_attempted):
                 raise UnknownDeliveryError(
@@ -326,8 +349,6 @@ def discover_daemon_ingress(
         if (
             not isinstance(report, dict)
             or report.get("status") != "running"
-            or not isinstance(report.get("appServerVersion"), str)
-            or report.get("appServerVersion") not in SUPPORTED_VERSIONS
             or not isinstance(report.get("socketPath"), str)
         ):
             return None
