@@ -59,7 +59,7 @@ from cross_agent_chat.runtime import MCP_TOOL_TIMEOUT_SECONDS
 from cross_agent_chat.tailnet import LOCAL_BROKER_HOST, LOCAL_BROKER_PORT, valid_tailnet_address
 
 SERVER_NAME: Final = "cross-agent-chat"
-OWNED_CODEX_TOOLS: Final[tuple[str, ...]] = ("chat_peers", "chat_send", "chat_status")
+OWNED_MCP_TOOLS: Final[tuple[str, ...]] = ("chat_peers", "chat_send", "chat_status")
 LAUNCH_AGENT_LABEL: Final = "io.github.kwonsyup.cross-agent-chat"
 BROKER_HEALTH_ATTEMPTS: Final = 300
 BROKER_HEALTH_INTERVAL_SECONDS: Final = 0.25
@@ -968,7 +968,11 @@ def _remove_server(value: dict[str, object]) -> None:
 
 def _mcp_route(executable: Path, provider: str, device: str) -> dict[str, object]:
     return {
-        **({"eager": True} if provider == "agy" else {"type": "stdio"}),
+        **(
+            {"tools": {tool: {"eager": True} for tool in OWNED_MCP_TOOLS}}
+            if provider == "agy"
+            else {"type": "stdio"}
+        ),
         "command": str(executable),
         "args": ["_mcp", "--provider", provider, "--device", device],
         "env": {},
@@ -1095,7 +1099,7 @@ def _remove_owned_codex_tool_approval_overrides(text: str) -> str:
             tools = server.get("tools")
             if isinstance(tools, MutableMapping):
                 preserved_tools = copy.deepcopy(tools)
-                for name in OWNED_CODEX_TOOLS:
+                for name in OWNED_MCP_TOOLS:
                     tool = preserved_tools.get(name)
                     if isinstance(tool, MutableMapping):
                         tool.pop("approval_mode", None)
@@ -1395,7 +1399,7 @@ class Installer:
             )
         if "agy" in self.providers:
             effects.append(
-                "Antigravity CLI: register the eager MCP server and install inbox hooks."
+                "Antigravity CLI: register the three eager MCP tools and install inbox hooks."
             )
         if "devin" in self.providers:
             effects.append(
@@ -2987,7 +2991,7 @@ class Installer:
                 if codex_tools is not None:
                     if not isinstance(codex_tools, dict):
                         return False
-                    for name in OWNED_CODEX_TOOLS:
+                    for name in OWNED_MCP_TOOLS:
                         tool = codex_tools.get(name)
                         if not isinstance(tool, dict):
                             continue

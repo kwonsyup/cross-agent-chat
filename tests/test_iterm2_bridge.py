@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,7 +15,8 @@ from uuid import uuid4
 import pytest
 
 from cross_agent_chat import iterm2_bridge as bridge
-from cross_agent_chat.core import Inbox, Registry, Route, atomic_bytes
+from cross_agent_chat import runtime
+from cross_agent_chat.core import CodexClient, Inbox, ProcessFacts, Registry, Route, atomic_bytes
 
 
 def _route(root: Path) -> Route:
@@ -75,6 +77,18 @@ def test_bridge_remains_inert_without_private_enabled_marker_and_pane(
             2,
             True,
         ),
+        (
+            "agy",
+            [
+                "──────",
+                ">\x00Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+                "──────",
+            ],
+            2,
+            True,
+        ),
+        ("agy", ["──────", ">", "──────", "? for shortcuts\x00Accept-edits mode"], 2, True),
+        ("agy", ["──────", "> \x00draft", "──────"], 2, False),
         ("agy", ["──────", "> draft", "──────"], 2, False),
         ("agy", ["──────", "> ", "another line of the draft", "──────"], 2, False),
         ("agy", ["output", "> ", "──────"], 2, False),
@@ -153,7 +167,7 @@ def test_wake_only_once_in_original_foreground_idle_pane(
     assert not bridge.wake_if_parked(tmp_path, route, native_wake=False)
     inbox.put(str(uuid4()), "message that must stay in the inbox")
     assert not bridge.wake_if_parked(tmp_path, route, native_wake=True)
-    variables["jobPid"] = str(route.pid + 1)
+    variables["jobPid"] = "invalid"
     assert not bridge.wake_if_parked(tmp_path, route, native_wake=False)
     variables["jobPid"] = str(route.pid)
     session.session_id = str(uuid4())
@@ -207,3 +221,40 @@ def test_foreground_process_group_matches_exact_tty(
 ) -> None:
     monkeypatch.setattr(subprocess, "run", Mock(return_value=SimpleNamespace(stdout=output)))
     assert bridge._foreground(12, "/dev/ttys012") is expected
+
+
+@pytest.mark.parametrize(
+    ("bound_client", "job", "parent", "executable", "group", "foreground", "expected"),
+    [
+        (False, 21, 20, "/usr/bin/caffeinate", 10, True, True),
+        (True, 21, 10, "/usr/bin/caffeinate", 10, True, True),
+        (False, 21, 10, "/usr/bin/caffeinate", 10, True, False),
+        (True, 21, 19, "/usr/bin/caffeinate", 10, True, False),
+        (True, 21, 10, "/usr/bin/caffeinate", 18, True, False),
+        (True, 21, 10, "/usr/bin/caffeinate", 10, False, False),
+        (False, 21, 20, "/bin/sh", 10, True, False),
+        (True, 21, 10, "/tmp/caffeinate", 10, True, False),
+        (False, 20, 10, "/bin/example", 10, False, False),
+        (True, 20, 10, "/bin/example", 10, True, True),
+    ],
+)
+def test_only_the_provider_or_its_foreground_sleep_inhibitor_can_own_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bound_client: bool,
+    job: int,
+    parent: int,
+    executable: str,
+    group: int,
+    foreground: bool,
+    expected: bool,
+) -> None:
+    client = CodexClient(20, 1, 0, "/tmp/example/relay.sock", 10) if bound_client else None
+    route = replace(
+        _route(tmp_path), pid=11 if bound_client else 20, logical_alias="example", client=client
+    )
+    monkeypatch.setattr(bridge, "_foreground", lambda pid, tty: pid == 20 and foreground)
+    monkeypatch.setattr(os, "getpgid", {20: 10, 21: group}.__getitem__)
+    monkeypatch.setattr(runtime, "_hook_invoker_binary", lambda pid: Path(executable))
+    monkeypatch.setattr(bridge, "process_facts", lambda pid: ProcessFacts(parent, 1, 0))
+    assert bridge._foreground_job(route, str(job), "/dev/ttys012") is expected

@@ -92,7 +92,7 @@ Python installation prefix.
 | Claude Code | Native cross-session delivery and hook-based inbox delivery. A child with a verifiable addressable parent can send through the parent and receive replies there. |
 | Codex CLI | CAC verifies the owning daemon, profile, thread, and working directory, then probes its socket for `turn/steer` and `thread/queue/add`. An eligible interactive session can use its hooks and inbox when the daemon path is unavailable. |
 | Codex Desktop | The managed helper uses the provider default model. To select a model, set `helper_model` in the `[codex]` table of `~/.config/cross-agent-chat/config.toml`, then run setup again to refresh the hook. |
-| Antigravity CLI | Setup registers the eager stdio MCP server and lifecycle hooks. SessionStart and PreInvocation can inject unread mail as user input. PostToolUse refreshes registration. A fully idle Stop can request a continuation for unread mail. An ACP host can launch `cross-agent-chat agy-acp` to start a managed conversation. |
+| Antigravity CLI | Setup makes the three CAC tools eager in the stdio MCP configuration and registers lifecycle hooks. SessionStart and PreInvocation can inject unread mail as user input. PostToolUse refreshes registration. A fully idle Stop can request a continuation for unread mail. An ACP host can launch `cross-agent-chat agy-acp` to start a managed conversation. |
 | Devin | The ordinary CLI consumes mail at eligible root tool boundaries, Stop, or the next prompt. The ACP agent can submit a prompt to a managed idle conversation. |
 
 ### Keep a local address across restarts
