@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.1/in
 Running the same command without `CROSS_AGENT_CHAT_APPROVE=1` only prints the
 planned effects and exits, so you can preview it first.
 
-This builds the `v0.6.1` tag and installs the command at
+The installer requires the released `v0.6.1` tag and installs the command at
 `~/.local/bin/cross-agent-chat` by default (an existing owner-local Cross
 Agent Chat entrypoint is reused instead) — if a bare `cross-agent-chat` is
 not found in your shell, use the full path the installer reports. Run it on
