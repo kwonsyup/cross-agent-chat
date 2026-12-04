@@ -32,6 +32,7 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from cross_agent_chat import __version__
+from cross_agent_chat.agy import HOOK_OPERATIONS as AGY_HOOK_OPERATIONS
 from cross_agent_chat.core import (
     ChatError,
     atomic_json,
@@ -952,12 +953,7 @@ def _remove_devin_hooks(config: dict[str, object]) -> None:
 
 def _agy_hook_group(executable: Path, device: str) -> dict[str, object]:
     group: dict[str, object] = {}
-    for event, operation in (
-        ("SessionStart", "register"),
-        ("PreInvocation", "drain"),
-        ("PostToolUse", "drain"),
-        ("Stop", "stop"),
-    ):
+    for event, operation in AGY_HOOK_OPERATIONS.items():
         command = shlex.join([str(executable), "_agy-" + operation, "--device", device])
         handlers = [{"type": "command", "command": command + ' --pid "$PPID"'}]
         group[event] = [{"matcher": "*", "hooks": handlers}] if event == "PostToolUse" else handlers
@@ -1946,6 +1942,15 @@ class Installer:
         except UnicodeDecodeError as error:
             raise SettingsError(f"Codex config.toml is invalid: {self.codex_config}") from error
 
+    def _json_mcp_configs(self) -> Iterator[tuple[str, str, Path]]:
+        for provider, name, path in (
+            ("claude", "claude_config", self.claude_config),
+            ("devin", "devin_mcp", self.devin_mcp),
+            ("agy", "agy_mcp", self.agy_mcp),
+        ):
+            if provider in self.providers:
+                yield provider, name, path
+
     def _payloads(self, stable_entrypoint: Path | None = None) -> dict[Path, bytes]:
         claude_settings = _json_object(self.claude_settings) if "claude" in self.providers else {}
         install_metadata = self._install_metadata(claude_settings, stable_entrypoint)
@@ -1961,13 +1966,7 @@ class Installer:
 
             payloads[self.claude_settings] = _json_bytes(claude_settings)
 
-        for provider, path in (
-            ("claude", self.claude_config),
-            ("devin", self.devin_mcp),
-            ("agy", self.agy_mcp),
-        ):
-            if provider not in self.providers:
-                continue
+        for provider, _, path in self._json_mcp_configs():
             config = _json_object(path)
             servers = config.get("mcpServers")
             if servers is None:
@@ -2941,17 +2940,15 @@ class Installer:
                     return False
                 if marker == b"1\n" and importlib.util.find_spec("iterm2") is None:
                     return False
+            for provider, _, path in self._json_mcp_configs():
+                servers = _json_object(path).get("mcpServers")
+                if not isinstance(servers, dict) or servers.get(SERVER_NAME) != _mcp_route(
+                    self.executable, provider, self.device
+                ):
+                    return False
             settings = _json_object(self.claude_settings) if "claude" in self.providers else {}
             hook_expectations: list[tuple[dict[str, object], str, tuple[str, ...], bool]] = []
             if "claude" in self.providers:
-                claude = _json_object(self.claude_config)
-                servers = claude.get("mcpServers")
-                # Presence is not enough: the owned entry must bind this exact
-                # executable and argument list, not merely a same-named command.
-                if not isinstance(servers, dict) or servers.get(SERVER_NAME) != _mcp_route(
-                    self.executable, "claude", self.device
-                ):
-                    return False
                 if settings.get("crossSessionInbound") != "accept":
                     return False
                 hook_expectations.append(
@@ -3047,25 +3044,11 @@ class Installer:
                         )
                     ]:
                         return False
-            if "agy" in self.providers:
-                servers = _json_object(self.agy_mcp).get("mcpServers")
-                if not isinstance(servers, dict) or servers.get(SERVER_NAME) != _mcp_route(
-                    self.executable, "agy", self.device
-                ):
-                    return False
-                if _json_object(self.agy_hooks).get(SERVER_NAME) != _agy_hook_group(
-                    self.executable, self.device
-                ):
-                    return False
+            if "agy" in self.providers and _json_object(self.agy_hooks).get(
+                SERVER_NAME
+            ) != _agy_hook_group(self.executable, self.device):
+                return False
             if self.devin_hooks is not None:
-                devin_mcp = _json_object(self.devin_mcp)
-                devin_servers = devin_mcp.get("mcpServers")
-                expected_devin_server = _mcp_route(self.executable, "devin", self.device)
-                if (
-                    not isinstance(devin_servers, dict)
-                    or devin_servers.get(SERVER_NAME) != expected_devin_server
-                ):
-                    return False
                 devin_hooks_document = _json_object(self.devin_hooks)
                 raw_hooks = devin_hooks_document.get("hooks")
                 if not isinstance(raw_hooks, dict):
@@ -3856,14 +3839,8 @@ class Installer:
                     writes=uninstall_writes,
                 )
 
-            for provider, name, path in (
-                ("claude", "claude_config", self.claude_config),
-                ("devin", "devin_mcp", self.devin_mcp),
-                ("agy", "agy_mcp", self.agy_mcp),
-            ):
-                if provider in self.providers and not self._provider_path_has_remaining_owner(
-                    name, remaining_profiles
-                ):
+            for _, name, path in self._json_mcp_configs():
+                if not self._provider_path_has_remaining_owner(name, remaining_profiles):
                     self._update_json_for_uninstall(
                         current_destinations[path],
                         _remove_server,
