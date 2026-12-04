@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Never, cast
 from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import cli, core, runtime
+from cross_agent_chat import cli, runtime
+from cross_agent_chat.claude_runtime import ClaudeAgentUnlisted
 from cross_agent_chat.core import ChatError, Inbox, Registry, Route, session_key
 from cross_agent_chat.recipient import local_token, remote_token
+from cross_agent_chat.transport import remote_envelope
 
 
 def route(path: Path, provider: str, alias: str | None, pid: int | None = None) -> Route:
@@ -27,7 +31,9 @@ def route(path: Path, provider: str, alias: str | None, pid: int | None = None) 
     )
 
 
-def test_offline_alias_rebind_fences_old_token_and_drain(tmp_path, monkeypatch):
+def test_offline_alias_rebind_fences_old_token_and_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "state"
     reg = Registry(root)
     old = route(tmp_path, "codex", "Reader", 900001)
@@ -63,7 +69,9 @@ def test_offline_alias_rebind_fences_old_token_and_drain(tmp_path, monkeypatch):
     assert not inbox.peek()
 
 
-def test_atomic_retry_ttl_and_concurrent_writers(tmp_path, monkeypatch):
+def test_atomic_retry_ttl_and_concurrent_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "state"
     owner = route(tmp_path, "codex", None)
     Registry(root).upsert(owner)
@@ -77,15 +85,15 @@ def test_atomic_retry_ttl_and_concurrent_writers(tmp_path, monkeypatch):
         inbox.drain(lambda rows: (_ for _ in ()).throw(BrokenPipeError()))
     assert len(inbox.peek()) == 9
     event = inbox.peek()[0]["event_id"]
-    real_replace = core.os.replace
+    real_replace = os.replace
 
-    def interrupt(src, dest):
+    def interrupt(src: Path, dest: Path) -> None:
         if dest == inbox.path:
             raise OSError("interrupted publication")
         real_replace(src, dest)
 
     with monkeypatch.context() as m:
-        m.setattr(core.os, "replace", interrupt)
+        m.setattr(os, "replace", interrupt)
         with pytest.raises(OSError):
             inbox.acknowledge([event])
     assert len(inbox.peek()) == 9
@@ -95,13 +103,15 @@ def test_atomic_retry_ttl_and_concurrent_writers(tmp_path, monkeypatch):
     assert event + "-message" not in inbox.path.read_text()
     with pytest.raises(ChatError, match="conflicts"):
         inbox.put(event, "other")
-    later = core.time.time() + Inbox.ttl_seconds + 1
-    monkeypatch.setattr(core.time, "time", lambda: later)
+    later = time.time() + Inbox.ttl_seconds + 1
+    monkeypatch.setattr(time, "time", lambda: later)
     assert not inbox.peek()
     assert not inbox.path.read_bytes()
 
 
-def test_child_chat_send_and_return_to_parent(tmp_path, monkeypatch, capsys):
+def test_child_chat_send_and_return_to_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     root = tmp_path / "state"
     parent = route(tmp_path, "claude", "editor")
     peer = route(tmp_path, "codex", "reader")
@@ -110,7 +120,7 @@ def test_child_chat_send_and_return_to_parent(tmp_path, monkeypatch, capsys):
     reg.upsert(peer)
     monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
     child_pid = 700001
-    monkeypatch.setattr(cli.os, "getppid", lambda: child_pid)
+    monkeypatch.setattr(os, "getppid", lambda: child_pid)
     monkeypatch.setattr(
         runtime,
         "process_facts",
@@ -125,14 +135,14 @@ def test_child_chat_send_and_return_to_parent(tmp_path, monkeypatch, capsys):
         root,
         {"name": "chat_send", "arguments": {"to": "reader", "message": "question"}},
     )
-    receipt = json.loads(result["content"][0]["text"])
+    receipt = json.loads(cast(list[dict[str, str]], result["content"])[0]["text"])
     assert receipt["reply_to"] == "editor"
     assert not any(item.pid == child_pid for item in reg.routes())
     query = Inbox(root, peer).peek()[0]
     assert query["event_id"] == receipt["event_id"]
     assert "Durable local reply_to: editor" in query["message"]
     assert "child session" in query["message"]
-    monkeypatch.setattr(cli.os, "getppid", lambda: peer.pid)
+    monkeypatch.setattr(os, "getppid", lambda: peer.pid)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     result = cli._mcp_call_tool(
         "codex",
@@ -143,7 +153,7 @@ def test_child_chat_send_and_return_to_parent(tmp_path, monkeypatch, capsys):
             "arguments": {"to": "editor", "message": "answer"},
         },
     )
-    reply = json.loads(result["content"][0]["text"])
+    reply = json.loads(cast(list[dict[str, str]], result["content"])[0]["text"])
     assert runtime.emit_inbox_hook(root, parent, "PostToolUse")
     output = json.loads(capsys.readouterr().out)
     text = output["hookSpecificOutput"]["additionalContext"]
@@ -154,7 +164,9 @@ def test_child_chat_send_and_return_to_parent(tmp_path, monkeypatch, capsys):
     assert runtime.outbound_parent(root, "claude", child_pid, None) is None
 
 
-def test_remote_envelope_can_target_a_bound_alias(tmp_path, monkeypatch):
+def test_remote_envelope_can_target_a_bound_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "state"
     owner = route(tmp_path, "codex", "reader")
     Registry(root).upsert(owner)
@@ -181,12 +193,12 @@ def test_remote_envelope_can_target_a_bound_alias(tmp_path, monkeypatch):
         runtime, "tailnet_identity", lambda: SimpleNamespace(peers={"nSender": "100.64.0.2"})
     )
 
-    def authorize(addr, request, **kwargs):
+    def authorize(addr: str, request: dict[str, object], **kwargs: object) -> dict[str, object]:
         expected = {key: value for key, value in request.items() if key != "operation"}
         assert expected["source_alias"] == "editor" and expected["target_key"] == target.session_key
         return {**expected, "status": "AUTHORIZED"}
 
-    def accept(path, request, **kwargs):
+    def accept(path: Path, request: dict[str, object], **kwargs: object) -> dict[str, object]:
         assert request["message"] == message and request["generation"] == owner.generation
         return {
             "schema_version": 1,
@@ -200,7 +212,7 @@ def test_remote_envelope_can_target_a_bound_alias(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "request_socket", accept)
     received = runtime.receive_remote(
         root,
-        runtime.remote_envelope(
+        remote_envelope(
             event_id=event,
             source_alias="editor",
             source_generation=peer.generation,
@@ -213,7 +225,9 @@ def test_remote_envelope_can_target_a_bound_alias(tmp_path, monkeypatch):
     assert received["status"] == "TRANSPORT_ACCEPTED" and received["event_id"] == event
 
 
-def test_registration_flag_overrides_environment_without_stealing_parent(tmp_path, monkeypatch):
+def test_registration_flag_overrides_environment_without_stealing_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "state"
     monkeypatch.setenv("CAC_ALIAS", "shell")
     monkeypatch.setattr(runtime, "_devin_hook_invocation", lambda pid: False)
@@ -221,12 +235,12 @@ def test_registration_flag_overrides_environment_without_stealing_parent(tmp_pat
     monkeypatch.setattr(runtime, "_owner_anchor_document", lambda *args: None)
     monkeypatch.setattr(runtime, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))
 
-    def start(*_):
+    def start(*_: object) -> dict[str, str]:
         return {"session_id": str(uuid4()), "cwd": str(tmp_path)}
 
     monkeypatch.setattr(runtime, "hook_input", start)
 
-    def run(*options):
+    def run(*options: str) -> None:
         assert (
             cli.main(
                 [
@@ -254,8 +268,8 @@ def test_registration_flag_overrides_environment_without_stealing_parent(tmp_pat
     parent = Registry(root).bound_alias("shell")
     assert parent is not None
 
-    def hidden(*args):
-        raise runtime.ClaudeAgentUnlisted("unlisted")
+    def hidden(*args: object) -> Never:
+        raise ClaudeAgentUnlisted("unlisted")
 
     monkeypatch.setattr(runtime, "exact_agent", hidden)
     monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
