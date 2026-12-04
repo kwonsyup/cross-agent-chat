@@ -23,16 +23,14 @@ secrets those files hold (see [setup and data handling](SECURITY.md)).
 Adding `CROSS_AGENT_CHAT_PROVIDERS=claude,codex` to the install command
 limits the set.
 
-The v0.6.0 installer below is a prerelease pending signed-in iTerm2 acceptance.
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.0/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
+curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.1/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
 ```
 
 Running the same command without `CROSS_AGENT_CHAT_APPROVE=1` only prints the
 planned effects and exits, so you can preview it first.
 
-This builds the released `v0.6.0` tag and installs the command at
+This builds the `v0.6.1` tag and installs the command at
 `~/.local/bin/cross-agent-chat` by default (an existing owner-local Cross
 Agent Chat entrypoint is reused instead) — if a bare `cross-agent-chat` is
 not found in your shell, use the full path the installer reports. Run it on
@@ -103,7 +101,6 @@ alias when restarting that conversation under a different account. A known
 local alias can accept mail between processes. A fresh registration binds it
 to the new generation. A `cac2.` handle stays bound to its original generation.
 
-Source builds reporting `0.6.1rc1` include the shared-daemon binding command.
 The launcher can bind its remote Codex TUI with
 `cross-agent-chat codex-bind --thread-id UUID --client-pid PID` after matching
 that client’s successful `thread/start`, `thread/resume`, or root `thread/fork` response.
@@ -133,7 +130,7 @@ Enable the Python API in iTerm2 settings. With the tagged installer, pass
 bridge in one step.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.0/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh -s -- --enable-iterm2-bridge
+curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.1/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh -s -- --enable-iterm2-bridge
 ```
 
 For a Python installation with the `iterm2` extra, use
@@ -144,9 +141,6 @@ native wake path, the bridge checks the exact pane, current provider process,
 foreground job, parked hook state, and empty provider prompt before submitting
 the fixed cue `Check cross-agent-chat inbox`. If a check fails, the message
 stays in the inbox for a later eligible hook.
-
-Live hardware acceptance for the 0.6.0 three-pane workflow, account restart,
-and cross-Mac delivery is pending.
 
 ### Devin idle receiving through Devin Desktop
 

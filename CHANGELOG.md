@@ -1,10 +1,18 @@
 # Changelog
 
-## 0.6.1rc1 - Unreleased
+## 0.6.1 - 2026-12-04
 
 - Bind durable aliases to terminal clients using a shared Codex daemon. Native
   input retains the daemon’s active-turn steering and idle queue. An expired
   client selection takes its alias offline for durable inbox delivery.
+
+- Keep a nested Claude CLI session from claiming its parent’s alias. Replies
+  to messages sent by the child carry the addressable parent’s exact handle.
+- Recognize an iTerm2 provider job when the terminal reports its system
+  sleep inhibitor. The bridge checks the foreground process group, terminal,
+  and parent process before accepting that helper.
+- Configure eager loading for each of the three Antigravity tools and recognize
+  the empty accept-edits prompt during a parked-pane wake.
 
 ## 0.6.0 - 2026-12-03
 
