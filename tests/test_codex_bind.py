@@ -130,7 +130,7 @@ def test_concurrent_clients_cannot_cross_claim(launch: Launch) -> None:
             tid,
             str(launch.root.parent),
             alias,
-            client=CodexClient(pid, 1000, pid, str(launch.sockets[pid])),
+            client=CodexClient(pid, 1000, pid, str(launch.sockets[pid]), os.getppid()),
         )
 
     with ThreadPoolExecutor(2) as pool:
@@ -221,6 +221,21 @@ def test_binding_requires_exact_client_marker_and_native_tui(
     launch.births[41] = ProcessFacts(1, 1000, 41)
     with pytest.raises(ChatError, match="sibling"):
         launch.bind(tid)
+
+
+def test_orphaned_tui_with_lingering_socket_and_marker_is_offline(launch: Launch) -> None:
+    tid = str(uuid4())
+    launch.select(41, tid)
+    route = launch.bind(tid)
+    launch.births[41] = replace(launch.births[41], ppid=1)
+    assert not route.process_is_live()
+    assert launch.sockets[41].exists() and launch.sockets[41].with_name("cac-selection").exists()
+    with pytest.raises(ChatError, match="inbox generation"):
+        Inbox(launch.root, route).peek()
+    Inbox(launch.root, route).put(str(uuid4()), "orphaned", offline=True)
+    launch.select(42, tid)
+    rebound = launch.bind(tid, 42)
+    assert [m["message"] for m in Inbox(launch.root, rebound).peek()] == ["orphaned"]
 
 
 def test_selection_fences_last_native_write(

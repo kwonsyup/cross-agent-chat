@@ -261,6 +261,7 @@ class CodexClient:
     start_seconds: int
     start_microseconds: int
     socket_path: str
+    launcher_pid: int
 
     def __post_init__(self) -> None:
         if (
@@ -271,8 +272,12 @@ class CodexClient:
         ):
             fail("invalid Codex client socket")
         if (
-            any(type(v) is not int for v in (self.pid, self.start_seconds, self.start_microseconds))
+            any(
+                type(v) is not int
+                for v in (self.pid, self.start_seconds, self.start_microseconds, self.launcher_pid)
+            )
             or self.pid <= 0
+            or self.launcher_pid <= 1
             or self.start_seconds <= 0
             or not 0 <= self.start_microseconds < 1_000_000
         ):
@@ -283,10 +288,7 @@ class CodexClient:
             facts = process_facts(self.pid)
         except OSError:
             return False
-        return facts is not None and (facts.start_seconds, facts.start_microseconds) == (
-            self.start_seconds,
-            self.start_microseconds,
-        )
+        return facts == ProcessFacts(self.launcher_pid, self.start_seconds, self.start_microseconds)
 
     def current(self, thread_id: str) -> bool:
         if not self.alive():
@@ -683,6 +685,7 @@ class Registry:
                 client.start_seconds,
                 client.start_microseconds,
                 client.socket_path,
+                client.launcher_pid,
             ]
         return binding
 
@@ -695,7 +698,7 @@ class Registry:
             active = obj["active"]
             if "client" in obj:
                 client = obj["client"]
-                if not isinstance(client, list) or len(client) != 4:
+                if not isinstance(client, list) or len(client) != 5:
                     fail("invalid Codex client identity")
                 route = replace(route, client=CodexClient(*client))
         except (ValueError, KeyError, TypeError) as error:

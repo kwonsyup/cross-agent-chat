@@ -1700,7 +1700,11 @@ def bind_codex_client(root: Path, device: str, thread_id: str, client_pid: int) 
     ):
         raise ChatError("Codex client is not a native remote TUI")
     client = CodexClient(
-        client_pid, facts.start_seconds, facts.start_microseconds, argv[2].removeprefix("unix://")
+        client_pid,
+        facts.start_seconds,
+        facts.start_microseconds,
+        argv[2].removeprefix("unix://"),
+        facts.ppid,
     )
     if not client.current(thread_id):
         raise ChatError("Codex launcher did not select this thread")
