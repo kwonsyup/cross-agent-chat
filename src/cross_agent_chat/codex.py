@@ -1,4 +1,4 @@
-"""Process-memory delivery for Codex CLI and Native App tasks."""
+"""Inbox and native provider delivery for Codex CLI and Desktop tasks."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ CodexConsumerKind = Literal["interactive", "exec", "unknown"]
 
 
 def _client_info() -> dict[str, str]:
-    """Identify this exact client once per version-bound app-server session."""
+    """Identify this exact client once per app-server session."""
 
     return {"name": "cross-agent-chat", "version": __version__}
 
@@ -136,7 +136,7 @@ def native_account_digest(*, binary: Path, environment: dict[str, str]) -> str:
 def queue_native_input(
     *, binary: Path, environment: dict[str, str], thread_id: str, event_id: str, message: str
 ) -> None:
-    """Queue one peer message through Codex's version-bound experimental stdio API."""
+    """Queue one peer message through Codex's experimental stdio API."""
     identifier = valid_uuid(event_id, "event id")
     thread = valid_uuid(thread_id, "Codex thread id")
     body = bounded_message(message)
@@ -473,7 +473,7 @@ def native_thread_consumer_kind(
 
 
 class CodexCourier:
-    """A destination-process queue with no durable message body state."""
+    """Destination queue with optional durable inbox custody for hook delivery."""
 
     def __init__(
         self,

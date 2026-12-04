@@ -40,16 +40,19 @@ Setup snapshots each affected configuration file before writing (see
 
 - Selected Claude root (`~/.claude` or `$CLAUDE_CONFIG_DIR`): sets the
   profile's `crossSessionInbound` to `accept` so the provider accepts native
-  inbound cross-session messages, merges owned SessionStart/SessionEnd hooks,
+  inbound cross-session messages, merges owned lifecycle and inbox hooks,
   and registers the Cross Agent Chat MCP server in `.claude.json`.
 - Selected Codex root (`~/.codex` or `$CODEX_HOME`): enables the hooks
   feature, merges owned SessionStart/SessionEnd/Stop and native-helper hooks,
   and registers the owned MCP server in `config.toml`.
+- Antigravity registers eager stdio MCP and lifecycle hooks. Setup resolves
+  the active legacy or shared files under `~/.gemini/antigravity-cli/` and
+  `~/.gemini/config/` and checks for conflicting copies.
 - Devin global root (`~/.config/devin`): registers the MCP server and merges
   lifecycle hooks — only when the Devin root exists or Devin was explicitly
   selected.
-- `~/Library/LaunchAgents/io.github.kwonsyup.cross-agent-chat.plist`: an
-  owner-local broker started by launchd.
+- Setup installs an owner-local broker in `~/Library/LaunchAgents/` and
+  starts it with launchd.
 
 Setup preserves unrelated settings, hooks, MCP servers, and credentials, and
 refuses before writing when shared-file ownership is ambiguous. Uninstall
@@ -167,11 +170,18 @@ provider queue before the transcript. "Local-first" describes where Cross
 Agent Chat keeps its own coordination state — it does not mean offline model
 execution or freedom from provider data handling.
 
-Persistent Cross Agent Chat state contains route metadata, generations,
-identity hashes, event IDs, payload digests, statuses, and timestamps — never
-message bodies. By default, Codex pending input exists only in the recipient
-courier's memory and is lost if that process exits before the next natural
-Stop. Devin capability records are short-lived and single-use.
+Route, intent, and receipt records hold metadata and payload digests.
+Unread hook deliveries include the peer message text in the private local
+`~/.local/state/cross-agent-chat/inbox/` JSONL files (mode `0600`).
+Handoff removes the body, retaining an event ID and digest for deduplication.
+Inbox access prunes entries older than seven days. A dormant mailbox can
+therefore retain expired data until its next access. Devin capability records
+are short-lived and single-use.
+
+The opt-in iTerm2 integration records eligible pane identity in private
+local state. It uses iTerm2's Python API to inspect the selected pane and
+submit a fixed wake cue after checking its foreground process, prompt,
+and parked state. Peer message bodies enter through the provider inbox hook.
 
 Delivering to a Claude recipient writes the message body to one transient
 file so the local delivery gate can supply it to the provider instead of

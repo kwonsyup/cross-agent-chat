@@ -362,19 +362,19 @@ def test_chat_peers_query_filters_alias_and_title_and_reports_scope(
     """A filtered listing must narrow the same discovery result, not probe less."""
     root = tmp_path / "state"
     targets = [
-        _discovered_target("claude@imac:Projects:W_Kluro_2Oct1PM", "a"),
+        _discovered_target("claude@desktop:Projects:Demo_Review_Run", "a"),
         _discovered_target(
-            "codex@imac:kwonsyup:662c7d4d031e", "b", title="E_Kluro_2Oct1PM", provider="codex"
+            "codex@desktop:workspace:abcdef123456", "b", title="Sample_Review_Run", provider="codex"
         ),
-        _discovered_target("claude@imac:Projects:W_Other", "c"),
-        _discovered_target("codex@imac:kwonsyup:missing", "d", provider="codex"),
+        _discovered_target("claude@desktop:Projects:Demo_Other", "c"),
+        _discovered_target("codex@desktop:workspace:missing", "d", provider="codex"),
     ]
     _stub_peer_discovery(monkeypatch, targets)
     requests = [
         *_handshake(),
         _chat_peers_call(1, {}),
-        _chat_peers_call(2, {"query": "kluro"}),
-        _chat_peers_call(3, {"query": "e_kluro"}),
+        _chat_peers_call(2, {"query": "review"}),
+        _chat_peers_call(3, {"query": "sample_review"}),
         _chat_peers_call(4, {"query": "no-such-peer"}),
     ]
     monkeypatch.setattr("sys.stdin", _feed(requests))
@@ -397,21 +397,21 @@ def test_chat_peers_query_filters_alias_and_title_and_reports_scope(
     assert len(unfiltered_peers) == 4
 
     by_alias = _tool_result_payload(responses[2])
-    assert by_alias["filter"] == {"query": "kluro", "matched": 2, "of": 4}
+    assert by_alias["filter"] == {"query": "review", "matched": 2, "of": 4}
     by_alias_peers = by_alias["peers"]
     assert isinstance(by_alias_peers, list)
     assert {peer["alias"] for peer in by_alias_peers} == {
-        "claude@imac:Projects:W_Kluro_2Oct1PM",
-        "codex@imac:kwonsyup:662c7d4d031e",
+        "claude@desktop:Projects:Demo_Review_Run",
+        "codex@desktop:workspace:abcdef123456",
     }
     # Filtering never drops the opaque handle needed to address the peer.
     assert all(isinstance(peer["handle"], str) for peer in by_alias_peers)
 
     by_title = _tool_result_payload(responses[3])
-    assert by_title["filter"] == {"query": "e_kluro", "matched": 1, "of": 4}
+    assert by_title["filter"] == {"query": "sample_review", "matched": 1, "of": 4}
     by_title_peers = by_title["peers"]
     assert isinstance(by_title_peers, list)
-    assert [peer["alias"] for peer in by_title_peers] == ["codex@imac:kwonsyup:662c7d4d031e"]
+    assert [peer["alias"] for peer in by_title_peers] == ["codex@desktop:workspace:abcdef123456"]
 
     no_match = _tool_result_payload(responses[4])
     assert no_match["filter"] == {"query": "no-such-peer", "matched": 0, "of": 4}
@@ -429,7 +429,7 @@ def test_chat_peers_zero_match_reports_incomplete_title_enrichment(
 ) -> None:
     root = tmp_path / "state"
     targets = [
-        _discovered_target("codex@imac:kwonsyup:662c7d4d031e", "a", provider="codex"),
+        _discovered_target("codex@desktop:workspace:abcdef123456", "a", provider="codex"),
     ]
     _stub_peer_discovery(monkeypatch, targets)
     monkeypatch.setattr(
@@ -454,7 +454,7 @@ def test_chat_peers_zero_match_with_complete_title_data_is_a_real_nonmatch(
     root = tmp_path / "state"
     targets = [
         _discovered_target(
-            "codex@imac:kwonsyup:662c7d4d031e",
+            "codex@desktop:workspace:abcdef123456",
             "a",
             title="Known project",
             provider="codex",
@@ -550,12 +550,12 @@ def test_chat_peers_rejects_a_malformed_query_before_any_discovery(
 
     # A well-formed query still reaches discovery and reports its filter scope.
     monkeypatch.setattr(
-        "sys.stdin", _feed([*_handshake(), _chat_peers_call(2, {"query": "kluro"})])
+        "sys.stdin", _feed([*_handshake(), _chat_peers_call(2, {"query": "review"})])
     )
     mcp("claude", "studio", str(root))
 
     filtered = _tool_result_payload(json.loads(capsys.readouterr().out.splitlines()[-1]))
-    assert filtered["filter"] == {"query": "kluro", "matched": 0, "of": 0}
+    assert filtered["filter"] == {"query": "review", "matched": 0, "of": 0}
     assert probed.count("local") == 1
 
 
@@ -594,7 +594,7 @@ def test_chat_send_resolves_a_unique_exact_alias(
         cwd=str(tmp_path),
         pid=1,
     )
-    target = _discovered_target("claude@imac:Projects:W_Kluro_2Oct1PM", "d")
+    target = _discovered_target("claude@desktop:Projects:Demo_Review_Run", "d")
     resolved = _stub_alias_send(monkeypatch, [target])
     monkeypatch.setattr(cli, "authenticate_mcp_sender", lambda *_args: source)
     monkeypatch.setattr(cli, "reply_delivery", lambda *_args: "unknown")
@@ -606,7 +606,7 @@ def test_chat_send_resolves_a_unique_exact_alias(
             "name": "chat_send",
             # Case-insensitive: the stored alias differs in case from the query.
             "arguments": {
-                "to": "CLAUDE@IMAC:PROJECTS:W_KLURO_2OCT1PM",
+                "to": "CLAUDE@DESKTOP:PROJECTS:DEMO_REVIEW_RUN",
                 "message": "hi",
             },
         },
@@ -619,7 +619,7 @@ def test_chat_send_resolves_a_unique_exact_alias(
     result = _tool_result_payload(response)
     assert resolved == [target]
     # The human-readable recipient is surfaced alongside the effect result.
-    assert result["to"] == "claude@imac:Projects:W_Kluro_2Oct1PM"
+    assert result["to"] == "claude@desktop:Projects:Demo_Review_Run"
     assert result["status"] == "TRANSPORT_ACCEPTED"
 
 
@@ -865,7 +865,7 @@ def test_chat_send_refuses_an_ambiguous_alias_before_effect(
         cwd=str(tmp_path),
         pid=1,
     )
-    same_alias = "claude@imac:Projects:W_Kluro_2Oct1PM"
+    same_alias = "claude@desktop:Projects:Demo_Review_Run"
     resolved = _stub_alias_send(
         monkeypatch,
         [_discovered_target(same_alias, "d"), _discovered_target(same_alias, "e")],
@@ -894,7 +894,7 @@ def test_chat_send_refuses_an_ambiguous_alias_before_effect(
 def test_chat_send_refuses_a_fuzzy_only_alias_before_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The reported hazard: `...:Kluro` must not fuzzy-land on the W_ twin."""
+    """The reported hazard: `...:Review` must not fuzzy-land on the prefixed twin."""
     root = tmp_path / "state"
     source = Route.create(
         provider="claude",
@@ -903,7 +903,7 @@ def test_chat_send_refuses_a_fuzzy_only_alias_before_effect(
         cwd=str(tmp_path),
         pid=1,
     )
-    target = _discovered_target("claude@imac:Projects:W_Kluro_2Oct1PM", "d")
+    target = _discovered_target("claude@desktop:Projects:Demo_Review_Run", "d")
     resolved = _stub_alias_send(monkeypatch, [target])
     monkeypatch.setattr(cli, "authenticate_mcp_sender", lambda *_args: source)
     monkeypatch.setattr(cli, "reply_delivery", lambda *_args: "unknown")
@@ -914,7 +914,7 @@ def test_chat_send_refuses_a_fuzzy_only_alias_before_effect(
         "params": {
             "name": "chat_send",
             # A near alias that only fuzzy-matches the discovered peer.
-            "arguments": {"to": "claude@imac:Projects:Kluro", "message": "hi"},
+            "arguments": {"to": "claude@desktop:Projects:Review", "message": "hi"},
         },
     }
     monkeypatch.setattr("sys.stdin", _feed([*_handshake(), request]))

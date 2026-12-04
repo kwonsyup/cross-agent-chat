@@ -33,7 +33,7 @@ After the release commit is merged and release approval is recorded, create the
 version tag and build the two published artifacts from that exact checkout:
 
 ```bash
-VERSION=0.5.12
+VERSION=0.6.0
 git tag -a "v$VERSION" -m "Cross Agent Chat $VERSION"
 git push origin "v$VERSION"
 python -m build
@@ -90,9 +90,9 @@ Reviews reject changes that weaken these, even to make a test pass:
 - Bound sender identity. Codex thread metadata, Claude process/profile checks,
   and Devin's single-use trusted-hook capability — the model never nominates
   its own sender identity.
-- Content-free durable state. Message bodies live in transient files, courier
-  memory, or the provider's own queue/transcript — never in durable Cross
-  Agent Chat records.
+- Keep intent and receipt records body-free. Private local inbox files hold
+  unread bodies. Preserve atomic publication, deduplication, TTL pruning,
+  and generation checks when changing a hook or queue.
 - Private file modes and atomic writes for anything under the state, cache,
   and runtime roots.
 - Foreign configuration preservation: setup and uninstall touch only owned
@@ -105,10 +105,10 @@ note the verified versions in the release notes (see
 
 ### Qualifying a Codex update
 
-Measure the actual owner with `codex app-server daemon version`; `codex
---version` measures the invoking CLI. Native App's embedded binary and helper
-route require their own qualification. Keep the exact version allowlist until
-both protocol checks and real original-session use pass.
+Check the actual server that owns the conversation. CAC verifies the route
+and probes the socket for the input methods it uses. Exercise the missing
+method fallback and the supported active-turn and idle handoffs on the
+actual candidate. The Desktop client and helper have separate admission checks.
 
 Generate the official experimental schema with each bound binary:
 
@@ -129,9 +129,7 @@ Use a disposable ordinary TUI original on the candidate's existing daemon.
 Verify its route PID is that daemon and its originator is `codex-tui`, then
 exercise a useful request and independently checked answer while idle and a
 distinct request during an active turn. Preserve unknown events without
-replay. In 0.163.0, arbitrary `-c` overrides (including a reasoning-effort
-override) select an embedded server instead of reusing the daemon; do not
-change the owner check to accommodate that different route. Use the provider's
+replay. An embedded server needs its own matching owner. Use the provider's
 normal session settings when testing the daemon path. Unset inherited Native
 originator metadata when launching a terminal original from a Native tool.
 

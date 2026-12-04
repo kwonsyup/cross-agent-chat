@@ -84,9 +84,9 @@ def test_non_exact_recipient_refuses_before_any_send(
 def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`...:Kluro` binds its own peer; a fuzzy form must not land on the twin."""
+    """`...:Review` binds its own peer; a fuzzy form must not land on the twin."""
     plain = runtime.Target(
-        alias="claude@imac:Projects:Kluro",
+        alias="claude@desktop:Projects:Review",
         provider="claude",
         device="imac",
         project="Projects",
@@ -95,7 +95,7 @@ def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
         remote=False,
     )
     twin = runtime.Target(
-        alias="claude@imac:Projects:W_Kluro_2Oct1PM",
+        alias="claude@desktop:Projects:Demo_Review_Run",
         provider="claude",
         device="imac",
         project="Projects",
@@ -125,12 +125,12 @@ def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
 
     # The exact alias -- even in a different case -- resolves its own peer,
     # never the longer twin a fuzzy match could pick.
-    result = runtime.send(root, source, "CLAUDE@IMAC:PROJECTS:KLURO", "synthetic probe")
+    result = runtime.send(root, source, "CLAUDE@DESKTOP:PROJECTS:REVIEW", "synthetic probe")
     assert result["to"] == plain.alias
     assert chosen == [plain]
 
     with pytest.raises(ChatError, match="exact handle, exact alias, or exact title"):
-        runtime.send(root, source, "kluro", "synthetic probe")
+        runtime.send(root, source, "review", "synthetic probe")
     assert chosen == [plain]
 
 

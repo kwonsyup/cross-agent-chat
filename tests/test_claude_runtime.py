@@ -443,11 +443,11 @@ def test_list_agents_current_name_survives_measured_rename_history_column(
 ) -> None:
     _stub_list_agents(
         monkeypatch,
-        "  h55-cac-kd78-acceptance [1eb5ec]  ·  says it was "
-        "h45-cac-kd78-acceptance until 2m ago  ·  interactive  ·  idle  ·  started 4m ago",
+        "  current-session [1eb5ec]  ·  says it was "
+        "previous-session until 2m ago  ·  interactive  ·  idle  ·  started 4m ago",
     )
 
-    assert discover_target_ref("h55-cac-kd78-acceptance") == "h55-cac-kd78-acceptance [1eb5ec]"
+    assert discover_target_ref("current-session") == "current-session [1eb5ec]"
 
 
 def test_list_agents_rename_history_does_not_select_stale_prior_name(
@@ -455,12 +455,12 @@ def test_list_agents_rename_history_does_not_select_stale_prior_name(
 ) -> None:
     _stub_list_agents(
         monkeypatch,
-        "  h55-cac-kd78-acceptance [1eb5ec]  ·  says it was "
-        "h45-cac-kd78-acceptance until 2m ago  ·  interactive  ·  idle",
+        "  current-session [1eb5ec]  ·  says it was "
+        "previous-session until 2m ago  ·  interactive  ·  idle",
     )
 
     with pytest.raises(ChatError, match="exact supported match"):
-        discover_target_ref("h45-cac-kd78-acceptance")
+        discover_target_ref("previous-session")
 
 
 def test_list_agents_unknown_pre_kind_column_is_refused(
@@ -468,11 +468,11 @@ def test_list_agents_unknown_pre_kind_column_is_refused(
 ) -> None:
     _stub_list_agents(
         monkeypatch,
-        "  h55-cac-kd78-acceptance [1eb5ec]  ·  unexpected column  ·  interactive  ·  idle",
+        "  current-session [1eb5ec]  ·  unexpected column  ·  interactive  ·  idle",
     )
 
     with pytest.raises(ChatError, match="exact supported match"):
-        discover_target_ref("h55-cac-kd78-acceptance")
+        discover_target_ref("current-session")
 
 
 def test_list_agents_duplicate_current_name_rows_remain_ambiguous(
@@ -480,12 +480,12 @@ def test_list_agents_duplicate_current_name_rows_remain_ambiguous(
 ) -> None:
     _stub_list_agents(
         monkeypatch,
-        "  h55-cac-kd78-acceptance [1eb5ec]  ·  interactive  ·  idle\n"
-        "  h55-cac-kd78-acceptance [def123]  ·  bg  ·  busy",
+        "  current-session [1eb5ec]  ·  interactive  ·  idle\n"
+        "  current-session [def123]  ·  bg  ·  busy",
     )
 
     with pytest.raises(ChatError, match="exact supported match"):
-        discover_target_ref("h55-cac-kd78-acceptance")
+        discover_target_ref("current-session")
 
 
 # ---------------------------------------------------------------------------

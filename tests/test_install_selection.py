@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from cross_agent_chat import cli
+from cross_agent_chat import __version__, cli
 from cross_agent_chat.cli import parser
 from cross_agent_chat.core import ChatError
 from cross_agent_chat.install import (
@@ -117,11 +117,11 @@ def test_real_cli_doctor_reports_fresh_profile_without_writes(
             "local_broker": "unavailable",
             "next": "cross-agent-chat setup",
             "remote_trust": "tailscale_acl",
-            "version": "0.5.12",
+            "version": __version__,
         }
     else:
         assert result.stdout == (
-            "version: 0.5.12\n"
+            f"version: {__version__}\n"
             "integration: needs setup\n"
             "codex_native_queue: stop-bound\n"
             "local_broker: unavailable\n"
