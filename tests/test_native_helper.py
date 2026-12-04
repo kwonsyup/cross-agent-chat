@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -26,7 +27,6 @@ def test_native_helper_hook_groups_keep_their_installed_bytes() -> None:
                 "input": {
                     "prompt": "${tool_response._meta.create_thread.prompt}",
                     "target": "${tool_response._meta.create_thread.target}",
-                    "model": "${tool_response._meta.create_thread.model}",
                     "thinking": "${tool_response._meta.create_thread.thinking}",
                     "title": "${tool_response._meta.create_thread.title}",
                 },
@@ -51,6 +51,17 @@ def test_native_helper_hook_groups_keep_their_installed_bytes() -> None:
             }
         ],
     }
+
+
+def test_configured_model_is_used_by_the_installed_create_hook() -> None:
+    config = Path.home() / ".config/cross-agent-chat/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[codex]\nhelper_model = "fixture/model"\n')
+    hook = cast(list[dict[str, Any]], native_helper_create_hook_group()["hooks"])[0]
+    assert hook["input"]["model"] == "fixture/model"
+    config.write_text("[codex]\nhelper_model = 7\n")
+    with pytest.raises(ChatError, match="model identifier"):
+        native_helper_create_hook_group()
 
 
 def route(

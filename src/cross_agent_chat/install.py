@@ -69,7 +69,7 @@ TRANSACTION_RELEASE_MARKER_RE: Final = re.compile(
 OWNED_TOML_RE: Final = re.compile(
     rf"\n?{re.escape(OWNED_TOML_START)}.*?{re.escape(OWNED_TOML_END)}\n?", re.DOTALL
 )
-SUPPORTED_PROVIDERS: Final = ("claude", "codex", "devin")
+SUPPORTED_PROVIDERS: Final = ("claude", "codex", "devin", "agy")
 DEVIN_HOOK_EVENTS: Final = (
     "SessionStart",
     "SessionEnd",
@@ -94,6 +94,7 @@ _PROVIDER_PATH_NAMES: Final[dict[str, tuple[str, ...]]] = {
     "claude": ("claude_settings", "claude_config"),
     "codex": ("codex_config", "codex_hooks"),
     "devin": ("devin_mcp", "devin_hooks"),
+    "agy": ("agy_mcp", "agy_hooks"),
 }
 _MISSING_ROOT_REMEDY: Final = (
     "open the intended installed coding tool normally with its existing account so "
@@ -221,6 +222,31 @@ def _installed_mcp_device(server: object, provider: str) -> str:
         raise SettingsError("installed Cross Agent Chat device identity is invalid") from error
 
 
+def _agy_config_path(home: Path, filename: str) -> Path:
+    """agy migrates a legacy regular file over the shared config at startup."""
+    legacy = home / ".gemini" / "antigravity-cli" / filename
+    shared = home / ".gemini" / "config" / filename
+    if legacy.is_symlink():
+        if legacy.resolve() != shared.resolve():
+            raise SettingsError(f"Antigravity legacy config points elsewhere: {legacy}")
+        return shared
+    if not legacy.exists():
+        return shared
+    if shared.exists() and legacy.resolve() != shared.resolve():
+
+        def retained(old: object, new: object) -> bool:
+            if isinstance(old, dict) and isinstance(new, dict):
+                return all(k in new and retained(v, new[k]) for k, v in old.items())
+            return old == new
+
+        if shared.is_symlink() or not retained(_json_object(shared), _json_object(legacy)):
+            raise SettingsError(
+                f"Antigravity would overwrite {shared} when migrating {legacy}. "
+                "Merge the desired settings into the legacy file before setup."
+            )
+    return legacy
+
+
 def installed_device(
     *,
     home: Path,
@@ -235,7 +261,7 @@ def installed_device(
     there cannot break a subset command. Errors inside a selected provider
     are still surfaced.
     """
-    selected = {"claude", "codex", "devin"} if providers is None else set(providers)
+    selected = set(SUPPORTED_PROVIDERS) if providers is None else set(providers)
     if claude_config_dir is not None:
         claude_root = claude_config_dir.expanduser()
         if not claude_root.is_absolute() or claude_root == Path("/"):
@@ -247,21 +273,24 @@ def installed_device(
     if not selected_codex_home.is_absolute() or selected_codex_home == Path("/"):
         raise SettingsError("CODEX_HOME must be an absolute configuration directory")
     codex_config = selected_codex_home.resolve(strict=False) / "config.toml"
-    devin_mcp_config = (home / ".config" / "devin" / "mcp_config.json").resolve(strict=False)
-
-    claude_device = None
-    if "claude" in selected:
-        claude = _json_object(claude_config)
-        raw_claude_servers = claude.get("mcpServers")
-        if raw_claude_servers is None:
-            claude_device = None
-        elif not isinstance(raw_claude_servers, MutableMapping):
+    candidates = set()
+    for provider, path in (
+        ("claude", claude_config),
+        ("devin", home / ".config" / "devin" / "mcp_config.json"),
+        ("agy", home / ".gemini" / "config" / "mcp_config.json"),
+    ):
+        if provider not in selected:
+            continue
+        if provider == "agy":
+            path = _agy_config_path(home, path.name)
+        servers = _json_object(path).get("mcpServers")
+        if servers is None:
+            continue
+        if not isinstance(servers, MutableMapping):
             raise SettingsError("installed Cross Agent Chat device identity is invalid")
-        else:
-            claude_server = raw_claude_servers.get(SERVER_NAME)
-            claude_device = (
-                None if claude_server is None else _installed_mcp_device(claude_server, "claude")
-            )
+        server = servers.get(SERVER_NAME)
+        if server is not None:
+            candidates.add(_installed_mcp_device(server, provider))
 
     codex_device = None
     if "codex" in selected and codex_config.exists():
@@ -280,23 +309,8 @@ def installed_device(
                 None if codex_server is None else _installed_mcp_device(codex_server, "codex")
             )
 
-    devin_device = None
-    if "devin" in selected:
-        devin = _json_object(devin_mcp_config)
-        raw_devin_servers = devin.get("mcpServers")
-        if raw_devin_servers is None:
-            devin_device = None
-        elif not isinstance(raw_devin_servers, MutableMapping):
-            raise SettingsError("installed Cross Agent Chat device identity is invalid")
-        else:
-            devin_server = raw_devin_servers.get(SERVER_NAME)
-            devin_device = (
-                None if devin_server is None else _installed_mcp_device(devin_server, "devin")
-            )
-
-    candidates = {
-        device for device in (claude_device, codex_device, devin_device) if device is not None
-    }
+    if codex_device is not None:
+        candidates.add(codex_device)
     if len(candidates) > 1:
         raise SettingsError(
             "installed Cross Agent Chat device identity is ambiguous; pass --device"
@@ -362,6 +376,7 @@ def resolve_providers(
     claude_settings_root = resolved_home / ".claude" if claude_root is None else claude_root
     devin_root = devin_profile_root(resolved_home)
     present = {
+        "agy": (resolved_home / ".gemini" / "antigravity-cli").is_dir(),
         "claude": claude_settings_root.is_dir() or claude_config.is_file(),
         "codex": selected_codex_home.is_dir()
         or (selected_codex_home / "config.toml").is_file()
@@ -927,9 +942,29 @@ def _remove_devin_hooks(config: dict[str, object]) -> None:
             config.pop(event, None)
 
 
+def _agy_hook_group(executable: Path, device: str) -> dict[str, object]:
+    group: dict[str, object] = {}
+    for event, operation in (
+        ("SessionStart", "register"),
+        ("PreInvocation", "drain"),
+        ("PostToolUse", "drain"),
+        ("Stop", "stop"),
+    ):
+        command = shlex.join([str(executable), "_agy-" + operation, "--device", device])
+        handlers = [{"type": "command", "command": command + ' --pid "$PPID"'}]
+        group[event] = [{"matcher": "*", "hooks": handlers}] if event == "PostToolUse" else handlers
+    return group
+
+
+def _remove_server(value: dict[str, object]) -> None:
+    servers = value.get("mcpServers")
+    if isinstance(servers, dict):
+        servers.pop(SERVER_NAME, None)
+
+
 def _mcp_route(executable: Path, provider: str, device: str) -> dict[str, object]:
     return {
-        "type": "stdio",
+        **({"eager": True} if provider == "agy" else {"type": "stdio"}),
         "command": str(executable),
         "args": ["_mcp", "--provider", provider, "--device", device],
         "env": {},
@@ -1280,6 +1315,11 @@ class Installer:
             self.claude_config = self.claude_config_dir / ".claude.json"
         self.codex_config = self.codex_home / "config.toml"
         self.codex_hooks = self.codex_home / "hooks.json"
+        self.agy_mcp = self.home / ".gemini" / "config" / "mcp_config.json"
+        self.agy_hooks = self.agy_mcp.with_name("hooks.json")
+        if "agy" in selected:
+            self.agy_hooks = _agy_config_path(self.home, "hooks.json")
+            self.agy_mcp = _agy_config_path(self.home, "mcp_config.json")
         self.devin_mcp = devin_profile_root(self.home) / "mcp_config.json"
         self.devin_hooks: Path | None = (
             devin_profile_root(self.home) / "config.json" if "devin" in selected else None
@@ -1302,17 +1342,12 @@ class Installer:
         paths += [self.launch_agent, self.install_state]
         if self.devin_hooks is not None:
             paths += [self.devin_mcp, self.devin_hooks]
+        if "agy" in self.providers:
+            paths += [self.agy_mcp, self.agy_hooks]
         return tuple(paths)
 
     def _shared_configuration_paths(self) -> set[Path]:
-        paths: set[Path] = set()
-        if "claude" in self.providers:
-            paths |= {self.claude_settings, self.claude_config}
-        if "codex" in self.providers:
-            paths |= {self.codex_config, self.codex_hooks}
-        if self.devin_hooks is not None:
-            paths |= {self.devin_mcp, self.devin_hooks}
-        return paths
+        return set(self.config_paths) - {self.launch_agent, self.install_state}
 
     def provider_root(self, provider: str) -> Path:
         if provider == "claude":
@@ -1321,6 +1356,8 @@ class Installer:
             )
         if provider == "codex":
             return self.codex_home
+        if provider == "agy":
+            return self.home / ".gemini" / "antigravity-cli"
         if provider == "devin":
             return devin_profile_root(self.home)
         raise SettingsError("unsupported provider")
@@ -1345,6 +1382,10 @@ class Installer:
                 "Codex: enable the hooks feature, install owned session and native "
                 "helper hooks, and auto-approve only the chat_peers, chat_send, "
                 "and chat_status tools."
+            )
+        if "agy" in self.providers:
+            effects.append(
+                "Antigravity CLI: register the eager MCP server and install inbox hooks."
             )
         if "devin" in self.providers:
             effects.append(
@@ -1587,6 +1628,12 @@ class Installer:
         if self.devin_hooks is not None:
             paths["devin_mcp"] = str(self.devin_mcp.resolve(strict=False))
             paths["devin_hooks"] = str(self.devin_hooks.resolve(strict=False))
+        if "agy" in self.providers:
+            # A legacy regular file and its future provider-managed symlink
+            # are the same installation surface across agy's first restart.
+            shared = self.home / ".gemini" / "config"
+            paths["agy_mcp"] = str((shared / "mcp_config.json").resolve(strict=False))
+            paths["agy_hooks"] = str((shared / "hooks.json").resolve(strict=False))
         return paths
 
     def _require_recorded_provider_paths(self, recorded: dict[str, str]) -> None:
@@ -1894,18 +1941,39 @@ class Installer:
                     _hook_group(self.executable, "claude", self.device, event),
                 )
 
-            claude_config = _json_object(self.claude_config)
-            raw_servers = claude_config.get("mcpServers")
-            if raw_servers is None:
-                servers: dict[str, object] = {}
-                claude_config["mcpServers"] = servers
-            elif isinstance(raw_servers, dict):
-                servers = cast(dict[str, object], raw_servers)
-            else:
-                raise SettingsError("Claude mcpServers must be an object")
-            servers[SERVER_NAME] = _mcp_route(self.executable, "claude", self.device)
             payloads[self.claude_settings] = _json_bytes(claude_settings)
-            payloads[self.claude_config] = _json_bytes(claude_config)
+
+        for provider, path in (
+            ("claude", self.claude_config),
+            ("devin", self.devin_mcp),
+            ("agy", self.agy_mcp),
+        ):
+            if provider not in self.providers:
+                continue
+            config = _json_object(path)
+            servers = config.get("mcpServers")
+            if servers is None:
+                servers = {}
+                config["mcpServers"] = servers
+            if not isinstance(servers, dict):
+                raise SettingsError(f"{provider.title()} mcpServers must be an object")
+            if provider == "agy" and SERVER_NAME in servers:
+                _installed_mcp_device(servers[SERVER_NAME], provider)
+            servers[SERVER_NAME] = _mcp_route(self.executable, provider, self.device)
+            payloads[path] = _json_bytes(config)
+
+        if "agy" in self.providers:
+            hooks = _json_object(self.agy_hooks)
+            expected = _agy_hook_group(self.executable, self.device)
+            if SERVER_NAME in hooks and hooks[SERVER_NAME] != expected:
+                previous = _json_object(self.agy_mcp).get("mcpServers")
+                prior = previous.get(SERVER_NAME) if isinstance(previous, dict) else None
+                if not isinstance(prior, dict) or hooks[SERVER_NAME] != _agy_hook_group(
+                    Path(str(prior.get("command"))), _installed_mcp_device(prior, "agy")
+                ):
+                    raise SettingsError("Antigravity hook group cross-agent-chat is already in use")
+            hooks[SERVER_NAME] = expected
+            payloads[self.agy_hooks] = _json_bytes(hooks)
 
         if "codex" in self.providers:
             codex_hooks = _json_object(self.codex_hooks)
@@ -1958,16 +2026,6 @@ class Installer:
         payloads[self.install_state] = _json_bytes(install_metadata)
 
         if self.devin_hooks is not None:
-            devin_mcp = _json_object(self.devin_mcp)
-            raw_devin_servers = devin_mcp.get("mcpServers")
-            if raw_devin_servers is None:
-                devin_servers: dict[str, object] = {}
-                devin_mcp["mcpServers"] = devin_servers
-            elif isinstance(raw_devin_servers, dict):
-                devin_servers = cast(dict[str, object], raw_devin_servers)
-            else:
-                raise SettingsError("Devin mcpServers must be an object")
-            devin_servers[SERVER_NAME] = _mcp_route(self.executable, "devin", self.device)
             devin_hooks_document = _json_object(self.devin_hooks)
             raw_hooks = devin_hooks_document.get("hooks")
             if raw_hooks is None:
@@ -1983,7 +2041,6 @@ class Installer:
                     event,
                     _hook_group(self.executable, "devin", self.device, event),
                 )
-            payloads[self.devin_mcp] = _json_bytes(devin_mcp)
             payloads[self.devin_hooks] = _json_bytes(devin_hooks_document)
         return payloads
 
@@ -2017,6 +2074,12 @@ class Installer:
         for path in self.config_paths:
             try:
                 destination = path.resolve(strict=False)
+                if (
+                    "agy" in self.providers
+                    and path in (self.agy_hooks, self.agy_mcp)
+                    and destination != _agy_config_path(self.home, path.name).resolve(strict=False)
+                ):
+                    raise ConfigurationChangedError("Antigravity configuration moved during setup")
             except (OSError, RuntimeError) as error:
                 raise SettingsError(f"managed configuration path is invalid: {path}") from error
             if self._managed_root(destination) is None:
@@ -2952,6 +3015,16 @@ class Installer:
                         )
                     ]:
                         return False
+            if "agy" in self.providers:
+                servers = _json_object(self.agy_mcp).get("mcpServers")
+                if not isinstance(servers, dict) or servers.get(SERVER_NAME) != _mcp_route(
+                    self.executable, "agy", self.device
+                ):
+                    return False
+                if _json_object(self.agy_hooks).get(SERVER_NAME) != _agy_hook_group(
+                    self.executable, self.device
+                ):
+                    return False
             if self.devin_hooks is not None:
                 devin_mcp = _json_object(self.devin_mcp)
                 devin_servers = devin_mcp.get("mcpServers")
@@ -3636,6 +3709,9 @@ class Installer:
         if self.devin_hooks is not None:
             _json_object(destinations[self.devin_hooks])
             _json_object(destinations[self.devin_mcp])
+        if "agy" in self.providers:
+            _json_object(destinations[self.agy_mcp])
+            _json_object(destinations[self.agy_hooks])
         uninstall_writes: dict[Path, tuple[PathSnapshot, bytes]] = {}
         stable_entrypoint = self.home / cast(str, metadata["stable_entrypoint"])
         managed_entrypoints = tuple(
@@ -3649,11 +3725,6 @@ class Installer:
             if "claude" in self.providers
             else False
         )
-        claude_config_has_remaining_owner = (
-            self._provider_path_has_remaining_owner("claude_config", remaining_profiles)
-            if "claude" in self.providers
-            else False
-        )
         codex_config_has_remaining_owner = (
             self._provider_path_has_remaining_owner("codex_config", remaining_profiles)
             if "codex" in self.providers
@@ -3662,11 +3733,6 @@ class Installer:
         codex_hooks_has_remaining_owner = (
             self._provider_path_has_remaining_owner("codex_hooks", remaining_profiles)
             if "codex" in self.providers
-            else False
-        )
-        devin_mcp_has_remaining_owner = (
-            self._provider_path_has_remaining_owner("devin_mcp", remaining_profiles)
-            if self.devin_hooks is not None
             else False
         )
         devin_hooks_has_remaining_owner = (
@@ -3758,29 +3824,31 @@ class Installer:
                     writes=uninstall_writes,
                 )
 
-            if "claude" in self.providers and not claude_config_has_remaining_owner:
+            for provider, name, path in (
+                ("claude", "claude_config", self.claude_config),
+                ("devin", "devin_mcp", self.devin_mcp),
+                ("agy", "agy_mcp", self.agy_mcp),
+            ):
+                if provider in self.providers and not self._provider_path_has_remaining_owner(
+                    name, remaining_profiles
+                ):
+                    self._update_json_for_uninstall(
+                        current_destinations[path],
+                        _remove_server,
+                        recorded_paths=recorded_paths,
+                        writes=uninstall_writes,
+                    )
+            if "agy" in self.providers and not self._provider_path_has_remaining_owner(
+                "agy_hooks", remaining_profiles
+            ):
 
-                def remove_claude_server(value: dict[str, object]) -> None:
-                    servers = value.get("mcpServers")
-                    if isinstance(servers, dict):
-                        cast(dict[str, object], servers).pop(SERVER_NAME, None)
+                def remove_agy_hooks(value: dict[str, object]) -> None:
+                    if value.get(SERVER_NAME) == _agy_hook_group(self.executable, self.device):
+                        del value[SERVER_NAME]
 
                 self._update_json_for_uninstall(
-                    current_destinations[self.claude_config],
-                    remove_claude_server,
-                    recorded_paths=recorded_paths,
-                    writes=uninstall_writes,
-                )
-            if self.devin_hooks is not None and not devin_mcp_has_remaining_owner:
-
-                def remove_devin_server(value: dict[str, object]) -> None:
-                    servers = value.get("mcpServers")
-                    if isinstance(servers, dict):
-                        cast(dict[str, object], servers).pop(SERVER_NAME, None)
-
-                self._update_json_for_uninstall(
-                    current_destinations[self.devin_mcp],
-                    remove_devin_server,
+                    current_destinations[self.agy_hooks],
+                    remove_agy_hooks,
                     recorded_paths=recorded_paths,
                     writes=uninstall_writes,
                 )

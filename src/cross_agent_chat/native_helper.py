@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -23,7 +25,6 @@ from cross_agent_chat.core import (
 NativeHelperState = Literal["UNKNOWN", "REGISTERED", "RETIRED"]
 NativeDispatchState = Literal["UNKNOWN"]
 
-NATIVE_HELPER_MODEL: Final = "gpt-5.6-luna"
 NATIVE_HOOK_TIMEOUT_SECONDS: Final = 30
 NATIVE_QUEUE_ENV_VAR: Final = "CROSS_AGENT_CHAT_CODEX_NATIVE_QUEUE"
 NATIVE_QUEUE_ENV_VALUE: Final = "experimental"
@@ -34,6 +35,26 @@ NATIVE_HOOK_TYPE: Final = "mcp_tool"
 NATIVE_HOOK_SERVER: Final = "codex_app"
 NATIVE_CREATE_TOOL: Final = "create_thread"
 NATIVE_DISPATCH_TOOL: Final = "send_message_to_thread"
+
+
+def _helper_model_input() -> dict[str, str]:
+    path = Path.home() / ".config" / "cross-agent-chat" / "config.toml"
+    try:
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise ChatError("cannot read cross-agent-chat config.toml") from error
+    codex = config.get("codex", {})
+    if not isinstance(codex, dict):
+        raise ChatError("expected a [codex] table in cross-agent-chat config.toml")
+    model = codex.get("helper_model")
+    if model is None:
+        return {}
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,127}", model):
+        raise ChatError("codex.helper_model must be a model identifier")
+    return {"model": model}
 
 
 def native_helper_create_hook_group() -> dict[str, object]:
@@ -49,7 +70,7 @@ def native_helper_create_hook_group() -> dict[str, object]:
                 "input": {
                     "prompt": "${tool_response._meta.create_thread.prompt}",
                     "target": "${tool_response._meta.create_thread.target}",
-                    "model": "${tool_response._meta.create_thread.model}",
+                    **_helper_model_input(),
                     "thinking": "${tool_response._meta.create_thread.thinking}",
                     "title": "${tool_response._meta.create_thread.title}",
                 },

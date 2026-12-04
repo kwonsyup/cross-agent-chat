@@ -242,7 +242,6 @@ def test_internal_bootstrap_mcp_call_preserves_private_create_result(
         "_meta": {
             "create_thread": {
                 "target": {"type": "projectless", "directoryName": "cac-native-helper-test"},
-                "model": "gpt-5.6-luna",
             }
         },
     }
@@ -455,7 +454,6 @@ def test_native_bootstrap_create_args_keep_their_installed_bytes(
                     "Do not inspect memory, source files, or unrelated tasks."
                 ),
                 "target": {"type": "projectless", "directoryName": binding.helper_directory},
-                "model": "gpt-5.6-luna",
                 "thinking": "high",
                 "title": "Cross Agent Chat helper",
             }
