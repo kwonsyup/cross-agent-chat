@@ -36,7 +36,7 @@ from types import FrameType
 from typing import Any, BinaryIO, Final, Literal, TypedDict, cast
 from uuid import uuid4
 
-from cross_agent_chat import __version__, claude_runtime
+from cross_agent_chat import __version__, claude_runtime, iterm2_bridge
 from cross_agent_chat.claude_runtime import (
     AGENTS_TIMEOUT_SECONDS,
     COURIER_ENV_KEYS,
@@ -719,6 +719,8 @@ class Target:
     title: str | None = None
     current_boundary: DevinCurrentBoundary | None = None
     consumer_kind: CodexConsumerKind | None = None
+    iterm_session_id: str | None = None
+    pane_title: str | None = None
 
     def public(
         self,
@@ -1545,7 +1547,9 @@ def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> N
                 and _process_consumer_kind(pid) != "interactive"
             ):
                 return
-            emit_inbox_hook(root, route, event)
+            iterm2_bridge.set_parked(root, route, event == "Stop")
+            if emit_inbox_hook(root, route, event) and event == "Stop":
+                iterm2_bridge.set_parked(root, route, False)
             return
 
 
@@ -1580,7 +1584,9 @@ def register(
         provider == "claude" and raw.get("agent_id")
     ):
         return None
-    return register_route(provider, device, pid, root, session_id, cast(str, raw["cwd"]), alias)
+    route = register_route(provider, device, pid, root, session_id, cast(str, raw["cwd"]), alias)
+    iterm2_bridge.register_pane(root, route)
+    return route
 
 
 def register_route(
@@ -1727,6 +1733,7 @@ def unregister(provider: str, pid: int, state_root_value: str | None) -> None:
         raise ChatError("exact session route is unavailable")
     route = routes[0]
     Registry(root).remove(route.provider, route.session_id, route.pid, generation=route.generation)
+    iterm2_bridge.forget_pane(root, route)
     try:
         request_socket(
             socket_path(root, route),
@@ -1906,6 +1913,7 @@ def unregister_devin(pid: int, state_root_value: str | None) -> None:
             Registry(root).remove(
                 route.provider, route.session_id, route.pid, generation=route.generation
             )
+            iterm2_bridge.forget_pane(root, route)
             devin_tool_boundary_path(root, route).unlink(missing_ok=True)
         # A genuinely absent session still gets idempotent cleanup, decided
         # here inside the lock where no live current route can exist.
@@ -2079,13 +2087,16 @@ def devin_stop(pid: int, state_root_value: str | None) -> None:
         # hand the message to that subagent instead of the root.
         print("{}", flush=True)
         return
+    iterm2_bridge.set_parked(root, route, True)
     if _drain_devin(root, route, build_stop_callback_payload):
+        iterm2_bridge.set_parked(root, route, False)
         return
     messages = _devin_messages(root, route)
     if not messages:
         print("{}", flush=True)
         return
     selected = messages[0]
+    iterm2_bridge.set_parked(root, route, False)
     payload = build_stop_callback_payload(selected["event_id"], selected["message"])
     _ack_devin(root, route, [selected])
     print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), flush=True)
@@ -2116,6 +2127,8 @@ def devin_user_prompt(
     DevinCapabilityStore(root).revoke_session(event.session_id)
     if route is None or not _route_current(root, route):
         return
+    iterm2_bridge.register_pane(root, route)
+    iterm2_bridge.set_parked(root, route, False)
     if _drain_devin(
         root, route, lambda _event, message: build_user_prompt_callback_payload(message)
     ):
@@ -3029,6 +3042,21 @@ def courier_server(
                                 # settle its durable custody record later.
                                 _record_transport_receipt(root, route, response)
                                 emit_frame_safely(connection, response)
+                                if (
+                                    response.get("status") == "TRANSPORT_ACCEPTED"
+                                    and courier is not None
+                                    and courier.inbox is not None
+                                    and iterm2_bridge.pane_identity(root, route)
+                                ):
+                                    native_wake = (
+                                        daemon_ingress is not None and daemon_ingress.available
+                                    ) or (
+                                        provider in {"agy", "devin"}
+                                        and acp_host_observed(root, route)
+                                    )
+                                    iterm2_bridge.wake_if_parked(
+                                        root, route, native_wake=native_wake
+                                    )
                         finally:
                             accept_lock.release()
                     else:
@@ -3348,8 +3376,11 @@ def _local_target_probe(
             return None
     elif alias != route.alias:
         return None
+    pane = iterm2_bridge.pane_identity(root, route)
     try:
         return Target(
+            iterm_session_id=pane.get("iterm_session_id"),
+            pane_title=pane.get("pane_title"),
             alias=valid_name(alias, "route alias"),
             provider=route.provider,
             device=route.device,
@@ -4567,7 +4598,7 @@ def _send_local_target(
         store.mark(event_id, "PRE_EFFECT_REJECTED")
         raise
 
-    def spool(identifier: str) -> dict[str, object]:
+    def spool(identifier: str, *, native_unavailable: bool = False) -> dict[str, object]:
         try:
             Inbox(root, target_route).put(identifier, body, offline=parked_alias is not None)
         except ChatError:
@@ -4579,6 +4610,8 @@ def _send_local_target(
                 f"local inbox publication is uncertain for event {identifier}"
             ) from error
         store.mark(identifier, "TRANSPORT_ACCEPTED")
+        if native_unavailable:
+            iterm2_bridge.wake_if_parked(root, target_route, native_wake=False)
         return {
             "schema_version": SCHEMA_VERSION,
             "event_id": identifier,
@@ -4654,7 +4687,7 @@ def _send_local_target(
     }
     rejection = pre_effect_error(response, event_id, target.provider)
     if hook_fallback and rejection == "Claude SendMessage was refused before delivery":
-        return spool(event_id)
+        return spool(event_id, native_unavailable=True)
     if rejection is not None:
         store.mark(event_id, "PRE_EFFECT_REJECTED")
         # Local courier errors originate in a same-uid process, not a remote peer.
@@ -5734,6 +5767,8 @@ def peers(
             include_devin_acp_host=not internal or include_devin_acp_host,
             include_current_boundary=not internal or include_current_boundary,
         )
+        if not internal and target.iterm_session_id and target.pane_title:
+            item.update(iterm_session_id=target.iterm_session_id, pane_title=target.pane_title)
         if internal:
             item["generation"] = target.generation
             item["session_key"] = target.session_key
@@ -5964,6 +5999,7 @@ def native_startup(
     if len(candidates) != 1 or not _route_current(root, candidates[0]):
         return {}
     route = candidates[0]
+    iterm2_bridge.set_parked(root, route, False)
     base = (
         native_bootstrap_context(root, route, "UserPromptSubmit")
         if _native_desktop_route(root, route)
@@ -7179,7 +7215,9 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
         )
         print("{}", flush=True)
         return
+    iterm2_bridge.set_parked(root, route, True)
     if emit_inbox_hook(root, route, "Stop"):
+        iterm2_bridge.set_parked(root, route, False)
         return
     if direct_mode != "codex_stop_bound":
         print("{}", flush=True)
