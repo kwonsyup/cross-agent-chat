@@ -103,6 +103,21 @@ alias when restarting that conversation under a different account. A known
 local alias can accept mail between processes. A fresh registration binds it
 to the new generation. A `cac2.` handle stays bound to its original generation.
 
+For a shared Codex daemon, the launcher can bind its remote TUI with
+`cross-agent-chat codex-bind --thread-id UUID --client-pid PID` after matching
+that client's successful `thread/start` or `thread/resume` response.
+Run the command and the native `codex --remote unix:///…` TUI as children of
+the same launcher with the intended `CAC_ALIAS` and `CODEX_HOME`. Serialize
+switches in request order and use only the selected thread's response. Before
+forwarding that response or invoking CAC, atomically replace `cac-selection`
+beside the launcher's Unix socket with the selected UUID and one newline.
+Use a private per-client directory (0700) and selection file (0600). Remove
+the selection if the current thread becomes uncertain. CAC reads the socket
+path from the native client's argv and checks the selection before input. The
+JSON receipt includes its exact handle and generation. Closing the TUI takes
+the alias offline even when the shared daemon continues running. Finish or
+close bound clients before running an older CAC version against the same state.
+
 The local inbox stores unread envelopes under
 `~/.local/state/cross-agent-chat/inbox/<alias-or-session-key>.jsonl`.
 A successful hook handoff removes the body and retains the event ID for

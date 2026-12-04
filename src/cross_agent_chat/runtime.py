@@ -65,12 +65,15 @@ from cross_agent_chat.codex_daemon import (
     CodexDaemonIngress,
     DaemonMethodUnavailable,
     discover_daemon_ingress,
+    is_profile_daemon,
+    read_launch_thread,
 )
 from cross_agent_chat.core import (
     CODEX_ALIAS_DIGEST_LENGTH,
     MAX_MESSAGE_BYTES,
     SCHEMA_VERSION,
     ChatError,
+    CodexClient,
     DeliveryReceiptStore,
     Inbox,
     Intent,
@@ -85,6 +88,7 @@ from cross_agent_chat.core import (
     ensure_private_dir,
     logical_alias,
     owner_anchor_path,
+    process_facts,
     require_private_file,
     session_key,
     state_lock,
@@ -120,7 +124,6 @@ from cross_agent_chat.devin import (
     parse_hook_input,
     parse_pretool_input,
     parse_tool_boundary,
-    process_facts,
 )
 from cross_agent_chat.external import (
     ExternalEndpoint,
@@ -221,8 +224,6 @@ NATIVE_DESKTOP_CLIENT_LAYOUTS: Final = (
     ("Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
 )
 PRESENCE_ENV_VAR: Final = "CROSS_AGENT_CHAT_PRESENCE"
-PROC_PIDTBSDINFO: Final = 3
-PROC_BSDINFO_SIZE: Final = 136
 PROC_PIDREGIONPATHINFO2: Final = 22
 PROC_REGIONWITHPATHINFO_SIZE: Final = 1272
 # Inside proc_regionwithpathinfo the 96-byte proc_regioninfo carries
@@ -296,16 +297,10 @@ def recipient_profile_root(provider: str) -> str:
 
 def _process_identity_facts(pid: int) -> tuple[int, int, int]:
     """Return uid and BSD start time for one same-uid live process."""
-    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    info = ctypes.create_string_buffer(PROC_BSDINFO_SIZE)
-    if libproc.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, len(info)) != PROC_BSDINFO_SIZE:
+    facts = process_facts(pid)
+    if facts is None:
         raise ChatError("provider process identity is unavailable")
-    uid = int.from_bytes(info.raw[20:24], sys.byteorder)
-    if uid != os.getuid():
-        raise ChatError("provider process identity is unavailable")
-    start_seconds = int.from_bytes(info.raw[120:128], sys.byteorder)
-    start_microseconds = int.from_bytes(info.raw[128:136], sys.byteorder)
-    return uid, start_seconds, start_microseconds
+    return os.getuid(), facts.start_seconds, facts.start_microseconds
 
 
 def recipient_owner_identity(
@@ -1502,6 +1497,7 @@ def emit_inbox_hook(
     if (
         route.provider == "codex"
         and event == "SessionStart"
+        and route.client is None
         and _process_consumer_kind(route.pid) != "interactive"
     ):
         return False
@@ -1543,6 +1539,7 @@ def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> N
         ) and _route_current(root, route):
             if (
                 provider == "codex"
+                and route.client is None
                 and _hook_consumer_kind(raw) != "interactive"
                 and _process_consumer_kind(pid) != "interactive"
             ):
@@ -1584,7 +1581,126 @@ def register(
         provider == "claude" and raw.get("agent_id")
     ):
         return None
-    route = register_route(provider, device, pid, root, session_id, cast(str, raw["cwd"]), alias)
+    shared_hook = False
+    if provider == "codex":
+        # Standalone sessions may outlive a stale daemon socket.
+        with suppress(ChatError, OSError):
+            shared_hook = is_profile_daemon(recipient_profile_root("codex"), pid)
+        if not shared_hook and sys.platform == "darwin":
+            try:
+                shared_hook = _darwin_process_argv(pid)[1:2] == ["app-server"]
+            except (ChatError, OSError):
+                # Registration can proceed without binding an ambient alias/pane.
+                shared_hook = True
+    try:
+        route = register_route(
+            provider,
+            device,
+            pid,
+            root,
+            session_id,
+            cast(str, raw["cwd"]),
+            None if shared_hook else alias,
+            shared_hook=shared_hook,
+        )
+    except DetachedCodexClient:
+        return None
+    if not shared_hook and route.client is None:
+        iterm2_bridge.register_pane(root, route)
+    return route
+
+
+class DetachedCodexClient(ChatError):
+    """A shared hook cannot reacquire a closed client's mailbox."""
+
+
+def _darwin_process_argv(pid: int) -> list[str]:
+    """Read only the argv region of KERN_PROCARGS2. Do not decode or log env."""
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t()
+    sysctl = ctypes.CDLL(None).sysctl
+    if sysctl(mib, 3, None, ctypes.byref(size), None, 0) or not 4 < size.value <= 2**21:
+        raise ChatError("Codex process argv is unavailable")
+    data = ctypes.create_string_buffer(size.value)
+    if sysctl(mib, 3, data, ctypes.byref(size), None, 0):
+        raise ChatError("Codex process argv is unavailable")
+    raw = data.raw[: size.value]
+    count = int.from_bytes(raw[:4], sys.byteorder, signed=True)
+    if not 1 <= count <= 8192:
+        raise ChatError("Codex process argv is invalid")
+    try:
+        at = raw.index(b"\0", 4) + 1
+        while raw[at] == 0:
+            at += 1
+        argv = []
+        for _ in range(count):
+            end = raw.index(b"\0", at)
+            argv.append(os.fsdecode(raw[at:end]))
+            at = end + 1
+        return argv
+    except (IndexError, ValueError) as error:
+        raise ChatError("Codex process argv is invalid") from error
+
+
+def _same_codex_release(client_pid: int, client: Path, owner_pid: int, owner: Path) -> bool:
+    # Codex may install separate copies of one release for the TUI and daemon.
+    # Compare bytes from the mapped executable vnodes, never version labels.
+    if client.name != "codex" or owner.name != "codex":
+        return False
+    with client.open("rb") as tui, owner.open("rb") as daemon:
+        left, right = os.fstat(tui.fileno()), os.fstat(daemon.fileno())
+        for pid, metadata in ((client_pid, left), (owner_pid, right)):
+            if _owner_image_vnode(pid) != (metadata.st_dev, metadata.st_ino):
+                return False
+        return os.path.samestat(left, right) or (
+            left.st_size == right.st_size
+            and hashlib.file_digest(tui, "sha256").digest()
+            == hashlib.file_digest(daemon, "sha256").digest()
+        )
+
+
+def bind_codex_client(root: Path, device: str, thread_id: str, client_pid: int) -> Route:
+    """Bind the launcher's correlated start/resume response to its native TUI."""
+    if not presence_is_enabled():
+        raise ChatError("cross-agent-chat presence is disabled")
+    alias = logical_alias(os.environ.get("CAC_ALIAS", ""))
+    thread_id = valid_uuid(thread_id, "Codex thread id")
+    profile = recipient_profile_root("codex")
+    facts = process_facts(client_pid)
+    if facts is None or facts.ppid != os.getppid() or os.getsid(client_pid) != os.getsid(0):
+        raise ChatError("Codex client must be a live sibling in the launcher's session")
+    _, binary = recipient_owner_identity("codex", client_pid, profile)
+    argv = _darwin_process_argv(client_pid)
+    if (
+        binary.name != "codex"
+        or len(argv) < 3
+        or argv[1] != "--remote"
+        or not argv[2].startswith("unix:///")
+        or (
+            argv[0] != "codex"
+            and not (
+                Path(argv[0]).is_absolute() and Path(argv[0]).is_file() and binary.samefile(argv[0])
+            )
+        )
+    ):
+        raise ChatError("Codex client is not a native remote TUI")
+    client = CodexClient(
+        client_pid, facts.start_seconds, facts.start_microseconds, argv[2].removeprefix("unix://")
+    )
+    if not client.current(thread_id):
+        raise ChatError("Codex launcher did not select this thread")
+    pid, cwd = read_launch_thread(profile, thread_id)
+    identity, daemon_binary = recipient_owner_identity("codex", pid, profile)
+    if (
+        pid == client_pid
+        or not _same_codex_release(client_pid, binary, pid, daemon_binary)
+        or not client.current(thread_id)
+    ):
+        raise ChatError("Codex client and daemon executable ownership did not match")
+    route = register_route(
+        "codex", device, pid, root, thread_id, cwd, alias, client=client, expected_identity=identity
+    )
+    Inbox(root, route).prepare()
     iterm2_bridge.register_pane(root, route)
     return route
 
@@ -1599,12 +1715,30 @@ def register_route(
     alias: str | None,
     *,
     lazy: bool = False,
+    client: CodexClient | None = None,
+    expected_identity: str | None = None,
+    shared_hook: bool = False,
 ) -> Route:
     with (
         _registration_sigterm_scope(),
         state_lock(root, "register-" + session_key(cast(Provider, provider), session_id)),
     ):
         registry = Registry(root)
+        if shared_hook:
+            # A delayed hook also sees an inactive binding after compaction.
+            bound = [
+                prior
+                for binding in (root / "aliases").glob("*.json")
+                if (prior := registry.bound_alias(binding.stem)) is not None
+                and prior.client is not None
+                and prior.session_id == session_id
+                and prior.pid == pid
+            ]
+            if bound:
+                for prior in bound:
+                    if _route_current(root, prior):
+                        return _handover_anchored_route(root, prior)
+                raise DetachedCodexClient("the launcher's Codex client is offline")
         registry.compact_dead()
         # Under the session lock, before any mint: an existing live route whose
         # anchor validates is reused with its generation, whether the owner
@@ -1612,9 +1746,16 @@ def register_route(
         # such anchored route exists does the legacy path compute run, and a
         # missing path then mints nothing.
         reused = _reusable_anchored_route(root, provider, session_id, pid)
-        if reused is not None and reused.logical_alias == (logical_alias(alias) if alias else None):
+        if (
+            reused is not None
+            and reused.client == client
+            and (expected_identity is None or reused.owner_identity == expected_identity)
+            and reused.logical_alias == (logical_alias(alias) if alias else None)
+        ):
             return _handover_anchored_route(root, reused)
         owner_identity, owner_binary = recipient_owner_identity(provider, pid)
+        if expected_identity is not None and owner_identity != expected_identity:
+            raise ChatError("Codex daemon changed during launch binding")
         route = Route.create(
             provider=provider,
             session_id=session_id,
@@ -1625,11 +1766,15 @@ def register_route(
             profile_root=recipient_profile_root(provider),
             alias=alias,
         )
+        if client is not None:
+            route = replace(route, client=client)
         if (
             route.logical_alias
             and route.provider == "codex"
             and NativeHelperStore(root).is_helper_lineage(route)
         ):
+            if client is not None:
+                raise ChatError("a native helper cannot claim an original's Codex alias")
             route = replace(route, logical_alias=None)
         try:
             prior_cwd_drift = [
@@ -1732,6 +1877,8 @@ def unregister(provider: str, pid: int, state_root_value: str | None) -> None:
     if len(routes) != 1:
         raise ChatError("exact session route is unavailable")
     route = routes[0]
+    if route.client is not None and route.client.current(route.session_id):
+        return
     Registry(root).remove(route.provider, route.session_id, route.pid, generation=route.generation)
     iterm2_bridge.forget_pane(root, route)
     try:
@@ -2256,7 +2403,12 @@ def courier_accept(
                 raise ChatError(COURIER_EXEC_PRE_EFFECT_REASON)
             if daemon_ingress is not None and daemon_ingress.available:
                 try:
-                    response = daemon_ingress.accept(identifier, body)
+                    if route.client is not None:
+                        if courier is None or courier.inbox is None:
+                            raise ChatError("Codex launch binding is unavailable")
+                        response = daemon_ingress.accept(identifier, body, root=courier.inbox.root)
+                    else:
+                        response = daemon_ingress.accept(identifier, body)
                 except DaemonMethodUnavailable:
                     # The provider explicitly refused the method before input.
                     pass
@@ -2721,6 +2873,9 @@ def courier_server(
                 )
         except (ChatError, OSError):
             consumer_kind = "unknown"
+    if route.client is not None:
+        consumer_kind = "interactive"
+        native_queue = None
     daemon_ingress = None
     if provider == "codex" and not helper_lineage:
         try:
@@ -6010,7 +6165,8 @@ def native_startup(
         and Inbox(root, route).path.exists()
         and not _codex_child(raw)
         and (
-            _hook_consumer_kind(raw) == "interactive"
+            route.client is not None
+            or _hook_consumer_kind(raw) == "interactive"
             or _process_consumer_kind(pid) == "interactive"
         )
         and emit_inbox_hook(root, route, "UserPromptSubmit", base)
@@ -7179,7 +7335,7 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
         else _hook_consumer_kind(raw)
     )
     if consumer_kind == "unknown":
-        consumer_kind = _process_consumer_kind(pid)
+        consumer_kind = "interactive" if route.client is not None else _process_consumer_kind(pid)
     if consumer_kind == "exec":
         try:
             rejected = request_before_deadline(

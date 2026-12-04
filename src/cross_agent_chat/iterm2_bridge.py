@@ -206,7 +206,8 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
     async with api.Transaction(connection):
         # Only the process of this exact generation may own input. A shell
         # prompt, a child command, an SSH client, and another pane all fail closed.
-        if str(await session.async_get_variable("jobPid")) != str(route.pid):
+        input_pid = route.client.pid if route.client is not None else route.pid
+        if str(await session.async_get_variable("jobPid")) != str(input_pid):
             return False
         if op == "register":
             title = await session.async_get_variable("name")
@@ -251,7 +252,7 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
                 or pane.get("iterm_session_id") != ident
                 or pane.get("parked") is not True
                 or messages[0]["event_id"] == pane.get("wake_event")
-                or not _foreground(route.pid, tty)
+                or not _foreground(input_pid, tty)
             ):
                 return False
             # Claim before the first possible input byte. A lost API reply must
