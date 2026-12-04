@@ -7,10 +7,17 @@ import os
 import shutil
 from pathlib import Path
 
-from cross_agent_chat import devin_acp, iterm2_bridge
+from cross_agent_chat import iterm2_bridge
 from cross_agent_chat.codex import hook_context
 from cross_agent_chat.core import AliasInUse, ChatError, Inbox, Registry, canonical_cwd, valid_uuid
 from cross_agent_chat.devin import process_facts
+
+HOOK_OPERATIONS = {
+    "SessionStart": "register",
+    "PreInvocation": "drain",
+    "PostToolUse": "drain",
+    "Stop": "stop",
+}
 
 
 def binary() -> Path:
@@ -59,14 +66,9 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
         raw = json.loads(_hook_json_record())
     except ValueError as error:
         raise ChatError("Antigravity hook input is invalid") from error
-    events = {
-        "register": ("SessionStart",),
-        "drain": ("PreInvocation", "PostToolUse"),
-        "stop": ("Stop",),
-    }
-    if not isinstance(raw, dict) or raw.get("hookEventName") not in events.get(operation, ()):
+    event = raw.get("hookEventName") if isinstance(raw, dict) else None
+    if not isinstance(event, str) or HOOK_OPERATIONS.get(event) != operation:
         raise ChatError("Antigravity hook event is invalid")
-    event = raw["hookEventName"]
     session_id = raw.get("conversationId")
     if not isinstance(session_id, str):
         raise ChatError("Antigravity hook has no conversation id")
@@ -137,4 +139,6 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
 
 
 def run_acp(state_root_value: str | None) -> int:
+    from cross_agent_chat import devin_acp
+
     return devin_acp.run_engine(binary(), "agy", state_root_value=state_root_value, engine_args=[])

@@ -940,7 +940,7 @@ def parser() -> argparse.ArgumentParser:
     setup.add_argument("--device")
     setup.add_argument(
         "--provider",
-        choices=("claude", "codex", "devin", "agy"),
+        choices=_PROVIDER_NAMES,
         action="append",
         default=None,
         help="integrate only the named provider roots; repeatable",
@@ -1072,7 +1072,7 @@ def parser() -> argparse.ArgumentParser:
     devin_posttool_parser.add_argument("--pid", type=int, required=True)
     devin_posttool_parser.add_argument("--state-root")
     courier = commands.add_parser("_courier")
-    courier.add_argument("--provider", choices=("claude", "codex", "devin", "agy"), required=True)
+    courier.add_argument("--provider", choices=_PROVIDER_NAMES, required=True)
     courier.add_argument("--state-root", required=True)
     courier.add_argument("--session-id", required=True)
     courier.add_argument("--cwd", required=True)
@@ -1081,9 +1081,7 @@ def parser() -> argparse.ArgumentParser:
     broker = commands.add_parser("_broker")
     broker.add_argument("--state-root")
     mcp_parser = commands.add_parser("_mcp")
-    mcp_parser.add_argument(
-        "--provider", choices=("claude", "codex", "devin", "agy"), required=True
-    )
+    mcp_parser.add_argument("--provider", choices=_PROVIDER_NAMES, required=True)
     mcp_parser.add_argument("--device", required=True)
     mcp_parser.add_argument("--state-root")
     pretool = commands.add_parser("_pretool")
@@ -1093,7 +1091,7 @@ def parser() -> argparse.ArgumentParser:
     staged_install.add_argument("--stable-entrypoint", type=Path, required=True)
     staged_install.add_argument("--device")
     staged_install.add_argument(
-        "--provider", choices=("claude", "codex", "devin", "agy"), action="append", default=None
+        "--provider", choices=_PROVIDER_NAMES, action="append", default=None
     )
     staged_install.add_argument("--yes", action="store_true")
     for command_parser in (setup, staged_install):
