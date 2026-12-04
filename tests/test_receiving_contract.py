@@ -1022,7 +1022,8 @@ def test_new_reader_negotiates_current_boundary_and_stays_conservative_with_old_
     else:
         assert target.current_boundary is None
         assert "current_boundary" not in runtime.destination_receiving(target)
-        assert len(requests) == 3
+        assert len(requests) == 4
+        assert requests[0].get("include_agy") is True
 
 
 def test_devin_tool_hook_records_that_its_loaded_session_runs_the_hook(

@@ -400,7 +400,9 @@ def test_new_devin_discovery_falls_back_to_legacy_broker_request(
 
     assert complete is False
     assert [target.provider for target in targets] == ["codex"]
+    common = {"schema_version": 1, "operation": "peers", "include_devin": True}
     assert calls == [
+        {**common, "include_local_discovery": True, "include_agy": True},
         {
             "schema_version": 1,
             "operation": "peers",
@@ -480,6 +482,7 @@ def test_negotiated_devin_roster_preserves_delivery_mode_and_title(
             "include_local_discovery": True,
             "include_delivery_mode": True,
             "include_devin": True,
+            "include_agy": True,
         },
         {
             "schema_version": 1,
@@ -488,6 +491,7 @@ def test_negotiated_devin_roster_preserves_delivery_mode_and_title(
             "include_delivery_mode": True,
             "include_title": True,
             "include_devin": True,
+            "include_agy": True,
         },
     ]
 
@@ -790,6 +794,7 @@ def test_remote_node_targets_rich_address_drift_retains_base(
         include_delivery_mode: bool = False,
         include_title: bool = False,
         include_devin: bool = False,
+        include_agy: bool = False,
         include_local_discovery: bool = False,
         node_id: str | None = None,
     ) -> list[Target]:
@@ -801,6 +806,7 @@ def test_remote_node_targets_rich_address_drift_retains_base(
             include_delivery_mode=include_delivery_mode,
             include_title=include_title,
             include_devin=include_devin,
+            include_agy=include_agy,
             include_local_discovery=include_local_discovery,
             node_id=node_id,
         )
@@ -3821,6 +3827,7 @@ def test_send_to_an_exact_handle_does_not_wait_for_a_full_loaded_roster(
             "operation": "peers",
             "handle": handle,
             "include_devin": True,
+            "include_agy": True,
             "include_delivery_mode": True,
             "include_delivery_mechanism": True,
             "include_owning_daemon": True,
@@ -3905,7 +3912,14 @@ def test_exact_token_send_falls_back_to_a_full_roster_on_an_old_broker(
         "include_devin_tool_boundary": True,
         "include_devin_acp_host": True,
     }
-    assert calls[:6] == [
+    assert calls[:7] == [
+        {
+            **negotiated,
+            "handle": handle,
+            **acp,
+            "include_current_boundary": True,
+            "include_agy": True,
+        },
         {**negotiated, "handle": handle, **acp, "include_current_boundary": True},
         {**negotiated, "handle": handle, **acp},
         {
@@ -3918,7 +3932,7 @@ def test_exact_token_send_falls_back_to_a_full_roster_on_an_old_broker(
         {**negotiated, "handle": handle},
         {**negotiated, **acp, "include_current_boundary": True},
     ]
-    assert calls[6].get("operation") == "receive"
+    assert calls[7].get("operation") == "receive"
 
 
 def test_handle_bound_roster_query_is_empty_for_an_unowned_handle(

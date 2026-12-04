@@ -617,7 +617,14 @@ def test_the_handle_probe_falls_back_to_the_legacy_roster(
         "include_devin_tool_boundary": True,
         "include_devin_acp_host": True,
     }
-    assert calls[:6] == [
+    assert calls[:7] == [
+        {
+            **negotiated,
+            "handle": handle,
+            **acp,
+            "include_current_boundary": True,
+            "include_agy": True,
+        },
         {**negotiated, "handle": handle, **acp, "include_current_boundary": True},
         {**negotiated, "handle": handle, **acp},
         {
@@ -630,7 +637,7 @@ def test_the_handle_probe_falls_back_to_the_legacy_roster(
         {**negotiated, "handle": handle},
         {**negotiated, **acp, "include_current_boundary": True},
     ]
-    assert calls[6].get("operation") == "receive"
+    assert calls[7].get("operation") == "receive"
 
 
 def test_a_seeded_recipients_file_has_no_routing_influence(
@@ -1051,6 +1058,8 @@ def test_wire_request_and_response_key_sets_are_unchanged(
     assert all(
         set(payload)
         in (
+            {"schema_version", "operation", "handle", "include_devin", "include_agy"}
+            | acp_boundary,
             {"schema_version", "operation", "handle", "include_devin"} | acp_boundary,
             {"schema_version", "operation", "handle", "include_devin"} | acp_host,
             {"schema_version", "operation", "handle", "include_devin"} | boundary,

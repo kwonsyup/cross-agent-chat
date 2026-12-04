@@ -37,6 +37,7 @@ from uuid import uuid4
 
 from cross_agent_chat import __version__
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError, Registry, UnknownDeliveryError
+from cross_agent_chat.core import Inbox as DurableInbox
 from cross_agent_chat.devin import (
     acp_peer_prompt,
     devin_binaries,
@@ -714,9 +715,11 @@ class Mediator:
 class CourierInbox:
     """Take one message from the exact CAC route this adapter's engine owns."""
 
-    def __init__(self, root: Path, engine_pid: int) -> None:
+    def __init__(self, root: Path, engine_pid: int, provider: str = "devin") -> None:
         self.root = root
         self.engine_pid = engine_pid
+        self.provider = provider
+        self.last_wake: dict[str, str] = {}
 
     def take(self, session_id: str, still_open: Callable[[], bool]) -> tuple[str, str] | None:
         from cross_agent_chat.runtime import (
@@ -729,13 +732,24 @@ class CourierInbox:
         routes = [
             route
             for route in Registry(self.root).routes()
-            if route.provider == "devin"
+            if route.provider == self.provider
             and route.session_id == session_id
             and route.pid == self.engine_pid
         ]
         if len(routes) != 1 or not _route_current(self.root, routes[0]):
             return None
         route = routes[0]
+        if self.provider == "agy":
+            rows = DurableInbox(self.root, route).peek()
+            if not rows or not still_open():
+                return None
+            event_id = rows[0]["event_id"]
+            if self.last_wake.get(session_id) == event_id:
+                return None
+            # Only PreInvocation transfers the body. An interrupted ACP wake
+            # leaves the event available to the next real invocation.
+            self.last_wake[session_id] = event_id
+            return event_id, "Check cross-agent-chat inbox"
         messages = _devin_messages(self.root, route)
         if not messages:
             return None
@@ -853,13 +867,20 @@ def _stop_owned_engine(
 
 
 def run(*, state_root_value: str | None, devin: Path | None, engine_args: list[str]) -> int:
+    return run_engine(
+        _engine_binary(devin), "devin", state_root_value=state_root_value, engine_args=engine_args
+    )
+
+
+def run_engine(
+    binary: Path, provider: str, *, state_root_value: str | None, engine_args: list[str]
+) -> int:
     from cross_agent_chat.runtime import presence_is_enabled, state_root
 
-    binary = _engine_binary(devin)
     args = engine_args[1:] if engine_args[:1] == ["--"] else engine_args
 
     def diagnostic(text: str) -> None:
-        print(f"cross-agent-chat devin-acp: {text}", file=sys.stderr, flush=True)
+        print(f"cross-agent-chat {provider}-acp: {text}", file=sys.stderr, flush=True)
 
     engine: subprocess.Popen[bytes] | None = None
     mediator: Mediator | None = None
@@ -886,10 +907,10 @@ def run(*, state_root_value: str | None, devin: Path | None, engine_args: list[s
             try:
                 prune_acp_hosts(root)
                 attestation = write_acp_host(root, adapter_pid=os.getpid(), engine_pid=engine.pid)
-                inbox = CourierInbox(root, engine.pid)
+                inbox = CourierInbox(root, engine.pid, provider)
             except (ChatError, OSError) as error:
                 print(
-                    f"cross-agent-chat devin-acp: idle receiving is unavailable: {error}",
+                    f"cross-agent-chat {provider}-acp: idle receiving is unavailable: {error}",
                     file=sys.stderr,
                     flush=True,
                 )

@@ -110,6 +110,7 @@ class _ExternalDiscoveryOption(TypedDict, total=False):
     include_external: bool
     include_delivery_mechanism: bool
     include_owning_daemon: bool
+    include_agy: bool
     include_devin_tool_boundary: bool
     include_devin_acp_host: bool
     include_current_boundary: bool
@@ -142,6 +143,7 @@ def handle_broker_request(root: Path, raw: object, peer_address: str) -> dict[st
             "include_current_boundary",
             "include_title",
             "include_devin",
+            "include_agy",
             "include_external",
             "include_local_discovery",
         }
@@ -173,6 +175,8 @@ def handle_broker_request(root: Path, raw: object, peer_address: str) -> dict[st
         extra: _ExternalDiscoveryOption = (
             {"include_external": True} if "include_external" in optional else {}
         )
+        if "include_agy" in optional:
+            extra["include_agy"] = True
         if "include_delivery_mechanism" in optional:
             extra["include_delivery_mechanism"] = True
         if "include_owning_daemon" in optional:
