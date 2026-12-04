@@ -61,7 +61,11 @@ from cross_agent_chat.codex import (
     native_thread_consumer_kind,
     native_thread_titles,
 )
-from cross_agent_chat.codex_daemon import CodexDaemonIngress, discover_daemon_ingress
+from cross_agent_chat.codex_daemon import (
+    CodexDaemonIngress,
+    DaemonMethodUnavailable,
+    discover_daemon_ingress,
+)
 from cross_agent_chat.core import (
     CODEX_ALIAS_DIGEST_LENGTH,
     MAX_MESSAGE_BYTES,
@@ -126,7 +130,6 @@ from cross_agent_chat.external import (
     endpoint_effect_lock as endpoint_effect_lock,
 )
 from cross_agent_chat.native_helper import (
-    NATIVE_HELPER_MODEL,
     NATIVE_QUEUE_BINARY_ENV_VAR,
     NATIVE_QUEUE_ENV_VALUE,
     NATIVE_QUEUE_ENV_VAR,
@@ -2238,13 +2241,16 @@ def courier_accept(
         if route.provider == "codex":
             if consumer_kind == "exec":
                 raise ChatError(COURIER_EXEC_PRE_EFFECT_REASON)
-            if daemon_ingress is not None:
-                response = daemon_ingress.accept(identifier, body)
-                # Only a decided provider-boundary handoff counts as retired:
-                # rejected or unknown outcomes must not masquerade as one.
-                if response.get("status") == "TRANSPORT_ACCEPTED" and courier is not None:
-                    courier.retire(identifier)
-                return response
+            if daemon_ingress is not None and daemon_ingress.available:
+                try:
+                    response = daemon_ingress.accept(identifier, body)
+                except DaemonMethodUnavailable:
+                    # The provider explicitly refused the method before input.
+                    pass
+                else:
+                    if response.get("status") == "TRANSPORT_ACCEPTED" and courier is not None:
+                        courier.retire(identifier)
+                    return response
             if courier is None:
                 raise ChatError("Codex courier is unavailable")
             return courier.accept(identifier, body)
@@ -2561,7 +2567,7 @@ def courier_health(
         )
         if route.provider == "codex" and consumer_kind is not None:
             response["consumer_kind"] = consumer_kind
-    if daemon_ingress is not None and include_owning_daemon:
+    if daemon_ingress is not None and daemon_ingress.available and include_owning_daemon:
         if include_delivery_mode:
             response["delivery_mode"] = "codex_daemon_input"
         if include_delivery_mechanism:
@@ -2702,6 +2708,18 @@ def courier_server(
                 )
         except (ChatError, OSError):
             consumer_kind = "unknown"
+    daemon_ingress = None
+    if provider == "codex" and not helper_lineage:
+        try:
+            daemon_binary = _courier_owner_binary(root, route)
+            if daemon_binary is not None:
+                daemon_ingress = discover_daemon_ingress(daemon_binary, dict(os.environ), route)
+                if daemon_ingress is not None:
+                    # The daemon owns this thread. Its fallback is the local
+                    # inbox; an embedded app-server cannot queue for that owner.
+                    native_queue = None
+        except (ChatError, OSError):
+            pass
     courier = (
         CodexCourier(
             alias=route.logical_alias or route.alias,
@@ -2715,21 +2733,6 @@ def courier_server(
         if provider in {"codex", "devin", "agy"}
         else None
     )
-    daemon_ingress = None
-    # An exact, qualified, currently-owning daemon wins over the explicit
-    # experimental queue for the same route. Codex 0.162.x itself refuses to
-    # queue through an embedded app-server while a local daemon runs, and the
-    # owner path adds owner-PID verification and exact active-turn steer.
-    # Without a qualified owner the explicit env behavior is unchanged. Helper
-    # lineage keeps its queue mechanism; an uncertain daemon effect never
-    # falls through to the queue (courier_accept's ordering decides once).
-    if provider == "codex" and not helper_lineage:
-        try:
-            daemon_binary = _courier_owner_binary(root, route)
-            if daemon_binary is not None:
-                daemon_ingress = discover_daemon_ingress(daemon_binary, dict(os.environ), route)
-        except (ChatError, OSError):
-            pass
     # One opaque incarnation per courier process: a same-generation restart
     # answers inspect with a different value, so a reader can tell the courier
     # that holds pending memory now from the one that may have accepted it.
@@ -6220,7 +6223,6 @@ def native_bootstrap(root: Path, source: Route) -> dict[str, object]:
                     "Do not inspect memory, source files, or unrelated tasks."
                 ),
                 "target": {"type": "projectless", "directoryName": binding.helper_directory},
-                "model": NATIVE_HELPER_MODEL,
                 "thinking": "high",
                 "title": "Cross Agent Chat helper",
             }
