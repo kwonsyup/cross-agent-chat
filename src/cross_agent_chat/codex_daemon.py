@@ -289,7 +289,7 @@ class CodexDaemonIngress:
                 "schema_version": 1,
                 "event_id": identifier,
                 "status": "TRANSPORT_ACCEPTED",
-                "to": self.route.alias,
+                "to": self.route.logical_alias or self.route.alias,
                 "provider": "codex",
             }
         except (OSError, EOFError, ValueError, ChatError) as error:

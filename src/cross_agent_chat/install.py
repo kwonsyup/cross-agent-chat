@@ -630,11 +630,15 @@ def _hook_command(
             f"--device {shlex.quote(device)} "
             '--pid "$PPID"'
         )
-        return command if provider == "codex" else command + " >/dev/null"
+        return command + " >/dev/null" if provider == "devin" else command
     if event == "SessionEnd":
         if provider == "devin":
             return f'{binary} _unregister --provider devin --pid "$PPID" >/dev/null'
         return f'{native_queue}{binary} _unregister --provider {provider} --pid "$PPID" >/dev/null'
+    if (provider == "claude" and event in {"PostToolUse", "UserPromptSubmit", "Stop"}) or (
+        provider == "codex" and event == "PostToolUse"
+    ):
+        return f'{binary} _drain --provider {provider} --event {event} --pid "$PPID"'
     if provider == "codex" and event == "Stop":
         return f'{native_queue}{binary} _codex-stop --pid "$PPID"'
     if provider == "codex" and event == "UserPromptSubmit":
@@ -691,6 +695,7 @@ def _owned_hook(value: object) -> bool:
         and tokens[1]
         in {
             "_register",
+            "_drain",
             "_unregister",
             "_codex-stop",
             "_devin-stop",
@@ -816,7 +821,11 @@ def _merge_native_helper_hooks(config: dict[str, object], executable: Path, devi
         ("UserPromptSubmit", [_native_helper_startup_hook_group(executable, device)]),
         (
             "PostToolUse",
-            [_native_helper_create_hook_group(), _native_helper_dispatch_hook_group()],
+            [
+                _native_helper_create_hook_group(),
+                _native_helper_dispatch_hook_group(),
+                _hook_group(executable, "codex", device, "PostToolUse"),
+            ],
         ),
     ):
         existing = hook_map.get(event, [])
@@ -1878,7 +1887,7 @@ class Installer:
         payloads: dict[Path, bytes] = {}
         if "claude" in self.providers:
             claude_settings["crossSessionInbound"] = "accept"
-            for event in ("SessionStart", "SessionEnd"):
+            for event in ("SessionStart", "SessionEnd", "UserPromptSubmit", "PostToolUse", "Stop"):
                 _merge_hook(
                     claude_settings,
                     event,
@@ -2851,7 +2860,12 @@ class Installer:
                 if settings.get("crossSessionInbound") != "accept":
                     return False
                 hook_expectations.append(
-                    (settings, "claude", ("SessionStart", "SessionEnd"), False)
+                    (
+                        settings,
+                        "claude",
+                        ("SessionStart", "SessionEnd", "UserPromptSubmit", "PostToolUse", "Stop"),
+                        False,
+                    )
                 )
             native_hooks: dict[str, object] | None = None
             if "codex" in self.providers:
@@ -2975,6 +2989,7 @@ class Installer:
                     == [
                         _native_helper_create_hook_group(),
                         _native_helper_dispatch_hook_group(),
+                        _hook_group(self.executable, "codex", self.device, "PostToolUse"),
                     ]
                 ):
                     return False

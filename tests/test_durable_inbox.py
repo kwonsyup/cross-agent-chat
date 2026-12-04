@@ -1,0 +1,263 @@
+"""Exercise durable mailbox custody at registration, MCP, and hook boundaries."""
+
+from __future__ import annotations
+
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from cross_agent_chat import cli, core, runtime
+from cross_agent_chat.core import ChatError, Inbox, Registry, Route, session_key
+from cross_agent_chat.recipient import local_token, remote_token
+
+
+def route(path: Path, provider: str, alias: str | None, pid: int | None = None) -> Route:
+    return Route.create(
+        provider=provider,
+        session_id=str(uuid4()),
+        device="node",
+        cwd=str(path),
+        pid=os.getpid() if pid is None else pid,
+        alias=alias,
+    )
+
+
+def test_offline_alias_rebind_fences_old_token_and_drain(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    reg = Registry(root)
+    old = route(tmp_path, "codex", "Reader", 900001)
+    sender = route(tmp_path, "codex", None)
+    reg.upsert(old)
+    reg.upsert(sender)
+    reg.remove(old.provider, old.session_id, old.pid, generation=old.generation)
+    receipt = runtime.send(root, sender, "reader", "first")
+    assert receipt["status"] == "TRANSPORT_ACCEPTED" and receipt["queued"]
+    new = route(tmp_path, "codex", "READER")
+    reg.upsert(new)
+    assert reg.bound_alias("Reader") == new
+    assert reg.routes() == [sender, new]
+    assert all("logical_alias" not in row for row in json.loads(reg.path.read_bytes()))
+    with pytest.raises(ChatError, match="rebound"):
+        Inbox(root, old).drain(lambda rows: pytest.fail("old generation drained"))
+    with pytest.raises(ChatError, match="recipient is unavailable"):
+        runtime.send(
+            root,
+            sender,
+            local_token(root, session_key("codex", old.session_id), old.generation),
+            "stale",
+        )
+    inbox = Inbox(root, new)
+    assert inbox.path == root / "inbox/reader.jsonl"
+    messages = inbox.peek()
+    assert messages[0]["event_id"] == receipt["event_id"]
+    assert messages[0]["message"].endswith("first")
+    reg.remove(old.provider, old.session_id, old.pid, generation=old.generation)
+    assert reg.current(new)
+    monkeypatch.setattr(runtime, "_process_consumer_kind", lambda pid: "interactive")
+    assert runtime.emit_inbox_hook(root, new, "SessionStart")
+    assert not inbox.peek()
+
+
+def test_atomic_retry_ttl_and_concurrent_writers(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    owner = route(tmp_path, "codex", None)
+    Registry(root).upsert(owner)
+    inbox = Inbox(root, owner)
+    events = [str(uuid4()) for _ in range(9)]
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda e: inbox.put(e, e + "-message"), events * 2))
+    assert {row["event_id"] for row in inbox.peek()} == set(events)
+    assert inbox.path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(BrokenPipeError):
+        inbox.drain(lambda rows: (_ for _ in ()).throw(BrokenPipeError()))
+    assert len(inbox.peek()) == 9
+    event = inbox.peek()[0]["event_id"]
+    real_replace = core.os.replace
+
+    def interrupt(src, dest):
+        if dest == inbox.path:
+            raise OSError("interrupted publication")
+        real_replace(src, dest)
+
+    with monkeypatch.context() as m:
+        m.setattr(core.os, "replace", interrupt)
+        with pytest.raises(OSError):
+            inbox.acknowledge([event])
+    assert len(inbox.peek()) == 9
+    assert inbox.drain(lambda rows: None)
+    inbox.put(event, event + "-message")
+    assert len(inbox.peek()) == 8
+    assert event + "-message" not in inbox.path.read_text()
+    with pytest.raises(ChatError, match="conflicts"):
+        inbox.put(event, "other")
+    later = core.time.time() + Inbox.ttl_seconds + 1
+    monkeypatch.setattr(core.time, "time", lambda: later)
+    assert not inbox.peek()
+    assert not inbox.path.read_bytes()
+
+
+def test_child_chat_send_and_return_to_parent(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "state"
+    parent = route(tmp_path, "claude", "editor")
+    peer = route(tmp_path, "codex", "reader")
+    reg = Registry(root)
+    reg.upsert(parent)
+    reg.upsert(peer)
+    monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+    child_pid = 700001
+    monkeypatch.setattr(cli.os, "getppid", lambda: child_pid)
+    monkeypatch.setattr(
+        runtime,
+        "process_facts",
+        lambda pid: SimpleNamespace(ppid=parent.pid) if pid == child_pid else None,
+    )
+    monkeypatch.setattr(runtime, "exact_agent", lambda *args: {"name": "parent"})
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda **kw: ([], True))
+    # Hook-only routes have no open socket. MCP + transport + registry +
+    # disk custody + both provider hooks otherwise run normally.
+    result = cli._mcp_call_tool(
+        "claude",
+        root,
+        {"name": "chat_send", "arguments": {"to": "reader", "message": "question"}},
+    )
+    receipt = json.loads(result["content"][0]["text"])
+    assert receipt["reply_to"] == "editor"
+    assert not any(item.pid == child_pid for item in reg.routes())
+    query = Inbox(root, peer).peek()[0]
+    assert query["event_id"] == receipt["event_id"]
+    assert "Durable local reply_to: editor" in query["message"]
+    assert "child session" in query["message"]
+    monkeypatch.setattr(cli.os, "getppid", lambda: peer.pid)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    result = cli._mcp_call_tool(
+        "codex",
+        root,
+        {
+            "name": "chat_send",
+            "_meta": {"threadId": peer.session_id},
+            "arguments": {"to": "editor", "message": "answer"},
+        },
+    )
+    reply = json.loads(result["content"][0]["text"])
+    assert runtime.emit_inbox_hook(root, parent, "PostToolUse")
+    output = json.loads(capsys.readouterr().out)
+    text = output["hookSpecificOutput"]["additionalContext"]
+    assert reply["event_id"] in text and text.endswith("answer")
+    assert not Inbox(root, parent).peek()
+    monkeypatch.setattr(runtime, "process_facts", lambda pid: None)
+    monkeypatch.setenv("CAC_ALIAS", "editor")
+    assert runtime.outbound_parent(root, "claude", child_pid, None) is None
+
+
+def test_remote_envelope_can_target_a_bound_alias(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    owner = route(tmp_path, "codex", "reader")
+    Registry(root).upsert(owner)
+    peer = route(tmp_path, "claude", "editor")
+    peer_token = remote_token(
+        "nSender", session_key(peer.provider, peer.session_id), peer.generation
+    )
+    event = str(uuid4())
+    message = runtime.wrapped_message("editor", peer_token, "question", event, owner.provider)
+    target = runtime.Target(
+        alias="reader",
+        provider="codex",
+        device=owner.device,
+        project=owner.project,
+        generation=owner.generation,
+        session_key=session_key(owner.provider, owner.session_id),
+        remote=False,
+        session_id=owner.session_id,
+        cwd=owner.cwd,
+        pid=owner.pid,
+    )
+    monkeypatch.setattr(runtime, "local_targets", lambda *args, **kw: [target])
+    monkeypatch.setattr(
+        runtime, "tailnet_identity", lambda: SimpleNamespace(peers={"nSender": "100.64.0.2"})
+    )
+
+    def authorize(addr, request, **kwargs):
+        expected = {key: value for key, value in request.items() if key != "operation"}
+        assert expected["source_alias"] == "editor" and expected["target_key"] == target.session_key
+        return {**expected, "status": "AUTHORIZED"}
+
+    def accept(path, request, **kwargs):
+        assert request["message"] == message and request["generation"] == owner.generation
+        return {
+            "schema_version": 1,
+            "to": "reader",
+            "event_id": event,
+            "provider": "codex",
+            "status": "TRANSPORT_ACCEPTED",
+        }
+
+    monkeypatch.setattr(runtime, "request_tailnet", authorize)
+    monkeypatch.setattr(runtime, "request_socket", accept)
+    received = runtime.receive_remote(
+        root,
+        runtime.remote_envelope(
+            event_id=event,
+            source_alias="editor",
+            source_generation=peer.generation,
+            target_alias="reader",
+            generation=owner.generation,
+            message=message,
+        ),
+        "100.64.0.2",
+    )
+    assert received["status"] == "TRANSPORT_ACCEPTED" and received["event_id"] == event
+
+
+def test_registration_flag_overrides_environment_without_stealing_parent(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    monkeypatch.setenv("CAC_ALIAS", "shell")
+    monkeypatch.setattr(runtime, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(runtime, "_spawn_courier", lambda *args: None)
+    monkeypatch.setattr(runtime, "_owner_anchor_document", lambda *args: None)
+    monkeypatch.setattr(runtime, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))
+
+    def start(*_):
+        return {"session_id": str(uuid4()), "cwd": str(tmp_path)}
+
+    monkeypatch.setattr(runtime, "hook_input", start)
+
+    def run(*options):
+        assert (
+            cli.main(
+                [
+                    "_register",
+                    "--provider",
+                    "claude",
+                    "--device",
+                    "node",
+                    "--state-root",
+                    str(root),
+                    "--pid",
+                    str(os.getpid()),
+                    *options,
+                ]
+            )
+            == 0
+        )
+
+    run("--alias", "desk")
+    desk = Registry(root).bound_alias("desk")
+    assert desk is not None
+    assert Inbox(root, desk).path.exists()
+    assert os.environ["CAC_ALIAS"] == "shell"
+    run()
+    parent = Registry(root).bound_alias("shell")
+    assert parent is not None
+
+    def hidden(*args):
+        raise runtime.ClaudeAgentUnlisted("unlisted")
+
+    monkeypatch.setattr(runtime, "exact_agent", hidden)
+    monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+    run()
+    assert Registry(root).bound_alias("shell") == parent
