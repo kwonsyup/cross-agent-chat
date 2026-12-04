@@ -22,6 +22,7 @@ from typing import Final, cast
 from cross_agent_chat import __version__
 from cross_agent_chat.core import (
     ChatError,
+    CodexClient,
     Registry,
     Route,
     UnknownDeliveryError,
@@ -263,7 +264,7 @@ class _Client:
                 raise ChatError("Codex daemon response is invalid")
             return cast(dict[str, object], result)
 
-    def thread(self, thread_id: str) -> dict[str, object]:
+    def thread(self, thread_id: str, launch_client: CodexClient | None = None) -> dict[str, object]:
         result = self.call("thread/read", {"threadId": thread_id, "includeTurns": False})
         thread = result.get("thread")
         if (
@@ -271,26 +272,31 @@ class _Client:
             or thread.get("id") != thread_id
             or not isinstance(thread.get("cwd"), str)
             or thread.get("canAcceptDirectInput") is not True
-            or thread.get("originator") != "codex-tui"
+            or (launch_client is None and thread.get("originator") != "codex-tui")
             or not isinstance(thread.get("status"), dict)
             or thread["status"].get("type") not in {"idle", "active"}
         ):
             raise ChatError("Codex daemon original input is unavailable")
-        return cast(dict[str, object], thread)
-
-
-def read_launch_thread(profile: str, thread_id: str) -> tuple[int, str]:
-    """Read a root TUI thread and the kernel PID serving this profile."""
-    client = _Client(_profile_socket(profile), profile, PROBE_SECONDS)
-    try:
-        thread = client.thread(thread_id)
-        if (
-            "parentThreadId" not in thread
+        if launch_client is not None and (
+            # On an already running daemon, originator can name its first
+            # observer. Bind the TUI through its live launch selection and
+            # require an original interactive thread on every input attempt.
+            not launch_client.current(thread_id)
+            or not isinstance(thread.get("originator"), str)
+            or "parentThreadId" not in thread
             or thread["parentThreadId"] is not None
             or thread.get("attachedToThreadId") is not None
             or thread.get("source") not in ("cli", "vscode")
         ):
             raise ChatError("Codex launch did not select an original TUI thread")
+        return cast(dict[str, object], thread)
+
+
+def read_launch_thread(profile: str, thread_id: str, launch_client: CodexClient) -> tuple[int, str]:
+    """Read a root TUI thread and the kernel PID serving this profile."""
+    client = _Client(_profile_socket(profile), profile, PROBE_SECONDS)
+    try:
+        thread = client.thread(thread_id, launch_client)
         return client.peer_pid, canonical_cwd(cast(str, thread["cwd"]))
     finally:
         client.close()
@@ -304,7 +310,7 @@ class CodexDaemonIngress:
         self.available = True
 
     def _thread(self, client: _Client) -> dict[str, object]:
-        thread = client.thread(self.route.session_id)
+        thread = client.thread(self.route.session_id, self.route.client)
         if thread["cwd"] != self.route.cwd:
             raise ChatError("Codex daemon original cwd changed")
         return thread

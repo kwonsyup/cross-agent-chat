@@ -66,7 +66,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Launch]:
         lambda pid: [str(state.arg_binary), "--remote", "unix://" + str(state.sockets[pid])],
     )
     monkeypatch.setattr(
-        runtime, "read_launch_thread", lambda profile, tid: (os.getpid(), str(tmp_path))
+        runtime, "read_launch_thread", lambda profile, tid, client: (os.getpid(), str(tmp_path))
     )
     monkeypatch.setattr(runtime, "recipient_owner_identity", lambda *args: ("a" * 64, binary))
     monkeypatch.setattr(
@@ -298,7 +298,7 @@ def test_bound_cli_returns_exact_generation(
     "override",
     [
         {"id": str(uuid4())},
-        {"originator": "exec"},
+        {"originator": None},
         {"parentThreadId": str(uuid4())},
         {"attachedToThreadId": str(uuid4())},
         {"source": "exec"},
@@ -306,9 +306,13 @@ def test_bound_cli_returns_exact_generation(
     ],
 )
 def test_launch_read_rejects_other_threads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, Any]
+    launch: Launch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, Any]
 ) -> None:
     tid = str(uuid4())
+
+    launch.select(41, tid)
+    route = launch.bind(tid)
+    assert route.client is not None
 
     def construct(client: codex_daemon._Client, *args: object) -> None:
         client.peer_pid = 71
@@ -318,7 +322,7 @@ def test_launch_read_rejects_other_threads(
         "source": "vscode",
         "cwd": str(tmp_path),
         "status": {"type": "idle"},
-        "originator": "codex-tui",
+        "originator": "earlier-observer",
         "canAcceptDirectInput": True,
         "parentThreadId": None,
         "attachedToThreadId": None,
@@ -328,10 +332,18 @@ def test_launch_read_rejects_other_threads(
         codex_daemon._Client, "call", lambda self, method, params: {"thread": response}
     )
     monkeypatch.setattr(codex_daemon._Client, "close", lambda self: None)
-    assert codex_daemon.read_launch_thread(str(tmp_path), tid) == (71, str(tmp_path))
+    assert codex_daemon.read_launch_thread(str(tmp_path), tid, route.client) == (71, str(tmp_path))
+    client = codex_daemon._Client(launch.sockets[41], str(tmp_path), 1)
+    ingress = codex_daemon.CodexDaemonIngress(launch.sockets[41], route)
+    assert ingress._thread(client) == response
+    ordinary = codex_daemon.CodexDaemonIngress(launch.sockets[41], replace(route, client=None))
+    with pytest.raises(ChatError, match="original input"):
+        ordinary._thread(client)
     response.update(override)
     with pytest.raises(ChatError):
-        codex_daemon.read_launch_thread(str(tmp_path), tid)
+        codex_daemon.read_launch_thread(str(tmp_path), tid, route.client)
+    with pytest.raises(ChatError):
+        ingress._thread(client)
 
 
 def test_distinct_mapped_native_packages_in_the_selected_profile(

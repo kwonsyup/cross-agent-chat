@@ -1708,7 +1708,7 @@ def bind_codex_client(root: Path, device: str, thread_id: str, client_pid: int) 
     )
     if not client.current(thread_id):
         raise ChatError("Codex launcher did not select this thread")
-    pid, cwd = read_launch_thread(profile, thread_id)
+    pid, cwd = read_launch_thread(profile, thread_id, client)
     identity, daemon_binary = recipient_owner_identity("codex", pid, profile)
     if (
         pid == client_pid
