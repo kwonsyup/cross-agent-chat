@@ -126,7 +126,21 @@ def test_child_chat_send_and_return_to_parent(
         "process_facts",
         lambda pid: SimpleNamespace(ppid=parent.pid) if pid == child_pid else None,
     )
-    monkeypatch.setattr(runtime, "exact_agent", lambda *args: {"name": "parent"})
+    child = route(tmp_path, "claude", None, child_pid)
+    monkeypatch.setenv("CAC_ALIAS", "editor")
+    monkeypatch.setattr(runtime, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(
+        runtime, "hook_input", lambda _: {"session_id": child.session_id, "cwd": child.cwd}
+    )
+    # The inventory lists the child just like its parent in this native CLI.
+    monkeypatch.setattr(runtime, "exact_agent", lambda *args: {"name": "listed"})
+    assert runtime.register("claude", "node", child_pid, str(root)) is None
+    assert reg.bound_alias("editor") == parent
+    assert not any(item.pid == child_pid for item in reg.routes())
+    # Pre-upgrade children may already have their own live route. The caller's
+    # PID must still be excluded when selecting the Reply handle.
+    reg.upsert(child)
+    monkeypatch.setattr(Route, "process_is_live", lambda self: True)
     monkeypatch.setattr(runtime, "_remote_discovery", lambda **kw: ([], True))
     # Hook-only routes have no open socket. MCP + transport + registry +
     # disk custody + both provider hooks otherwise run normally.
@@ -137,11 +151,35 @@ def test_child_chat_send_and_return_to_parent(
     )
     receipt = json.loads(cast(list[dict[str, str]], result["content"])[0]["text"])
     assert receipt["reply_to"] == "editor"
-    assert not any(item.pid == child_pid for item in reg.routes())
+    runtime.unregister("claude", child_pid, str(root))
+    assert reg.current(parent) and not reg.current(child)
     query = Inbox(root, peer).peek()[0]
     assert query["event_id"] == receipt["event_id"]
     assert "Durable local reply_to: editor" in query["message"]
     assert "child session" in query["message"]
+    reply_handle = next(
+        line.removeprefix("Reply via CAC to handle: ")
+        for line in query["message"].splitlines()
+        if line.startswith("Reply via CAC to handle: ")
+    )
+    assert reply_handle == local_token(
+        root, session_key("claude", parent.session_id), parent.generation
+    )
+    # Exact-handle discovery requires the parent's generation to answer health.
+    # Its accept socket remains unavailable so the real hook inbox takes custody.
+    original_request = runtime.request_socket
+
+    def request(path: Path, message: dict[str, object], *, timeout: float) -> dict[str, object]:
+        if path == runtime.socket_path(root, parent) and message["operation"] == "health":
+            return {
+                "schema_version": 1,
+                "status": "READY",
+                "generation": parent.generation,
+                "alias": "editor",
+            }
+        return original_request(path, message, timeout=timeout)
+
+    monkeypatch.setattr(runtime, "request_socket", request)
     monkeypatch.setattr(os, "getppid", lambda: peer.pid)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     result = cli._mcp_call_tool(
@@ -150,7 +188,7 @@ def test_child_chat_send_and_return_to_parent(
         {
             "name": "chat_send",
             "_meta": {"threadId": peer.session_id},
-            "arguments": {"to": "editor", "message": "answer"},
+            "arguments": {"to": reply_handle, "message": "answer"},
         },
     )
     reply = json.loads(cast(list[dict[str, str]], result["content"])[0]["text"])
@@ -162,6 +200,33 @@ def test_child_chat_send_and_return_to_parent(
     monkeypatch.setattr(runtime, "process_facts", lambda pid: None)
     monkeypatch.setenv("CAC_ALIAS", "editor")
     assert runtime.outbound_parent(root, "claude", child_pid, None) is None
+
+
+def test_child_requires_an_unambiguous_addressable_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "state"
+    parent = route(tmp_path, "claude", "example-parent", 110)
+    grandparent = route(tmp_path, "claude", "example-grandparent", 105)
+    registry = Registry(root)
+    registry.upsert(parent)
+    registry.upsert(grandparent)
+    monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+    monkeypatch.setattr(Route, "process_is_live", lambda self: True)
+    ancestry = {120: 115, 115: parent.pid, parent.pid: grandparent.pid}
+    monkeypatch.setattr(
+        runtime, "process_facts", lambda pid: SimpleNamespace(ppid=ancestry.get(pid, 1))
+    )
+    monkeypatch.setattr(runtime, "exact_agent", lambda *_: {"name": "listed"})
+    with pytest.raises(ChatError, match="ambiguous"):
+        runtime.outbound_parent(root, "claude", 120, None)
+
+    def unlisted(*_: object) -> Never:
+        raise ClaudeAgentUnlisted("unlisted")
+
+    monkeypatch.setattr(runtime, "exact_agent", unlisted)
+    with pytest.raises(ChatError, match="no addressable CAC parent"):
+        runtime.outbound_parent(root, "claude", 120, None)
 
 
 def test_remote_envelope_can_target_a_bound_alias(
