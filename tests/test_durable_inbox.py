@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -200,6 +201,39 @@ def test_child_chat_send_and_return_to_parent(
     monkeypatch.setattr(runtime, "process_facts", lambda pid: None)
     monkeypatch.setenv("CAC_ALIAS", "editor")
     assert runtime.outbound_parent(root, "claude", child_pid, None) is None
+
+
+def test_unmarked_mcp_server_requires_installed_native_child_and_strict_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "state"
+    parent = route(tmp_path, "claude", "example-parent")
+    Registry(root).upsert(parent)
+    child, shell = 700001, 700002
+    ancestry = {child: shell, shell: parent.pid}
+    monkeypatch.setattr(
+        runtime, "process_facts", lambda pid: SimpleNamespace(ppid=ancestry.get(pid, 1))
+    )
+    monkeypatch.setattr(runtime, "exact_agent", lambda *_: {"name": "listed"})
+    # The parent still runs an older version. The child's image must be the
+    # one installed by the account; HOME, PATH and CAC_ALIAS do not attest it.
+    release = tmp_path / ".local/share/claude/versions/2.1.999"
+    release.parent.mkdir(parents=True)
+    release.touch()
+    stable = tmp_path / ".local/bin/claude"
+    stable.parent.mkdir(parents=True)
+    stable.symlink_to(release)
+    monkeypatch.setattr(pwd, "getpwuid", lambda _: SimpleNamespace(pw_dir=str(tmp_path)))
+    monkeypatch.setattr(
+        runtime, "_hook_invoker_binary", lambda pid: release if pid == child else Path("/bin/sh")
+    )
+    st = release.stat()
+    monkeypatch.setattr(runtime, "_owner_image_vnode", lambda _: (st.st_dev, st.st_ino))
+    assert runtime.outbound_parent(root, "claude", child, None) == parent
+    assert runtime.outbound_parent(root, "claude", shell, None) is None
+    assert runtime.outbound_parent(root, "claude", parent.pid, None) is None
+    monkeypatch.setattr(runtime, "_owner_image_vnode", lambda _: (st.st_dev, st.st_ino + 1))
+    assert runtime.outbound_parent(root, "claude", child, None) is None
 
 
 def test_child_requires_an_unambiguous_addressable_ancestor(

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import plistlib
+import pwd
 import re
 import shlex
 import shutil
@@ -7489,6 +7490,22 @@ def _ancestor_routes(
         yield from matches
 
 
+def _installed_native_claude_caller(pid: int) -> bool:
+    # A native child may start its MCP server without the child marker. Use
+    # the account's installed executable, independent of caller-supplied env.
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        installed = (home / ".local/bin/claude").resolve(strict=True)
+        if installed.parent != (home / ".local/share/claude/versions").resolve(strict=True):
+            return False
+        if _hook_invoker_binary(pid) != installed:
+            return False
+        image = installed.stat()
+        return _owner_image_vnode(pid) == (image.st_dev, image.st_ino)
+    except (ChatError, KeyError, OSError, RuntimeError):
+        return False
+
+
 def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) -> Route | None:
     """Select only a unique addressable ancestor, never a caller-chosen peer."""
     if provider == "codex":
@@ -7497,11 +7514,17 @@ def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) 
             return None
         valid_uuid(thread_id, "Codex host thread identity")
         return next(_ancestor_routes(root, provider, pid, origin), None)
-    if provider != "claude" or not claude_runtime.child_session():
+    if provider != "claude":
         return None
     selected = None
     nested = False
     for route in _ancestor_routes(root, provider, pid):
+        if (
+            not nested
+            and not claude_runtime.child_session()
+            and not _installed_native_claude_caller(pid)
+        ):
+            return None
         nested = True
         try:
             exact_agent(route.session_id, route.cwd)
