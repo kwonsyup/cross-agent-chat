@@ -1,4 +1,4 @@
-"""KD-270: Claude-provider hooks invoked by a Devin harness are silent no-ops.
+"""Claude-provider hooks invoked by a Devin harness are silent no-ops.
 
 Devin CLI imports the installed Claude hooks through ``read_config_from`` and
 fires them for its own lifecycle events; Devin documents no ``cwd`` field for
@@ -473,7 +473,7 @@ def test_targeted_parse_preserves_a_row_whose_cwd_cannot_resolve() -> None:
                     "sessionId": session_id,
                     "name": "gone-1",
                     "kind": "interactive",
-                    "cwd": "/definitely/not/a/real/path/kd270",
+                    "cwd": "/definitely/not/a/real/path/hook-isolation",
                 }
             ]
         ),
