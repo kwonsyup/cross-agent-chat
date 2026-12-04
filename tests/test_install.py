@@ -283,19 +283,20 @@ def test_published_install_references_match_package_version() -> None:
 
     assert isinstance(version, str)
     assert f'__version__ = "{version}"' in (root / "src/cross_agent_chat/__init__.py").read_text()
+    changelog = (root / "CHANGELOG.md").read_text()
+    published = re.findall(r"^## (\d+\.\d+\.\d+) - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)[0]
+    if re.fullmatch(r"\d+\.\d+\.\d+rc\d+", version):
+        assert f"## {version} - Unreleased" in changelog
+    else:
+        assert version == published
     install_script = (root / "install.sh").read_text()
-    assert f"git+https://github.com/kwonsyup/cross-agent-chat.git@v{version}" in install_script
+    assert f"git+https://github.com/kwonsyup/cross-agent-chat.git@v{published}" in install_script
     readme = (root / "README.md").read_text()
-    assert f"Install v{version} on each participating Mac." in readme
     install_url = (
-        f"https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v{version}/install.sh"
+        f"https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v{published}/install.sh"
     )
     assert install_url in readme
-    assert f"released `v{version}` tag" in readme
-    changelog_versions = re.findall(
-        r"^## (\d+\.\d+\.\d+) -", (root / "CHANGELOG.md").read_text(), flags=re.MULTILINE
-    )
-    assert changelog_versions[0] == version
+    assert f"released `v{published}` tag" in readme
     from cross_agent_chat.codex import _client_info
 
     assert _client_info() == {"name": "cross-agent-chat", "version": version}
