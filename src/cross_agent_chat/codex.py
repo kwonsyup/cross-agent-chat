@@ -18,6 +18,7 @@ from typing import Final, Literal, cast
 from cross_agent_chat import __version__
 from cross_agent_chat.core import (
     ChatError,
+    Inbox,
     Provider,
     UnknownDeliveryError,
     bounded_message,
@@ -480,6 +481,7 @@ class CodexCourier:
         alias: str,
         generation: str,
         capacity: int = DEFAULT_CAPACITY,
+        inbox: Inbox | None = None,
         native_queue: tuple[Path, dict[str, str], str] | None = None,
         native_helper: bool = False,
         provider: Provider = "codex",
@@ -487,6 +489,7 @@ class CodexCourier:
     ) -> None:
         if capacity <= 0 or capacity > DEFAULT_CAPACITY:
             raise ChatError("Codex courier capacity is invalid")
+        self.inbox = inbox if native_queue is None else None
         self.alias = alias
         self.generation = valid_uuid(generation, "courier generation")
         self.capacity = capacity
@@ -608,17 +611,20 @@ class CodexCourier:
                 "to": self.alias,
                 "provider": self.provider,
             }
-        with self._lock:
-            if identifier in self._pending:
-                if self._pending[identifier][0] != body:
-                    raise UnknownDeliveryError(
-                        "Codex courier event conflicts with a pending message"
-                    )
-            elif len(self._pending) >= self.capacity:
-                raise ChatError(f"{self.provider.title()} courier queue is full")
-            else:
-                self._pending[identifier] = (body, time.monotonic())
-                self._retired.pop(identifier, None)
+        if self.inbox is not None:
+            self.inbox.put(identifier, body)
+        else:
+            with self._lock:
+                if identifier in self._pending:
+                    if self._pending[identifier][0] != body:
+                        raise UnknownDeliveryError(
+                            "Codex courier event conflicts with a pending message"
+                        )
+                elif len(self._pending) >= self.capacity:
+                    raise ChatError(f"{self.provider.title()} courier queue is full")
+                else:
+                    self._pending[identifier] = (body, time.monotonic())
+                    self._retired.pop(identifier, None)
         return {
             "schema_version": 1,
             "event_id": identifier,
@@ -629,6 +635,8 @@ class CodexCourier:
 
     def peek(self) -> list[dict[str, str]]:
         """Return the oldest whole messages that fit in one courier response."""
+        if self.inbox is not None:
+            return self.inbox.peek()[:1]
         messages: list[dict[str, str]] = []
         with self._lock:
             for event_id, (message, _enqueued) in self._pending.items():
@@ -658,6 +666,9 @@ class CodexCourier:
         return messages
 
     def acknowledge(self, event_ids: list[str]) -> None:
+        if self.inbox is not None:
+            self.inbox.acknowledge(event_ids)
+            return
         with self._lock:
             if len(set(event_ids)) != len(event_ids):
                 raise ChatError("Codex courier acknowledgement is invalid")
@@ -695,6 +706,8 @@ class CodexCourier:
                 state = "handed_off"
             elif identifier in self._pre_effect_rejected:
                 state = "pre_effect_rejected"
+            elif self.inbox is not None:
+                return self.inbox.inspect(identifier)
             elif identifier in self._pending:
                 state = "pending"
             else:
@@ -722,6 +735,8 @@ class CodexCourier:
             return body
 
     def pending_ids(self) -> list[str]:
+        if self.inbox is not None:
+            return [row["event_id"] for row in self.inbox.peek()]
         with self._lock:
             return list(self._pending)
 
@@ -731,6 +746,10 @@ class CodexCourier:
         The first list is a decided no-effect refusal.  The second list is
         conservatively unknown when a native dispatch claim already exists.
         """
+        if self.inbox is not None:
+            ids = self.pending_ids()
+            self.inbox.acknowledge(ids, rejected=True)
+            return ids, []
         rejected: list[str] = []
         unknown: list[str] = []
         with self._lock:

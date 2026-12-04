@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final, NoReturn, cast
 from cross_agent_chat import __version__
 from cross_agent_chat.core import (
     ChatError,
+    Inbox,
     IntentStore,
     valid_name,
     valid_uuid,
@@ -30,6 +31,7 @@ from cross_agent_chat.mcp_server import (
     normalize_send_arguments,
     serve,
 )
+from cross_agent_chat.recipient import local_reply_to
 from cross_agent_chat.runtime import (
     authenticate_devin_capability,
     authenticate_mcp_sender,
@@ -39,6 +41,8 @@ from cross_agent_chat.runtime import (
     devin_pretool,
     devin_stop,
     devin_user_prompt,
+    drain_hook,
+    emit_inbox_hook,
     event_status,
     native_bootstrap,
     native_bootstrap_context,
@@ -46,6 +50,7 @@ from cross_agent_chat.runtime import (
     native_dispatch,
     native_register,
     native_startup,
+    outbound_parent,
     owner_event_status,
     peer_title_metadata,
     peers,
@@ -464,16 +469,21 @@ def _mcp_call_tool(
                 _fail("Codex host thread identity is required")
             thread_id = cast(str, metadata["threadId"])
         assert root is not None
+        parent = outbound_parent(root, provider, os.getppid(), thread_id)
         source = (
             devin_source
-            if devin_source is not None
-            else authenticate_mcp_sender(root, provider, os.getppid(), thread_id)
+            or parent
+            or authenticate_mcp_sender(root, provider, os.getppid(), thread_id)
         )
         try:
             # Asked before the send so it can neither delay nor fail an accepted one.
             delivery = reply_delivery(root, source)
+            if parent is not None:
+                message = "Sent by a child session through its registered parent.\n\n" + message
             result = send(root, source, target, message, include_external=True)
             result["reply_delivery"] = delivery
+            if parent is not None:
+                result["reply_to"] = local_reply_to(root, parent)
         except ChatError as error:
             return _mcp_tool_error(error)
         return _mcp_tool_result(result)
@@ -1002,6 +1012,7 @@ def parser() -> argparse.ArgumentParser:
 
     register_parser = commands.add_parser("_register")
     register_parser.add_argument("--provider", choices=("claude", "codex", "devin"), required=True)
+    register_parser.add_argument("--alias", help="durable local recipient name (default CAC_ALIAS)")
     register_parser.add_argument("--device", required=True)
     register_parser.add_argument("--pid", type=int, required=True)
     register_parser.add_argument("--state-root")
@@ -1011,6 +1022,13 @@ def parser() -> argparse.ArgumentParser:
     )
     unregister_parser.add_argument("--pid", type=int, required=True)
     unregister_parser.add_argument("--state-root")
+    drain = commands.add_parser("_drain")
+    drain.add_argument("--provider", choices=("claude", "codex"), required=True)
+    drain.add_argument(
+        "--event", choices=("UserPromptSubmit", "PostToolUse", "Stop"), required=True
+    )
+    drain.add_argument("--pid", type=int, required=True)
+    drain.add_argument("--state-root")
     stop_parser = commands.add_parser("_codex-stop")
     stop_parser.add_argument("--pid", type=int, required=True)
     stop_parser.add_argument("--state-root")
@@ -1023,6 +1041,9 @@ def parser() -> argparse.ArgumentParser:
     devin_stop_parser.add_argument("--state-root")
     devin_prompt_parser = commands.add_parser("_devin-prompt")
     devin_prompt_parser.add_argument("--device")
+    devin_prompt_parser.add_argument(
+        "--alias", help="durable local recipient name (default CAC_ALIAS)"
+    )
     devin_prompt_parser.add_argument("--pid", type=int, required=True)
     devin_prompt_parser.add_argument("--state-root")
     devin_pretool_parser = commands.add_parser("_devin-pretool")
@@ -1202,8 +1223,7 @@ def run(arguments: argparse.Namespace) -> int:
             doctor_result["unsupported_detail"] = (
                 "these Claude sessions are not addressable agents (hidden "
                 "child sessions or another unsupported kind); they cannot "
-                "send or receive as peers and are excluded from discovery "
-                "completeness"
+                "receive direct sends. Children can send through an addressable parent."
             )
         if os.environ.get(CLAUDE_CHILD_SESSION_ENV):
             doctor_result["terminal"] = CLAUDE_CHILD_SESSION_DIAGNOSTIC
@@ -1322,21 +1342,32 @@ def run(arguments: argparse.Namespace) -> int:
             print(json.dumps(devin_acp.registry_status(registry_path), sort_keys=True))
     elif command == "_register":
         if arguments.provider == "devin":
+            if arguments.alias is not None:
+                _fail("Devin binds its alias on the first _devin-prompt via --alias or CAC_ALIAS")
             register_devin(arguments.device, arguments.pid, arguments.state_root)
-        elif arguments.provider == "codex":
+        else:
             registered = register(
-                arguments.provider, arguments.device, arguments.pid, arguments.state_root
+                arguments.provider,
+                arguments.device,
+                arguments.pid,
+                arguments.state_root,
+                **({"alias": arguments.alias} if arguments.alias is not None else {}),
             )
             if registered is not None:
-                print(
-                    json.dumps(
-                        native_bootstrap_context(
-                            state_root(arguments.state_root), registered, "SessionStart"
-                        )
-                    )
+                root = state_root(arguments.state_root)
+                Inbox(root, registered).prepare()
+                base = (
+                    native_bootstrap_context(root, registered, "SessionStart")
+                    if arguments.provider == "codex"
+                    else {}
                 )
-        else:
-            register(arguments.provider, arguments.device, arguments.pid, arguments.state_root)
+                if (
+                    not emit_inbox_hook(root, registered, "SessionStart", base)
+                    and arguments.provider == "codex"
+                ):
+                    print(json.dumps(base))
+    elif command == "_drain":
+        drain_hook(arguments.provider, arguments.pid, arguments.state_root, arguments.event)
     elif command == "_unregister":
         if arguments.provider == "devin":
             unregister_devin(arguments.pid, arguments.state_root)
@@ -1345,15 +1376,20 @@ def run(arguments: argparse.Namespace) -> int:
     elif command == "_codex-stop":
         codex_stop(arguments.pid, arguments.state_root)
     elif command == "_native-startup":
-        print(
-            json.dumps(
-                native_startup(state_root(arguments.state_root), arguments.device, arguments.pid)
-            )
+        startup = native_startup(
+            state_root(arguments.state_root), arguments.device, arguments.pid, drain=True
         )
+        if startup is not None:
+            print(json.dumps(startup))
     elif command == "_devin-stop":
         devin_stop(arguments.pid, arguments.state_root)
     elif command == "_devin-prompt":
-        devin_user_prompt(arguments.pid, arguments.state_root, arguments.device)
+        devin_user_prompt(
+            arguments.pid,
+            arguments.state_root,
+            arguments.device,
+            **({"alias": arguments.alias} if arguments.alias is not None else {}),
+        )
     elif command == "_devin-pretool":
         devin_pretool(arguments.state_root)
     elif command == "_devin-posttool":

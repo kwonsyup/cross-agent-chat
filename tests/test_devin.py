@@ -573,16 +573,8 @@ def test_devin_stop_hook_emits_one_bounded_callback_and_acknowledges_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     session_id = str(uuid4())
-    route = object()
     messages = [{"event_id": str(uuid4()), "message": "exact inbound"}]
-    monkeypatch.setattr(runtime, "state_root", lambda _value: tmp_path)
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: messages)
-    acknowledged: list[list[dict[str, str]]] = []
-    monkeypatch.setattr(
-        runtime, "_ack_devin", lambda _root, _route, value: acknowledged.append(value)
-    )
+    acknowledged = _queued_devin_route(monkeypatch, tmp_path, list(messages), session_id)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -608,12 +600,8 @@ def test_devin_stop_hook_emits_one_bounded_callback_and_acknowledges_once(
 def test_devin_user_prompt_hook_injects_context_before_one_ack(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    route = object()
     messages = [{"event_id": str(uuid4()), "message": "prompt inbound"}]
-    monkeypatch.setattr(runtime, "state_root", lambda _value: tmp_path)
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: messages)
+    _queued_devin_route(monkeypatch, tmp_path, messages)
     acknowledgements = 0
 
     def acknowledge(_root: Path, _route: object, _messages: list[dict[str, str]]) -> None:
@@ -812,12 +800,8 @@ def test_devin_local_transport_uses_process_memory_inbox_once(tmp_path: Path) ->
 def test_devin_hook_acknowledges_before_provider_output(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    route = object()
     messages = [{"event_id": str(uuid4()), "message": "inbound"}]
-    monkeypatch.setattr(runtime, "state_root", lambda _value: tmp_path)
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: messages)
+    _queued_devin_route(monkeypatch, tmp_path, messages)
     order: list[str] = []
 
     def acknowledge(_root: Path, _route: object, _messages: list[dict[str, str]]) -> None:
@@ -847,12 +831,8 @@ def test_devin_hook_acknowledges_before_provider_output(
 def test_devin_hook_ack_failure_emits_no_provider_output(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    route = object()
     messages = [{"event_id": str(uuid4()), "message": "inbound"}]
-    monkeypatch.setattr(runtime, "state_root", lambda _value: tmp_path)
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: messages)
+    _queued_devin_route(monkeypatch, tmp_path, messages)
 
     def fail_ack(_root: Path, _route: object, _messages: list[dict[str, str]]) -> None:
         raise ChatError("ack unavailable")

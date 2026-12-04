@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
 
-from cross_agent_chat.core import ChatError, valid_uuid
+from cross_agent_chat.core import ChatError, Route, session_key, valid_uuid
 
 RECIPIENT_TOKEN_VERSION: Final = 2
 RECIPIENT_TOKEN_PREFIX: Final = "cac2."
@@ -78,6 +78,12 @@ def local_token(root: Path, handle: str, generation: str) -> str:
             "g": valid_uuid(generation, "route generation"),
             "o": local_origin(root),
         }
+    )
+
+
+def local_reply_to(root: Path, route: Route) -> str:
+    return route.logical_alias or local_token(
+        root, session_key(route.provider, route.session_id), route.generation
     )
 
 

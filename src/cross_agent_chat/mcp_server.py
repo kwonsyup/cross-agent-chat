@@ -226,6 +226,8 @@ def serve(
 
 
 def normalize_send_arguments(arguments: dict[str, object]) -> tuple[str, str]:
+    if "reply_to" in arguments:
+        raise ChatError("reply_to is selected by the authenticated session")
     allowed = {*TARGET_FIELDS, "message", *REPLY_HINTS}
     unknown = set(arguments) - allowed
     if unknown:

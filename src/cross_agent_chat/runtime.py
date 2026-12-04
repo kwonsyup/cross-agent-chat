@@ -33,7 +33,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
-from typing import BinaryIO, Final, Literal, TypedDict, cast
+from typing import Any, BinaryIO, Final, Literal, TypedDict, cast
 from uuid import uuid4
 
 from cross_agent_chat import __version__, claude_runtime
@@ -68,6 +68,7 @@ from cross_agent_chat.core import (
     SCHEMA_VERSION,
     ChatError,
     DeliveryReceiptStore,
+    Inbox,
     Intent,
     IntentStatus,
     IntentStore,
@@ -78,6 +79,7 @@ from cross_agent_chat.core import (
     bounded_message,
     canonical_cwd,
     ensure_private_dir,
+    logical_alias,
     owner_anchor_path,
     require_private_file,
     session_key,
@@ -114,6 +116,7 @@ from cross_agent_chat.devin import (
     parse_hook_input,
     parse_pretool_input,
     parse_tool_boundary,
+    process_facts,
 )
 from cross_agent_chat.external import (
     ExternalEndpoint,
@@ -1463,7 +1466,74 @@ def _devin_hook_invocation(pid: int) -> bool:
         return False
 
 
-def register(provider: str, device: str, pid: int, state_root_value: str | None) -> Route | None:
+def _codex_child(raw: dict[str, object]) -> bool:
+    source = raw.get("source")
+    return source == "subagent" or (
+        isinstance(source, dict) and bool({"subagent", "subAgent", "sub_agent"} & source.keys())
+    )
+
+
+def emit_inbox_hook(
+    root: Path, route: Route, event: str, base: dict[str, object] | None = None
+) -> bool:
+    inbox = Inbox(root, route)
+    if not inbox.path.exists():
+        return False
+    if (
+        route.provider == "codex"
+        and event == "SessionStart"
+        and _process_consumer_kind(route.pid) != "interactive"
+    ):
+        return False
+
+    def emit(messages: list[dict[str, str]]) -> None:
+        context = hook_context(messages)
+        existing = (base or {}).get("hookSpecificOutput")
+        if isinstance(existing, dict) and isinstance(existing.get("additionalContext"), str):
+            context = existing["additionalContext"] + "\n\n" + context
+        payload = (
+            {"decision": "block", "reason": context}
+            if event == "Stop"
+            else {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+        )
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+    return inbox.drain(emit)
+
+
+def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> None:
+    if not presence_is_enabled() or (provider == "claude" and _devin_hook_invocation(pid)):
+        return
+    try:
+        raw = hook_input(event)
+    except ForeignHookInput:
+        return
+    if (
+        raw.get("agent_id")
+        or _codex_child(raw)
+        or (event == "Stop" and raw.get("stop_hook_active"))
+    ):
+        return
+    root = state_root(root_value)
+    for route in Registry(root).routes():
+        if (route.provider, route.session_id, route.pid) == (
+            provider,
+            raw["session_id"],
+            pid,
+        ) and _route_current(root, route):
+            if (
+                provider == "codex"
+                and _hook_consumer_kind(raw) != "interactive"
+                and _process_consumer_kind(pid) != "interactive"
+            ):
+                return
+            emit_inbox_hook(root, route, event)
+            return
+
+
+def register(
+    provider: str, device: str, pid: int, state_root_value: str | None, *, alias: str | None = None
+) -> Route | None:
     if not presence_is_enabled():
         return None
     if provider not in {"claude", "codex", "devin"}:
@@ -1481,6 +1551,17 @@ def register(provider: str, device: str, pid: int, state_root_value: str | None)
         raw = hook_input("SessionStart")
     session_id = valid_session_id(provider, cast(str, raw["session_id"]))
     root = state_root(state_root_value)
+    alias = alias if alias is not None else (os.environ.get("CAC_ALIAS") or None)
+    if alias and provider == "claude" and (claude_runtime.child_session() or raw.get("agent_id")):
+        # A hidden child's SessionStart must never steal an inherited mailbox.
+        try:
+            exact_agent(session_id, cast(str, raw["cwd"]))
+        except ClaudeAgentUnlisted:
+            alias = None
+    if (provider == "codex" and _codex_child(raw)) or (
+        provider == "claude" and raw.get("agent_id")
+    ):
+        return None
     with (
         _registration_sigterm_scope(),
         state_lock(root, "register-" + session_key(cast(Provider, provider), session_id)),
@@ -1493,7 +1574,7 @@ def register(provider: str, device: str, pid: int, state_root_value: str | None)
         # such anchored route exists does the legacy path compute run, and a
         # missing path then mints nothing.
         reused = _reusable_anchored_route(root, provider, session_id, pid)
-        if reused is not None:
+        if reused is not None and reused.logical_alias == (logical_alias(alias) if alias else None):
             return _handover_anchored_route(root, reused)
         owner_identity, owner_binary = recipient_owner_identity(provider, pid)
         route = Route.create(
@@ -1504,7 +1585,14 @@ def register(provider: str, device: str, pid: int, state_root_value: str | None)
             pid=pid,
             owner_identity=owner_identity,
             profile_root=recipient_profile_root(provider),
+            alias=alias,
         )
+        if (
+            route.logical_alias
+            and route.provider == "codex"
+            and NativeHelperStore(root).is_helper_lineage(route)
+        ):
+            route = replace(route, logical_alias=None)
         try:
             prior_cwd_drift = [
                 item
@@ -1516,6 +1604,7 @@ def register(provider: str, device: str, pid: int, state_root_value: str | None)
                 and item.pid == route.pid
                 and item.owner_identity == route.owner_identity
                 and item.profile_root == route.profile_root
+                and item.logical_alias == route.logical_alias
                 and item.cwd != route.cwd
             ]
             prior_route = prior_cwd_drift[0] if len(prior_cwd_drift) == 1 else None
@@ -1650,7 +1739,9 @@ def _devin_route(
     return matches[0] if len(matches) == 1 else None
 
 
-def _register_devin_prompt(device: str, pid: int, root: Path, event: DevinHookEvent) -> Route:
+def _register_devin_prompt(
+    device: str, pid: int, root: Path, event: DevinHookEvent, *, alias: str | None = None
+) -> Route:
     """Register the first trusted prompt for one exact local Devin session."""
 
     cwd = devin_hook_cwd()
@@ -1678,6 +1769,7 @@ def _register_devin_prompt(device: str, pid: int, root: Path, event: DevinHookEv
             pid=pid,
             owner_identity=owner_identity,
             profile_root=recipient_profile_root("devin"),
+            alias=alias if alias is not None else os.environ.get("CAC_ALIAS") or None,
         )
         try:
             existing_session = [
@@ -1919,6 +2011,20 @@ def _ack_devin(root: Path, route: Route, messages: list[dict[str, str]]) -> None
     )
 
 
+def _drain_devin(root: Path, route: Route, payload: Callable[[str, str], dict[str, Any]]) -> bool:
+    inbox = Inbox(root, route)
+    if not inbox.path.exists():
+        return False
+
+    def emit(messages: list[dict[str, str]]) -> None:
+        first = messages[0]
+        print(
+            json.dumps(payload(first["event_id"], first["message"]), ensure_ascii=False), flush=True
+        )
+
+    return inbox.drain(emit)
+
+
 def devin_stop(pid: int, state_root_value: str | None) -> None:
     if not presence_is_enabled():
         return
@@ -1941,6 +2047,8 @@ def devin_stop(pid: int, state_root_value: str | None) -> None:
         # hand the message to that subagent instead of the root.
         print("{}", flush=True)
         return
+    if _drain_devin(root, route, build_stop_callback_payload):
+        return
     messages = _devin_messages(root, route)
     if not messages:
         print("{}", flush=True)
@@ -1951,7 +2059,9 @@ def devin_stop(pid: int, state_root_value: str | None) -> None:
     print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), flush=True)
 
 
-def devin_user_prompt(pid: int, state_root_value: str | None, device: str | None = None) -> None:
+def devin_user_prompt(
+    pid: int, state_root_value: str | None, device: str | None = None, *, alias: str | None = None
+) -> None:
     if not presence_is_enabled():
         return
     event = parse_hook_input(
@@ -1963,10 +2073,20 @@ def devin_user_prompt(pid: int, state_root_value: str | None, device: str | None
     route = (
         _devin_route(root, event.session_id, pid)
         if device is None
-        else _register_devin_prompt(valid_device(device), pid, root, event)
+        else _register_devin_prompt(
+            valid_device(device),
+            pid,
+            root,
+            event,
+            **({"alias": alias} if alias is not None else {}),
+        )
     )
     DevinCapabilityStore(root).revoke_session(event.session_id)
     if route is None or not _route_current(root, route):
+        return
+    if _drain_devin(
+        root, route, lambda _event, message: build_user_prompt_callback_payload(message)
+    ):
         return
     messages = _devin_messages(root, route)
     if not messages:
@@ -2010,6 +2130,8 @@ def devin_post_tool(pid: int, state_root_value: str | None) -> None:
     if custody == "hold" or (
         custody == "root_tools" and boundary.tool_name not in DEVIN_ROOT_ONLY_TOOLS
     ):
+        return
+    if _drain_devin(root, route, build_post_tool_callback_payload):
         return
     messages = _devin_messages(root, route)
     if not messages:
@@ -2111,7 +2233,7 @@ def courier_accept(
             "schema_version": SCHEMA_VERSION,
             "event_id": identifier,
             "status": "TRANSPORT_ACCEPTED",
-            "to": target_alias,
+            "to": route.logical_alias or target_alias,
             "provider": "claude",
         }
     except ClaudeSendMessageUnknownDelivery as error:
@@ -2395,7 +2517,7 @@ def courier_health(
         "schema_version": SCHEMA_VERSION,
         "status": "READY",
         "generation": route.generation,
-        "alias": alias,
+        "alias": route.logical_alias or alias,
     }
     if include_delivery_mode:
         response["delivery_mode"] = _delivery_mode(route, courier, native_helper=native_helper)
@@ -2546,8 +2668,9 @@ def courier_server(
             consumer_kind = "unknown"
     courier = (
         CodexCourier(
-            alias=route.alias,
+            alias=route.logical_alias or route.alias,
             generation=route.generation,
+            inbox=Inbox(root, route),
             native_queue=native_queue,
             native_helper=helper_lineage,
             provider=cast(Provider, provider),
@@ -3038,7 +3161,7 @@ def courier_server(
         workers.shutdown(wait=True)
         refusals.shutdown(wait=True)
         if courier is not None:
-            if courier.consumer_kind == "exec":
+            if courier.consumer_kind == "exec" and Registry(root).current(route):
                 rejected, unknown = courier.reject_pending()
                 _mark_exec_stop_events(root, rejected, "PRE_EFFECT_REJECTED")
                 _mark_exec_stop_events(root, unknown, "UNKNOWN_DELIVERY")
@@ -3168,7 +3291,10 @@ def _local_target_probe(
         )
     ):
         return None
-    if route.provider == "codex":
+    if route.logical_alias:
+        if route.logical_alias != alias:
+            return None
+    elif route.provider == "codex":
         if alias != route.alias:
             return None
     elif route.provider == "claude":
@@ -4005,6 +4131,7 @@ def wrapped_message(
     target_provider: str,
     *,
     source_title: str | None = None,
+    reply_alias: str | None = None,
 ) -> str:
     if parse_recipient_token(source_handle) is not None:
         head = _wrapped_head_v2(source_alias, source_handle, event_id, target_provider)
@@ -4023,6 +4150,8 @@ def wrapped_message(
     else:
         head = _wrapped_head(source_alias, source_handle, event_id, target_provider)
         advisory = ""
+    if reply_alias is not None:
+        advisory += f"Durable local reply_to: {logical_alias(reply_alias)}\n\n"
     body = head + advisory + message
     try:
         return bounded_message(body)
@@ -4231,7 +4360,7 @@ def canonical_source_alias(
     if isinstance(source, ExternalEndpoint):
         return source.alias
     if source.provider in {"codex", "devin"}:
-        return source.alias
+        return source.logical_alias or source.alias
     attempt_timeout = (
         AGENTS_TIMEOUT_SECONDS
         if deadline is None
@@ -4248,7 +4377,7 @@ def canonical_source_alias(
         agent = exact_agent(source.session_id, source.cwd, min(AGENTS_TIMEOUT_SECONDS, remaining))
     if not _source_current(root, source):
         raise ChatError("sender route changed before transport acceptance")
-    return claude_alias(source.device, source.project, agent)
+    return source.logical_alias or claude_alias(source.device, source.project, agent)
 
 
 def _source_display_title(root: Path, source: SourceIdentity, deadline: float) -> str | None:
@@ -4302,6 +4431,7 @@ def _send_local_target(
     deadline: float,
     event_id: str | None = None,
     source_lock_fd: int | None = None,
+    parked_alias: Route | None = None,
 ) -> dict[str, object]:
     if target.provider == "external":
         return _send_external_target(
@@ -4328,11 +4458,13 @@ def _send_local_target(
         and route.pid == target.pid
         and route.cwd == target.cwd
     ]
+    if parked_alias is not None:
+        route_matches = [parked_alias]
     if len(route_matches) != 1:
         raise ChatError("target changed before transport acceptance")
     target_route = route_matches[0]
     delivery_route = target_route
-    if target_route.provider == "codex":
+    if target_route.provider == "codex" and parked_alias is None:
         helper = NativeHelperStore(root).helper_for_original(target_route, current_routes)
         if helper is not None:
             if not _route_current(root, helper):
@@ -4347,6 +4479,7 @@ def _send_local_target(
         event_id,
         target.provider,
         source_title=_source_display_title(root, source, deadline),
+        reply_alias=source.logical_alias if isinstance(source, Route) else None,
     )
     store = IntentStore(root)
     previous = _begin_delivery(
@@ -4372,6 +4505,34 @@ def _send_local_target(
         # not PENDING.
         store.mark(event_id, "PRE_EFFECT_REJECTED")
         raise
+
+    def spool(identifier: str) -> dict[str, object]:
+        try:
+            Inbox(root, target_route).put(identifier, body, offline=parked_alias is not None)
+        except ChatError:
+            store.mark(identifier, "PRE_EFFECT_REJECTED")
+            raise
+        except OSError as error:
+            store.mark(identifier, "UNKNOWN_DELIVERY")
+            raise UnknownDeliveryError(
+                f"local inbox publication is uncertain for event {identifier}"
+            ) from error
+        store.mark(identifier, "TRANSPORT_ACCEPTED")
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "event_id": identifier,
+            "status": "TRANSPORT_ACCEPTED",
+            "to": target.alias,
+            "provider": target.provider,
+            "destination_receiving": destination_receiving(None),
+            "queued": True,
+        }
+
+    hook_fallback = delivery_route == target_route and (
+        target_route.logical_alias is not None or Inbox(root, target_route).path.exists()
+    )
+    if parked_alias is not None:
+        return spool(event_id)
     retry_delay = PRE_EFFECT_RETRY_SECONDS
     while True:
         try:
@@ -4392,6 +4553,8 @@ def _send_local_target(
                 f"delivery state is unknown for event {event_id}; do not retry automatically"
             ) from None
         except ChatError:
+            if hook_fallback:
+                return spool(event_id)
             store.mark(event_id, "PRE_EFFECT_REJECTED")
             raise
         # A busy courier is a decided pre-effect answer, so the identical
@@ -4399,6 +4562,8 @@ def _send_local_target(
         # deadline instead of making the caller re-pick a live recipient.
         if pre_effect_error(response, event_id, target.provider) != COURIER_BUSY_PRE_EFFECT_REASON:
             break
+        if hook_fallback:
+            return spool(event_id)
         paused = _pre_effect_retry_pause(deadline, retry_delay)
         if paused is None:
             store.mark(event_id, "PRE_EFFECT_REJECTED")
@@ -4421,10 +4586,14 @@ def _send_local_target(
         "schema_version": 1,
         "event_id": event_id,
         "status": "TRANSPORT_ACCEPTED",
-        "to": target.alias if delivery_route is target_route else delivery_route.alias,
+        "to": target.alias
+        if delivery_route is target_route
+        else (delivery_route.logical_alias or delivery_route.alias),
         "provider": delivery_route.provider,
     }
     rejection = pre_effect_error(response, event_id, target.provider)
+    if hook_fallback and rejection == "Claude SendMessage was refused before delivery":
+        return spool(event_id)
     if rejection is not None:
         store.mark(event_id, "PRE_EFFECT_REJECTED")
         # Local courier errors originate in a same-uid process, not a remote peer.
@@ -4568,6 +4737,59 @@ def _parse_send_recipient(value: str) -> RecipientToken | None:
         ) from error
 
 
+def _bound_alias_send(
+    root: Path,
+    source: SourceIdentity,
+    query: str,
+    message: str,
+    *,
+    deadline: float,
+    event_id: str | None,
+    source_lock_fd: int | None,
+) -> dict[str, object] | None:
+    try:
+        name = logical_alias(query)
+    except ChatError:
+        return None
+    route = Registry(root).bound_alias(name)
+    if route is None:
+        return None
+    if isinstance(source, ExternalEndpoint) and source.allowed_recipients is not None:
+        raise ChatError("scoped endpoints require an enrolled generation-pinned handle")
+    target = (
+        _local_target_probe(root, route)
+        if route.process_is_live() and Registry(root).current(route)
+        else None
+    )
+    if target is UNSUPPORTED_ROUTE:
+        raise ChatError("recipient is not addressable")
+    parked = None
+    if not isinstance(target, Target):
+        parked = route
+        target = Target(
+            alias=name,
+            provider=route.provider,
+            device=route.device,
+            project=route.project,
+            generation=route.generation,
+            session_key=session_key(route.provider, route.session_id),
+            remote=False,
+            session_id=route.session_id,
+            cwd=route.cwd,
+            pid=route.pid,
+        )
+    return _send_local_target(
+        root,
+        source,
+        target,
+        message,
+        deadline=deadline,
+        event_id=event_id,
+        source_lock_fd=source_lock_fd,
+        parked_alias=parked,
+    )
+
+
 def send_local(
     root: Path,
     source: SourceIdentity,
@@ -4591,6 +4813,17 @@ def send_local(
             **_source_lock_option(source_lock_fd),
             **_event_option(event_id),
         )
+    bound = _bound_alias_send(
+        root,
+        source,
+        target_query,
+        message,
+        deadline=deadline,
+        event_id=event_id,
+        source_lock_fd=source_lock_fd,
+    )
+    if bound is not None:
+        return bound
     if re.fullmatch(r"[0-9a-f]{64}", target_query) is not None:
         raise ChatError(
             "recipient handles are now opaque tokens; call chat_peers and send to the fresh handle"
@@ -4641,6 +4874,17 @@ def send(
             **_source_lock_option(source_lock_fd),
             **_event_option(event_id),
         )
+    bound = _bound_alias_send(
+        root,
+        source,
+        target_query,
+        message,
+        deadline=deadline,
+        event_id=event_id,
+        source_lock_fd=source_lock_fd,
+    )
+    if bound is not None:
+        return bound
     if re.fullmatch(r"[0-9a-f]{64}", target_query) is not None:
         raise ChatError(
             "recipient handles are now opaque tokens; call chat_peers and send to the fresh handle"
@@ -4918,6 +5162,11 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
         parse_remote_envelope(text)
     )
     target_provider = target_alias.split("@", 1)[0]
+    if "@" not in target_alias:
+        binding = Registry(root).bound_alias(target_alias)
+        if binding is None or binding.generation != generation:
+            raise ChatError("remote target changed before transport acceptance")
+        target_provider = binding.provider
     if target_provider not in {"claude", "codex", "devin", "external"}:
         raise ChatError("remote target provider is invalid")
     failure_reason = REMOTE_TARGET_VALIDATION_FAILURE
@@ -5084,7 +5333,9 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
             "schema_version": SCHEMA_VERSION,
             "event_id": event_id,
             "status": "TRANSPORT_ACCEPTED",
-            "to": target.alias if delivery_route is routes[0] else delivery_route.alias,
+            "to": target.alias
+            if delivery_route is routes[0]
+            else (delivery_route.logical_alias or delivery_route.alias),
             "provider": delivery_route.provider,
         }
         courier_rejection = pre_effect_error(response, event_id, target.provider)
@@ -5472,7 +5723,8 @@ def sender_readiness(
 ) -> dict[str, str]:
     """Report whether this MCP caller can pass the existing send identity gate."""
     try:
-        source = authenticate_mcp_sender(root, provider, parent_pid, thread_id)
+        parent = outbound_parent(root, provider, parent_pid, thread_id)
+        source = parent or authenticate_mcp_sender(root, provider, parent_pid, thread_id)
     except ChatError as error:
         return {"status": "unavailable", "reason": str(error)}
     return sender_readiness_for_route(root, source)
@@ -5630,7 +5882,9 @@ def native_helper_tools(root: Path, source: Route) -> tuple[str, ...]:
     return ()
 
 
-def native_startup(root: Path, device: str, pid: int) -> dict[str, object]:
+def native_startup(
+    root: Path, device: str, pid: int, *, drain: bool = False
+) -> dict[str, object] | None:
     """Offer one original Desktop task the internal bootstrap tool on its first prompt."""
 
     raw = hook_input("UserPromptSubmit")
@@ -5645,9 +5899,24 @@ def native_startup(root: Path, device: str, pid: int) -> dict[str, object]:
     ]
     if len(candidates) != 1 or not _route_current(root, candidates[0]):
         return {}
-    if not _native_desktop_route(root, candidates[0]):
-        return {}
-    return native_bootstrap_context(root, candidates[0], "UserPromptSubmit")
+    route = candidates[0]
+    base = (
+        native_bootstrap_context(root, route, "UserPromptSubmit")
+        if _native_desktop_route(root, route)
+        else {}
+    )
+    if (
+        drain
+        and Inbox(root, route).path.exists()
+        and not _codex_child(raw)
+        and (
+            _hook_consumer_kind(raw) == "interactive"
+            or _process_consumer_kind(pid) == "interactive"
+        )
+        and emit_inbox_hook(root, route, "UserPromptSubmit", base)
+    ):
+        return None
+    return base
 
 
 def native_bootstrap_context(root: Path, source: Route, event_name: str) -> dict[str, object]:
@@ -6771,7 +7040,7 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
         "schema_version": SCHEMA_VERSION,
         "status": "READY",
         "generation": route.generation,
-        "alias": route.alias,
+        "alias": route.logical_alias or route.alias,
     }
     allowed = {
         frozenset(base_health),
@@ -6847,6 +7116,8 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
         )
         print("{}", flush=True)
         return
+    if emit_inbox_hook(root, route, "Stop"):
+        return
     if direct_mode != "codex_stop_bound":
         print("{}", flush=True)
         return
@@ -6910,6 +7181,57 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
         ),
         flush=True,
     )
+
+
+def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) -> Route | None:
+    """Select only a unique addressable ancestor, never a caller-chosen peer."""
+    origin = None
+    if provider == "claude":
+        if not claude_runtime.child_session():
+            return None
+    elif provider == "codex":
+        origin = os.environ.get("CODEX_THREAD_ID")
+        if not origin or not thread_id or origin == thread_id:
+            return None
+        valid_uuid(thread_id, "Codex host thread identity")
+    else:
+        return None
+    caller_pid = pid
+    routes = [
+        r
+        for r in Registry(root).routes()
+        if r.provider == provider and (origin is None or r.session_id == origin)
+    ]
+    if not routes:
+        return None
+    for _ in range(32):
+        matches = [r for r in routes if r.pid == pid and _route_current(root, r)]
+        if len(matches) > 1:
+            raise ChatError("addressable parent is ambiguous")
+        if provider == "codex" and pid == caller_pid:
+            matches = []  # A shared app-server PID alone does not establish thread ancestry.
+        if matches:
+            route = matches[0]
+            if provider == "codex":
+                return route
+            try:
+                exact_agent(route.session_id, route.cwd)
+            except ClaudeAgentUnlisted:
+                pass
+            else:
+                return None if route.pid == caller_pid else route
+        try:
+            facts = process_facts(pid)
+        except OSError:
+            break
+        if facts is None or facts.ppid <= 1 or facts.ppid == pid:
+            break
+        pid = facts.ppid
+    if provider == "claude" and os.environ.get("CLAUDE_CODE_TEAM_NAME"):
+        raise ChatError(
+            "no addressable CAC parent in the process ancestry; ask the native team-lead to relay"
+        )
+    return None
 
 
 def authenticate_mcp_sender(

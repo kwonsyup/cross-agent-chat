@@ -9,8 +9,9 @@ import os
 import re
 import stat
 import tempfile
+import time
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -83,6 +84,15 @@ def valid_device(value: str) -> str:
     if SAFE_DEVICE_RE.fullmatch(value) is None:
         fail("device name is invalid")
     return value
+
+
+def logical_alias(value: str) -> str:
+    # No path separators, reserved token prefixes or session-key lookalikes.
+    if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}", value) is None or value.lower().startswith(
+        "cac2."
+    ):
+        fail("logical alias is invalid")
+    return value.lower()
 
 
 def valid_name(value: str, field: str) -> str:
@@ -225,7 +235,14 @@ class Route:
     owner_identity: str | None = None
     profile_root: str | None = None
 
+    logical_alias: str | None = None
+
     def __post_init__(self) -> None:
+        if (
+            self.logical_alias is not None
+            and logical_alias(self.logical_alias) != self.logical_alias
+        ):
+            fail("logical alias is not canonical")
         if self.schema_version != SCHEMA_VERSION:
             fail("route schema is unsupported")
         if self.provider not in {"claude", "codex", "devin"}:
@@ -262,6 +279,7 @@ class Route:
         cwd: str,
         pid: int,
         generation: str | None = None,
+        alias: str | None = None,
         owner_identity: str | None = None,
         profile_root: str | None = None,
     ) -> Route:
@@ -285,6 +303,7 @@ class Route:
             last_seen=utc_now(),
             owner_identity=owner_identity,
             profile_root=profile_root,
+            logical_alias=logical_alias(alias) if alias else None,
         )
 
     @classmethod
@@ -302,7 +321,7 @@ class Route:
             "last_seen",
         }
         if not isinstance(raw, dict) or (
-            set(raw)
+            (set(raw) - {"logical_alias"})
             not in (
                 fields,
                 fields | {"owner_identity"},
@@ -329,6 +348,7 @@ class Route:
             )
             or not isinstance(values["pid"], int)
             or isinstance(values["pid"], bool)
+            or ("logical_alias" in values and not isinstance(values["logical_alias"], str))
             or ("owner_identity" in values and not isinstance(values["owner_identity"], str))
             or ("profile_root" in values and not isinstance(values["profile_root"], str))
         ):
@@ -346,6 +366,7 @@ class Route:
             last_seen=cast(str, values["last_seen"]),
             owner_identity=cast(str | None, values.get("owner_identity")),
             profile_root=cast(str | None, values.get("profile_root")),
+            logical_alias=cast(str | None, values.get("logical_alias")),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -361,6 +382,8 @@ class Route:
             "pid": self.pid,
             "last_seen": self.last_seen,
         }
+        if self.logical_alias is not None:
+            result["logical_alias"] = self.logical_alias
         if self.owner_identity is not None:
             result["owner_identity"] = self.owner_identity
         if self.profile_root is not None:
@@ -410,8 +433,11 @@ def require_private_file(path: Path) -> None:
 
 
 def atomic_json(path: Path, value: object) -> None:
+    atomic_bytes(path, (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode())
+
+
+def atomic_bytes(path: Path, payload: bytes) -> None:
     ensure_private_dir(path.parent)
-    payload = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -454,6 +480,18 @@ class Registry:
     def routes(self) -> list[Route]:
         routes = self._read(self.path, expected_provider="legacy")
         routes.extend(self._read(self.devin_path, expected_provider="devin"))
+        for path in (self.root / "aliases").glob("*.json"):
+            route, active = self._binding(path)
+            if active:
+                # During adoption an interrupted writer can leave the previous
+                # unaliased record behind. The published binding is authoritative.
+                routes = [
+                    r
+                    for r in routes
+                    if r.logical_alias
+                    or (r.provider, r.session_id) != (route.provider, route.session_id)
+                ]
+                routes.append(route)
         identities = {(item.provider, item.session_id) for item in routes}
         if len(identities) != len(routes):
             fail("route registry contains duplicate identities")
@@ -477,8 +515,20 @@ class Registry:
         return routes
 
     def _write(self, routes: list[Route]) -> None:
-        legacy = [item for item in routes if item.provider != "devin"]
-        devin = [item for item in routes if item.provider == "devin"]
+        # Each binding is itself the authoritative active/offline route. One
+        # rename changes generation and custody together. Older processes can
+        # continue reading their original, closed-schema route registries.
+        active = {r.logical_alias: r for r in routes if r.logical_alias is not None}
+        for path in (self.root / "aliases").glob("*.json"):
+            prior, was_active = self._binding(path)
+            if was_active and prior.logical_alias not in active:
+                atomic_json(path, {"route": prior.to_dict(), "active": False})
+        for alias, route in active.items():
+            path = self.root / "aliases" / (alias + ".json")
+            if not path.exists() or self._binding(path) != (route, True):
+                atomic_json(path, {"route": route.to_dict(), "active": True})
+        legacy = [item for item in routes if item.provider != "devin" and not item.logical_alias]
+        devin = [item for item in routes if item.provider == "devin" and not item.logical_alias]
         atomic_json(self.path, [item.to_dict() for item in legacy])
         if devin:
             atomic_json(self.devin_path, [item.to_dict() for item in devin])
@@ -511,15 +561,38 @@ class Registry:
         with suppress(OSError, ChatError):
             atomic_json(owner_anchor_path(self.root, route.generation), anchor)
 
+    @staticmethod
+    def _binding(path: Path) -> tuple[Route, bool]:
+        require_private_file(path)
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            route = Route.from_object(obj["route"])
+            active = obj["active"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise ChatError("invalid logical alias binding") from error
+        if route.logical_alias != path.stem or not isinstance(active, bool):
+            fail("invalid logical alias binding")
+        return route, active
+
+    def bound_alias(self, name: str) -> Route | None:
+        path = self.root / "aliases" / (logical_alias(name) + ".json")
+        return self._binding(path)[0] if path.exists() else None
+
+    def _publish(
+        self, existing: list[Route], route: Route, anchor: dict[str, object] | None
+    ) -> None:
+        retained = [
+            item
+            for item in existing
+            if (item.provider, item.session_id) != (route.provider, route.session_id)
+            and (route.logical_alias is None or route.logical_alias != item.logical_alias)
+        ]
+        self._publish_owner_anchor(route, anchor)
+        self._write([*retained, route])
+
     def upsert(self, route: Route, *, anchor: dict[str, object] | None = None) -> None:
         with state_lock(self.root, "routes"):
-            existing = [
-                item
-                for item in self.routes()
-                if (item.provider, item.session_id) != (route.provider, route.session_id)
-            ]
-            self._publish_owner_anchor(route, anchor)
-            self._write([*existing, route])
+            self._publish(self.routes(), route, anchor)
 
     def upsert_or_reuse_live_owner(
         self, route: Route, *, anchor: dict[str, object] | None = None
@@ -535,18 +608,13 @@ class Registry:
                 and item.device == route.device
                 and item.cwd == route.cwd
                 and item.pid == route.pid
+                and item.logical_alias == route.logical_alias
                 and item.owner_identity is not None
                 and item.owner_identity == route.owner_identity
             ]
             if len(matching) == 1:
                 return matching[0]
-            retained = [
-                item
-                for item in existing
-                if (item.provider, item.session_id) != (route.provider, route.session_id)
-            ]
-            self._publish_owner_anchor(route, anchor)
-            self._write([*retained, route])
+            self._publish(existing, route, anchor)
             return route
 
     def remove(
@@ -575,6 +643,132 @@ class Registry:
             else:
                 self._prune_owner_anchors(retained)
             return retained
+
+
+class Inbox:
+    """One local mailbox shared across generations, serialized with alias rebinding."""
+
+    ttl_seconds = 7 * 24 * 3600
+
+    def __init__(self, root: Path, route: Route) -> None:
+        self.root = root
+        self.route = route
+        key = route.logical_alias or session_key(route.provider, route.session_id)
+        self.path = root / "inbox" / (key + ".jsonl")
+
+    def _read(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        require_private_file(self.path)
+        try:
+            rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()]
+            keep = [row for row in rows if row["created"] > time.time() - self.ttl_seconds]
+        except (ValueError, KeyError, TypeError) as error:
+            raise ChatError("local inbox is invalid") from error
+        if len(keep) != len(rows):
+            self._write(keep)
+        return keep
+
+    def _write(self, rows: list[dict[str, Any]]) -> None:
+        atomic_bytes(self.path, "".join(json.dumps(row) + "\n" for row in rows).encode())
+
+    def _owner(self, *, offline: bool = False) -> None:
+        registry = Registry(self.root)
+        if (
+            self.route.logical_alias
+            and registry.bound_alias(self.route.logical_alias) != self.route
+        ):
+            fail("logical alias has been rebound")
+        if not (offline and self.route.logical_alias) and not registry.current(self.route):
+            fail("inbox generation has changed")
+
+    def prepare(self) -> None:
+        with state_lock(self.root, "routes"):
+            self._owner()
+            if not self.path.exists():
+                atomic_bytes(self.path, b"")
+
+    def put(self, event_id: str, message: str, *, offline: bool = False) -> None:
+        identifier = valid_uuid(event_id, "event id")
+        body = bounded_message(message)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        with state_lock(self.root, "routes"):
+            self._owner(offline=offline)
+            rows = self._read()
+            for row in rows:
+                if row["event_id"] == identifier:
+                    if row["digest"] != digest:
+                        fail("inbox event conflicts with earlier content")
+                    return
+            if sum("message" in row for row in rows) >= 32:
+                fail("local inbox is full")
+            rows.append(
+                {"created": time.time(), "digest": digest, "event_id": identifier, "message": body}
+            )
+            self._write(rows)
+
+    @staticmethod
+    def _messages(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+        return [
+            {"event_id": row["event_id"], "message": row["message"]}
+            for row in rows
+            if "message" in row
+        ]
+
+    def peek(self) -> list[dict[str, str]]:
+        with state_lock(self.root, "routes"):
+            self._owner()
+            return self._messages(self._read())
+
+    def acknowledge(self, event_ids: list[str], *, rejected: bool = False) -> None:
+        with state_lock(self.root, "routes"):
+            self._owner()
+            rows = self._read()
+            picked = [row for row in rows if row["event_id"] in event_ids and "message" in row]
+            if len(picked) != len(event_ids):
+                fail("local inbox acknowledgement is stale")
+            for row in picked:
+                del row["message"]
+                if rejected:
+                    row["rejected"] = True
+            self._write(rows)
+
+    def inspect(self, event_id: str) -> dict[str, object]:
+        with state_lock(self.root, "routes"):
+            self._owner()
+            rows = self._read()
+            pending = [row for row in rows if "message" in row]
+            match = next((row for row in rows if row["event_id"] == event_id), None)
+            return {
+                "event_state": "unseen"
+                if match is None
+                else "pending"
+                if "message" in match
+                else "pre_effect_rejected"
+                if match.get("rejected")
+                else "handed_off",
+                "pending_count": len(pending),
+                "oldest_pending_age_seconds": max(0.0, time.time() - pending[0]["created"])
+                if pending
+                else None,
+            }
+
+    def drain(self, emit: Callable[[list[dict[str, str]]], None]) -> bool:
+        # Flush one bounded hook output before committing its body-free tombstone.
+        # A dead hook can replay its event ID, but cannot lose an unread event.
+        with state_lock(self.root, "routes"):
+            self._owner()
+            rows = self._read()
+            messages = self._messages(rows)
+            if not messages:
+                return False
+            emit(messages[:1])
+            for row in rows:
+                if row["event_id"] == messages[0]["event_id"]:
+                    del row["message"]
+                    break
+            self._write(rows)
+            return True
 
 
 @dataclass(frozen=True, slots=True)

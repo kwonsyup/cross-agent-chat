@@ -161,6 +161,12 @@ class ClaudeAgent(TypedDict):
     cwd: str
 
 
+def child_session() -> bool:
+    return bool(
+        os.environ.get("CLAUDE_CODE_CHILD_SESSION") or os.environ.get("CLAUDE_CODE_TEAM_NAME")
+    )
+
+
 def courier_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
     """Retain only the session context required by a Claude delivery courier."""
     environment = os.environ if source is None else source
