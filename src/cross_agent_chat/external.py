@@ -322,10 +322,13 @@ class ExternalEndpointStore:
         return endpoint, credential
 
     def configure_callback(self, endpoint_id: str, config_path: Path) -> ExternalEndpoint:
-        from cross_agent_chat.external_callback import read_callback
+        from cross_agent_chat import external_callback
 
         identifier = valid_uuid(endpoint_id, "external endpoint id")
-        config = read_callback(config_path)
+        config = external_callback.read_callback(config_path)
+        payload: dict[str, str] = asdict(config)
+        if external_callback.loopback_port(config.url) is not None:
+            payload["device"] = external_callback.device_binding()
         with (
             endpoint_effect_lock(self.root, identifier, wait=True),
             state_lock(self.root, "external-endpoints"),
@@ -349,7 +352,7 @@ class ExternalEndpointStore:
                 callback_ref=f"external-callback-{identifier}-{generation}.json",
             )
             published = self.root / cast(str, endpoint.callback_ref)
-            atomic_json(published, asdict(config))
+            atomic_json(published, payload)
             try:
                 atomic_json(
                     self.path,

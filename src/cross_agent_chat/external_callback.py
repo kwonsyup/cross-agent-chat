@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import ssl
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlsplit
@@ -21,6 +24,8 @@ from cross_agent_chat.tailnet import LOCAL_BROKER_PORT
 
 CallbackOutcome = Literal["TRANSPORT_ACCEPTED", "PRE_EFFECT_REJECTED", "UNKNOWN_DELIVERY"]
 CALLBACK_TIMEOUT_SECONDS = 15.0
+NO_IDENTITY = "this Mac's hardware identity is unavailable; nothing was delivered"
+OTHER_MAC = "external callback was configured on another Mac; nothing was delivered"
 LOOPBACK_HOST = "127.0.0.1"
 
 
@@ -100,7 +105,34 @@ def callback_destination(url: str) -> tuple[str, str]:
     return host, path
 
 
-def read_callback(path: Path) -> CallbackConfig:
+@cache
+def device_binding() -> str:
+    """A domain-separated digest of this Mac's hardware UUID, kept in the private state root.
+
+    A same-Mac callback records it when configured and is posted only while it
+    still matches, so an accidentally copied state root cannot post to another
+    Mac's loopback. It is not a secret: anyone who can write the state root can
+    recompute it.
+    """
+    try:
+        listing = subprocess.run(
+            ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        ).stdout.decode("ascii", "replace")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ChatError(
+            "this Mac's hardware identity is unavailable; nothing was delivered"
+        ) from error
+    found = re.search(r'"IOPlatformUUID" = "([0-9A-F-]{36})"', listing)
+    if found is None:
+        raise ChatError(NO_IDENTITY)
+    return hashlib.sha256(b"cross-agent-chat callback device v1\0" + found[1].encode()).hexdigest()
+
+
+def read_callback(path: Path, *, stored: bool = False) -> CallbackConfig:
+    """Read the owner's source file, or (stored) CAC's own copy, which may hold a device binding."""
     try:
         require_private_file(path)
         with path.open("rb") as stream:
@@ -110,10 +142,18 @@ def read_callback(path: Path) -> CallbackConfig:
         value: object = json.loads(raw)
     except (ChatError, OSError, UnicodeDecodeError, ValueError) as error:
         raise ChatError("external callback configuration is unavailable or invalid") from error
-    if not isinstance(value, dict) or set(value) != {"url", "bearer"}:
+    keys = [{"url", "bearer"}, {"url", "bearer", "device"}] if stored else [{"url", "bearer"}]
+    if not isinstance(value, dict) or set(value) not in keys:
         raise ChatError("external callback configuration is invalid")
     if not isinstance(value["url"], str) or not isinstance(value["bearer"], str):
         raise ChatError("external callback configuration is invalid")
+    if stored and ("device" in value or loopback_port(value["url"]) is not None):
+        if not isinstance(value.get("device"), str):
+            raise ChatError("configure this callback again on this Mac; nothing was delivered")
+        if value["device"] != device_binding():
+            raise ChatError(
+                "external callback was configured on another Mac; nothing was delivered"
+            )
     return CallbackConfig(value["url"], value["bearer"])
 
 
