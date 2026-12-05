@@ -124,11 +124,20 @@ inspect earlier events, and peers need fresh handles for it. There is no
 owner-wide empty-scope or `allow all` operation.
 
 The owner may configure a callback using a private JSON file containing its
-exact HTTPS `url` and bearer value. Keep that source file private; CAC copies
+exact `url` and bearer value. Keep that source file private; CAC copies
 the configuration into the owner-only state root. The callback POST includes
-the message body, event and endpoint metadata, and the exact CAC reply handle;
-those bytes leave the Mac for the configured receiver. This path is not
-cloud-free. The callback must use a public HTTPS hostname on port 443. One
+the message body, event and endpoint metadata, and the exact CAC reply handle.
+For a public receiver those bytes leave the Mac, and this path is not
+cloud-free. The callback must use a public HTTPS hostname on port 443, or a
+receiver on the same Mac written exactly as `http://127.0.0.1:PORT/path`
+with an unprivileged port other than CAC's own broker port. CAC posts from
+the Mac whose state root holds the endpoint record, so a loopback POST stays
+on that Mac. That rests on the state root never being copied to another Mac:
+the record does not bind a hardware identity. Over loopback nothing proves
+who is listening, so a local process holding the port while the receiver is
+down would get the bearer and the messages. Bind the receiver to
+`127.0.0.1`, keep it running, and give this callback its own bearer. No
+other plain-HTTP, private or `localhost` address is accepted. One
 owner-enrolled Grokbot 0.66.0 webhook/local-shell path completed a round
 trip to the same original Grok conversation; this does not qualify active
 Grok receiving or other Bot identities. CAC
