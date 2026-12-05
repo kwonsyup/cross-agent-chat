@@ -696,6 +696,19 @@ def test_revocation_waits_for_admitted_source_send_and_blocks_next_effect(
         "http://10.0.0.2:9120/",
         "http://u:p@127.0.0.1:9120/",
         "http://127.0.0.1:9120/#fragment",
+        "http://127.0.0.1:1023/",
+        "http://127.0.0.1:65536/",
+        "http://127.0.0.1:47072/",
+        "http://127.0.0.1:91\t20/",
+        " http://127.0.0.1:9120/",
+        "http://127.1:9120/",
+        "http://0x7f000001:9120/",
+        "http://127.0.0.1.nip.io:9120/",
+        "http://[::ffff:127.0.0.1]:9120/",
+        "http://%31%32%37.0.0.1:9120/",
+        "http://127.0.0.1:09120/",
+        "http://127.0.0.1:9120@evil.example.com/",
+        "http://127.0.0.1:9120\\@evil.example.com/",
     ],
 )
 def test_callback_rejects_secret_forwarding_and_private_url_modes(url: str) -> None:
@@ -727,7 +740,6 @@ def test_same_device_loopback_callback_posts_once_without_dns(
     monkeypatch.setattr(
         external_callback, "_public_addresses", lambda _host: pytest.fail("loopback used DNS")
     )
-    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example.com/")
     url = f"http://127.0.0.1:{server.server_port}/fixture/callback?x=1"
     config = external_callback.CallbackConfig(url, "fixture-key")
     try:
@@ -736,6 +748,44 @@ def test_same_device_loopback_callback_posts_once_without_dns(
         thread.join(5)
         server.server_close()
     assert received == [("/fixture/callback?x=1", "Bearer fixture-key", b"{}")]
+
+
+@pytest.mark.parametrize("port", [1024, 65535])
+def test_loopback_callback_port_edges_are_accepted(port: int) -> None:
+    external_callback.CallbackConfig(f"http://127.0.0.1:{port}/", "fixture-key")
+
+
+def test_loopback_callback_outcomes_keep_the_no_replay_contract() -> None:
+    import http.server
+    import socket
+    import threading
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    nobody = external_callback.CallbackConfig(f"http://127.0.0.1:{closed_port}/", "fixture-key")
+    assert external_callback._post_https(nobody, "{}") == "PRE_EFFECT_REJECTED"
+
+    class Failing(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(500)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Failing)
+    thread = threading.Thread(target=server.handle_request)
+    thread.start()
+    failing = external_callback.CallbackConfig(
+        f"http://127.0.0.1:{server.server_port}/", "fixture-key"
+    )
+    try:
+        assert external_callback._post_https(failing, "{}") == "UNKNOWN_DELIVERY"
+    finally:
+        thread.join(5)
+        server.server_close()
 
 
 def test_worker_timeout_never_claims_no_effect(

@@ -17,6 +17,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from cross_agent_chat.core import ChatError, bounded_message, require_private_file
+from cross_agent_chat.tailnet import LOCAL_BROKER_PORT
 
 CallbackOutcome = Literal["TRANSPORT_ACCEPTED", "PRE_EFFECT_REJECTED", "UNKNOWN_DELIVERY"]
 CALLBACK_TIMEOUT_SECONDS = 15.0
@@ -44,8 +45,8 @@ def loopback_port(url: str) -> int | None:
     CAC posts a callback from the device whose state root holds the endpoint
     record, so this address never leaves the Mac the endpoint was enrolled on.
     Only the literal IPv4 loopback with an explicit unprivileged port and no
-    credentials or fragment qualifies; every other plain-HTTP, private or
-    local destination is still refused.
+    credentials or fragment qualifies, and never CAC's own broker port; every
+    other plain-HTTP, private or local destination is still refused.
     """
     try:
         parts = urlsplit(url)
@@ -56,6 +57,7 @@ def loopback_port(url: str) -> int | None:
         parts.scheme != "http"
         or port is None
         or not 1024 <= port <= 65535
+        or port == LOCAL_BROKER_PORT
         or parts.netloc != f"{LOOPBACK_HOST}:{port}"
         or parts.fragment
         or len(url) > 4096
