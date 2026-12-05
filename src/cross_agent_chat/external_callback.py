@@ -20,6 +20,7 @@ from cross_agent_chat.core import ChatError, bounded_message, require_private_fi
 
 CallbackOutcome = Literal["TRANSPORT_ACCEPTED", "PRE_EFFECT_REJECTED", "UNKNOWN_DELIVERY"]
 CALLBACK_TIMEOUT_SECONDS = 15.0
+LOOPBACK_HOST = "127.0.0.1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,33 @@ class CallbackConfig:
             raise ChatError("external callback credential is invalid")
 
 
+def loopback_port(url: str) -> int | None:
+    """Port of a same-device receiver written exactly as http://127.0.0.1:PORT/path.
+
+    CAC posts a callback from the device whose state root holds the endpoint
+    record, so this address never leaves the Mac the endpoint was enrolled on.
+    Only the literal IPv4 loopback with an explicit unprivileged port and no
+    credentials or fragment qualifies; every other plain-HTTP, private or
+    local destination is still refused.
+    """
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme != "http"
+        or port is None
+        or not 1024 <= port <= 65535
+        or parts.netloc != f"{LOOPBACK_HOST}:{port}"
+        or parts.fragment
+        or len(url) > 4096
+        or any(ord(character) < 33 or ord(character) > 126 for character in url)
+    ):
+        return None
+    return port
+
+
 def callback_destination(url: str) -> tuple[str, str]:
     try:
         parts = urlsplit(url)
@@ -44,6 +72,9 @@ def callback_destination(url: str) -> tuple[str, str]:
         port = parts.port
     except ValueError as error:
         raise ChatError("external callback destination is invalid") from error
+    path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    if loopback_port(url) is not None:
+        return LOOPBACK_HOST, path
     if (
         len(url) > 4096
         or parts.scheme != "https"
@@ -64,9 +95,6 @@ def callback_destination(url: str) -> tuple[str, str]:
         pass
     else:
         raise ChatError("external callback must use a public HTTPS hostname")
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
     return host, path
 
 
@@ -115,11 +143,15 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 def _post_https(config: CallbackConfig, body: str) -> CallbackOutcome:
     attempted = False
-    connection: _PinnedHTTPSConnection | None = None
+    connection: http.client.HTTPConnection | None = None
     try:
         host, path = callback_destination(config.url)
-        addresses = _public_addresses(host)
-        connection = _PinnedHTTPSConnection(host, addresses[0])
+        port = loopback_port(config.url)
+        if port is not None:
+            # Same-device receiver: the literal loopback address, no DNS or proxy.
+            connection = http.client.HTTPConnection(host, port, timeout=CALLBACK_TIMEOUT_SECONDS)
+        else:
+            connection = _PinnedHTTPSConnection(host, _public_addresses(host)[0])
         connection.connect()
         # From this point even header/body write failure is uncertain.
         attempted = True

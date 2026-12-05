@@ -687,11 +687,55 @@ def test_revocation_waits_for_admitted_source_send_and_blocks_next_effect(
         "https://u:p@receiver.example.com/",
         "https://receiver.example.com/#fragment",
         "https://receiver.example.com:444/",
+        "http://127.0.0.1/",
+        "http://127.0.0.1:80/",
+        "https://127.0.0.1:9120/",
+        "http://localhost:9120/",
+        "http://[::1]:9120/",
+        "http://127.0.0.2:9120/",
+        "http://10.0.0.2:9120/",
+        "http://u:p@127.0.0.1:9120/",
+        "http://127.0.0.1:9120/#fragment",
     ],
 )
 def test_callback_rejects_secret_forwarding_and_private_url_modes(url: str) -> None:
     with pytest.raises(ChatError):
         external_callback.CallbackConfig(url, "fixture-key")
+
+
+def test_same_device_loopback_callback_posts_once_without_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+
+    received: list[tuple[str, str | None, bytes]] = []
+
+    class Receiver(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers["Content-Length"])
+            received.append((self.path, self.headers["Authorization"], self.rfile.read(length)))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Receiver)
+    thread = threading.Thread(target=server.handle_request)
+    thread.start()
+    monkeypatch.setattr(
+        external_callback, "_public_addresses", lambda _host: pytest.fail("loopback used DNS")
+    )
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example.com/")
+    url = f"http://127.0.0.1:{server.server_port}/fixture/callback?x=1"
+    config = external_callback.CallbackConfig(url, "fixture-key")
+    try:
+        assert external_callback._post_https(config, "{}") == "TRANSPORT_ACCEPTED"
+    finally:
+        thread.join(5)
+        server.server_close()
+    assert received == [("/fixture/callback?x=1", "Bearer fixture-key", b"{}")]
 
 
 def test_worker_timeout_never_claims_no_effect(
