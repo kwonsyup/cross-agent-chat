@@ -1885,3 +1885,42 @@ def test_local_enrolled_name_survives_codex_title_enrichment_and_selects_its_cal
     assert reply is not None
     assert reply.handle == sender.key
     assert reply.generation == sender.generation
+
+
+def test_same_mac_callback_is_bound_to_this_macs_hardware(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listing = '  "IOPlatformUUID" = "00000000-0000-4000-8000-00000000000A"\n'
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **_kw: subprocess.CompletedProcess(args, 0, listing, ""),
+    )
+    external_callback.device_binding.cache_clear()
+    try:
+        digest = external_callback.device_binding()
+    finally:
+        external_callback.device_binding.cache_clear()
+    assert len(digest) == 64 and "00000000" not in digest
+    monkeypatch.setattr(external_callback, "device_binding", lambda: "a" * 64)
+    root = tmp_path / "state"
+    endpoint, _ = _enroll(root)
+    config = root / "input-config.json"
+    atomic_json(config, {"url": "http://127.0.0.1:9120/fixture", "bearer": "fixture-key"})
+    endpoint = ExternalEndpointStore(root).configure_callback(endpoint.endpoint_id, config)
+    stored = root / cast(str, endpoint.callback_ref)
+    assert json.loads(stored.read_text())["device"] == "a" * 64
+    assert (
+        external_callback.read_callback(stored, stored=True).url == "http://127.0.0.1:9120/fixture"
+    )
+    with pytest.raises(ChatError, match="nothing was delivered"):
+        external_callback.read_callback(config, stored=True)  # loopback copy without a binding
+    # The same state root, copied to another Mac:
+    monkeypatch.setattr(external_callback, "device_binding", lambda: "b" * 64)
+    with pytest.raises(ChatError, match="another Mac; nothing was delivered"):
+        external_callback.read_callback(stored, stored=True)
+    with pytest.raises(ChatError):
+        external_callback.read_callback(stored)  # the owner's source format stays exact
+    public = _callback(root, endpoint)  # a public receiver keeps working without a binding
+    assert "device" not in json.loads((root / cast(str, public.callback_ref)).read_text())
+    assert external_callback.read_callback(root / cast(str, public.callback_ref), stored=True)

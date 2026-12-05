@@ -5721,7 +5721,7 @@ def _accept_external(
     with endpoint_effect_lock(root, endpoint.endpoint_id) as target_fd:
         if not ExternalEndpointStore(root).current(endpoint):
             raise ChatError("external recipient changed before effect; nothing was delivered")
-        config = read_callback(root / cast(str, endpoint.callback_ref))
+        config = read_callback(root / cast(str, endpoint.callback_ref), stored=True)
         source_token = _envelope_reply_token(body, source_alias, identifier, "external")
         if source_token is None:
             raise ChatError("external recipient requires an exact CAC reply token")

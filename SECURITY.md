@@ -132,8 +132,9 @@ cloud-free. The callback must use a public HTTPS hostname on port 443, or a
 receiver on the same Mac written exactly as `http://127.0.0.1:PORT/path`
 with an unprivileged port other than CAC's own broker port. CAC posts from
 the Mac whose state root holds the endpoint record, so a loopback POST stays
-on that Mac. That rests on the state root never being copied to another Mac:
-the record does not bind a hardware identity. Over loopback nothing proves
+on that Mac. CAC's copy of a loopback callback also records a salted digest
+of the Mac's hardware UUID, and the POST is refused before any effect when a
+copied state root runs on another Mac. Over loopback nothing proves
 who is listening, so a local process holding the port while the receiver is
 down would get the bearer and the messages. Bind the receiver to
 `127.0.0.1`, keep it running, and give this callback its own bearer. No
