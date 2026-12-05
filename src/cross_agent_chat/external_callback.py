@@ -24,6 +24,8 @@ from cross_agent_chat.tailnet import LOCAL_BROKER_PORT
 
 CallbackOutcome = Literal["TRANSPORT_ACCEPTED", "PRE_EFFECT_REJECTED", "UNKNOWN_DELIVERY"]
 CALLBACK_TIMEOUT_SECONDS = 15.0
+NO_IDENTITY = "this Mac's hardware identity is unavailable; nothing was delivered"
+OTHER_MAC = "external callback was configured on another Mac; nothing was delivered"
 LOOPBACK_HOST = "127.0.0.1"
 
 
@@ -105,24 +107,27 @@ def callback_destination(url: str) -> tuple[str, str]:
 
 @cache
 def device_binding() -> str:
-    """A salted digest of this Mac's hardware UUID, kept only in the private state root.
+    """A domain-separated digest of this Mac's hardware UUID, kept in the private state root.
 
     A same-Mac callback records it when configured and is posted only while it
-    still matches, so a copied state root cannot post to another Mac's loopback.
+    still matches, so an accidentally copied state root cannot post to another
+    Mac's loopback. It is not a secret: anyone who can write the state root can
+    recompute it.
     """
     try:
         listing = subprocess.run(
             ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
             capture_output=True,
-            text=True,
             timeout=5,
             check=False,
-        ).stdout
+        ).stdout.decode("ascii", "replace")
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise ChatError("this Mac's hardware identity is unavailable") from error
+        raise ChatError(
+            "this Mac's hardware identity is unavailable; nothing was delivered"
+        ) from error
     found = re.search(r'"IOPlatformUUID" = "([0-9A-F-]{36})"', listing)
     if found is None:
-        raise ChatError("this Mac's hardware identity is unavailable")
+        raise ChatError(NO_IDENTITY)
     return hashlib.sha256(b"cross-agent-chat callback device v1\0" + found[1].encode()).hexdigest()
 
 
@@ -142,9 +147,13 @@ def read_callback(path: Path, *, stored: bool = False) -> CallbackConfig:
         raise ChatError("external callback configuration is invalid")
     if not isinstance(value["url"], str) or not isinstance(value["bearer"], str):
         raise ChatError("external callback configuration is invalid")
-    bound = "device" in value or loopback_port(value["url"]) is not None
-    if stored and bound and value.get("device") != device_binding():
-        raise ChatError("external callback was configured on another Mac; nothing was delivered")
+    if stored and ("device" in value or loopback_port(value["url"]) is not None):
+        if not isinstance(value.get("device"), str):
+            raise ChatError("configure this callback again on this Mac; nothing was delivered")
+        if value["device"] != device_binding():
+            raise ChatError(
+                "external callback was configured on another Mac; nothing was delivered"
+            )
     return CallbackConfig(value["url"], value["bearer"])
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -1894,14 +1895,27 @@ def test_same_mac_callback_is_bound_to_this_macs_hardware(
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **_kw: subprocess.CompletedProcess(args, 0, listing, ""),
+        lambda *args, **_kw: subprocess.CompletedProcess(args, 0, listing.encode(), b""),
     )
     external_callback.device_binding.cache_clear()
     try:
         digest = external_callback.device_binding()
     finally:
         external_callback.device_binding.cache_clear()
-    assert len(digest) == 64 and "00000000" not in digest
+    assert (
+        digest
+        == hashlib.sha256(
+            b"cross-agent-chat callback device v1\0" + b"00000000-0000-4000-8000-00000000000A"
+        ).hexdigest()
+    )
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **_kw: subprocess.CompletedProcess(args, 1, b"", b"")
+    )
+    try:
+        with pytest.raises(ChatError, match="nothing was delivered"):
+            external_callback.device_binding()
+    finally:
+        external_callback.device_binding.cache_clear()
     monkeypatch.setattr(external_callback, "device_binding", lambda: "a" * 64)
     root = tmp_path / "state"
     endpoint, _ = _enroll(root)
@@ -1913,7 +1927,7 @@ def test_same_mac_callback_is_bound_to_this_macs_hardware(
     assert (
         external_callback.read_callback(stored, stored=True).url == "http://127.0.0.1:9120/fixture"
     )
-    with pytest.raises(ChatError, match="nothing was delivered"):
+    with pytest.raises(ChatError, match="configure this callback again"):
         external_callback.read_callback(config, stored=True)  # loopback copy without a binding
     # The same state root, copied to another Mac:
     monkeypatch.setattr(external_callback, "device_binding", lambda: "b" * 64)
@@ -1923,4 +1937,8 @@ def test_same_mac_callback_is_bound_to_this_macs_hardware(
         external_callback.read_callback(stored)  # the owner's source format stays exact
     public = _callback(root, endpoint)  # a public receiver keeps working without a binding
     assert "device" not in json.loads((root / cast(str, public.callback_ref)).read_text())
-    assert external_callback.read_callback(root / cast(str, public.callback_ref), stored=True)
+    public_copy = root / cast(str, public.callback_ref)
+    assert external_callback.read_callback(public_copy, stored=True)
+    atomic_json(public_copy, {**json.loads(public_copy.read_text()), "device": "a" * 64})
+    with pytest.raises(ChatError, match="another Mac"):
+        external_callback.read_callback(public_copy, stored=True)
