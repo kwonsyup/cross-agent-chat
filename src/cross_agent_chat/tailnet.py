@@ -101,7 +101,9 @@ def parse_tailnet_identity(text: str) -> TailnetIdentity:
         if not isinstance(online, bool):
             raise ChatError("Tailscale status is invalid")
         address = _peer_tailnet_address(peer)
-        if not online or address is None:
+        # CAC runs only on macOS; a phone or tablet on the tailnet can never answer
+        # discovery and would otherwise leave every listing incomplete.
+        if not online or address is None or peer.get("OS") not in (None, "macOS"):
             continue
         node_id = _checked_node_id(peer.get("ID"))
         # A conflicting read can never silently overwrite the sole identity

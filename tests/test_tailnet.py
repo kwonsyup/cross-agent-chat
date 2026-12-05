@@ -94,6 +94,35 @@ def test_tailnet_discovery_returns_only_online_ipv4_nodes() -> None:
     assert sorted(set(identity.peers.values())) == ["100.64.0.11"]
 
 
+def test_tailnet_discovery_skips_peers_that_cannot_run_cac() -> None:
+    payload = json.dumps(
+        {
+            "Peer": {
+                "mac": {
+                    "ID": "nMac",
+                    "Online": True,
+                    "OS": "macOS",
+                    "TailscaleIPs": ["100.64.0.21"],
+                },
+                "phone": {
+                    "ID": "nPhone",
+                    "Online": True,
+                    "OS": "iOS",
+                    "TailscaleIPs": ["100.64.0.22"],
+                },
+                "box": {
+                    "ID": "nBox",
+                    "Online": True,
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.23"],
+                },
+            }
+        }
+    )
+
+    assert parse_tailnet_identity(payload).peers == {"nMac": "100.64.0.21"}
+
+
 def test_tailnet_identity_maps_stable_node_ids_to_current_addresses() -> None:
     payload = json.dumps(
         {
