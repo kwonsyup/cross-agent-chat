@@ -75,9 +75,6 @@ STAGED_RELEASE_MARKER_RE: Final = re.compile(
 TRANSACTION_RELEASE_MARKER_RE: Final = re.compile(
     r"cross-agent-chat-runtime-v1:transaction:(?P<transaction>[0-9a-f]{32})\n"
 )
-OWNED_TOML_RE: Final = re.compile(
-    rf"\n?{re.escape(OWNED_TOML_START)}.*?{re.escape(OWNED_TOML_END)}\n?", re.DOTALL
-)
 SUPPORTED_PROVIDERS: Final = ("claude", "codex", "devin", "agy")
 DEVIN_HOOK_EVENTS: Final = (
     "SessionStart",
@@ -446,7 +443,7 @@ def _json_object(path: Path) -> dict[str, object]:
 
 
 def _json_bytes(value: dict[str, object]) -> bytes:
-    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+    return (json.dumps(value, indent=2) + "\n").encode()
 
 
 def _atomic_write(path: Path, payload: bytes, mode: int = 0o600) -> None:
@@ -803,18 +800,6 @@ def _hook_group(
     return group
 
 
-def _native_helper_create_hook_group() -> dict[str, object]:
-    """Invoke the real app create operation only after internal bootstrap success."""
-
-    return native_helper_create_hook_group()
-
-
-def _native_helper_dispatch_hook_group() -> dict[str, object]:
-    """Invoke Desktop's original-thread operation after one dispatch claim."""
-
-    return native_helper_dispatch_hook_group()
-
-
 def _native_helper_startup_hook_group(executable: Path, device: str) -> dict[str, object]:
     """Request one helper bootstrap on an ordinary Desktop prompt."""
 
@@ -846,8 +831,8 @@ def _merge_native_helper_hooks(config: dict[str, object], executable: Path, devi
         (
             "PostToolUse",
             [
-                _native_helper_create_hook_group(),
-                _native_helper_dispatch_hook_group(),
+                native_helper_create_hook_group(),
+                native_helper_dispatch_hook_group(),
                 _hook_group(executable, "codex", device, "PostToolUse"),
             ],
         ),
@@ -1034,32 +1019,6 @@ def _restore_hooks_feature(text: str, snapshot: dict[str, object]) -> str:
         if not features:
             document.pop("features", None)
     return tomlkit.dumps(document)
-
-
-def _toml_table_path(line: str) -> tuple[str, ...] | None:
-    stripped = line.strip()
-    if not stripped.startswith("[") or stripped.startswith("[["):
-        return None
-    marker = "__cross_agent_chat_table_path__"
-    try:
-        parsed = tomllib.loads(f"{line.rstrip()}\n{marker} = true\n")
-    except tomllib.TOMLDecodeError:
-        return None
-
-    def find(value: object, path: tuple[str, ...]) -> tuple[str, ...] | None:
-        if not isinstance(value, dict):
-            return None
-        if value.get(marker) is True:
-            return path
-        for key, child in value.items():
-            if key == marker:
-                continue
-            found = find(child, (*path, key))
-            if found is not None:
-                return found
-        return None
-
-    return find(parsed, ())
 
 
 def _toml_string(value: str) -> str:
@@ -3079,8 +3038,8 @@ class Installer:
                     startup == [_native_helper_startup_hook_group(self.executable, self.device)]
                     and post
                     == [
-                        _native_helper_create_hook_group(),
-                        _native_helper_dispatch_hook_group(),
+                        native_helper_create_hook_group(),
+                        native_helper_dispatch_hook_group(),
                         _hook_group(self.executable, "codex", self.device, "PostToolUse"),
                     ]
                 ):
@@ -3543,9 +3502,6 @@ class Installer:
             return True
         shutil.rmtree(self.state)
         return False
-
-    def _other_profile_install_states(self) -> bool:
-        return bool(self._remaining_profile_metadata())
 
     def _provider_path_has_remaining_owner(
         self, provider_path: str, remaining: list[dict[str, object]]

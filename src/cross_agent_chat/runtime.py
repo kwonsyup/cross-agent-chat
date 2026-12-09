@@ -6208,7 +6208,7 @@ def native_bootstrap_context(root: Path, source: Route, event_name: str) -> dict
         not _native_desktop_route(root, source)
         or event_name not in {"SessionStart", "UserPromptSubmit"}
         or native_helper_tools(root, source) != ("native_bootstrap",)
-        or not _native_hook_ready(source, _native_create_hook_group())
+        or not _native_hook_ready(source, native_helper_create_hook_group())
     ):
         return {}
     return {
@@ -6373,14 +6373,6 @@ def _native_hook_hash(event_name: str, group: dict[str, object]) -> str:
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
-def _native_create_hook_group() -> dict[str, object]:
-    return native_helper_create_hook_group()
-
-
-def _native_dispatch_hook_group() -> dict[str, object]:
-    return native_helper_dispatch_hook_group()
-
-
 def _native_hook_ready(source: Route, expected: dict[str, object]) -> bool:
     """Require the exact enabled hook and the provider-written trust hash."""
 
@@ -6425,7 +6417,7 @@ def native_bootstrap(root: Path, source: Route) -> dict[str, object]:
     """Reserve one helper create and return only trusted-hook template arguments."""
 
     if "native_bootstrap" not in native_helper_tools(root, source) or not _native_hook_ready(
-        source, _native_create_hook_group()
+        source, native_helper_create_hook_group()
     ):
         raise ChatError("native helper bootstrap is unavailable")
     binding, nonce = NativeHelperStore(root).reserve(
@@ -6463,7 +6455,7 @@ def native_dispatch(root: Path, helper: Route, event_id: str) -> dict[str, objec
     """Claim one helper-originated native send to its bound original task."""
 
     identifier = valid_uuid(event_id, "event id")
-    if not _native_hook_ready(helper, _native_dispatch_hook_group()):
+    if not _native_hook_ready(helper, native_helper_dispatch_hook_group()):
         raise ChatError("native helper dispatch is unavailable")
     store = NativeHelperStore(root)
     original = store.original_for_helper(helper, Registry(root).routes())

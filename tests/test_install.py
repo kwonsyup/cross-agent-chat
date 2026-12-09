@@ -46,8 +46,6 @@ from cross_agent_chat.install import (
     _hook_group,
     _hook_timeout,
     _hook_trust_hash,
-    _native_helper_create_hook_group,
-    _native_helper_dispatch_hook_group,
     _owned_hook,
     _owned_hook_native_queue,
     _package_tree_digest,
@@ -59,7 +57,6 @@ from cross_agent_chat.install import (
 )
 from cross_agent_chat.native_helper import (
     native_helper_create_hook_group,
-    native_helper_dispatch_hook_group,
 )
 
 
@@ -179,7 +176,7 @@ def test_settings_error_from_setup_prints_cleanly(
 
 
 def test_native_helper_create_hook_reads_private_mcp_metadata() -> None:
-    hook = _native_helper_create_hook_group()
+    hook = native_helper_create_hook_group()
     hooks = cast(list[object], hook["hooks"])
     input_value = cast(dict[str, object], cast(dict[str, object], hooks[0])["input"])
 
@@ -189,22 +186,6 @@ def test_native_helper_create_hook_reads_private_mcp_metadata() -> None:
         "thinking": "${tool_response._meta.create_thread.thinking}",
         "title": "${tool_response._meta.create_thread.title}",
     }
-
-
-def test_setup_and_runtime_share_one_native_hook_recipe() -> None:
-    def canonical(value: object) -> str:
-        return json.dumps(value, sort_keys=True, separators=(",", ":"))
-
-    assert (
-        canonical(_native_helper_create_hook_group())
-        == canonical(runtime._native_create_hook_group())
-        == canonical(native_helper_create_hook_group())
-    )
-    assert (
-        canonical(_native_helper_dispatch_hook_group())
-        == canonical(runtime._native_dispatch_hook_group())
-        == canonical(native_helper_dispatch_hook_group())
-    )
 
 
 def _seed_durable_intents(installer: Installer) -> bytes:
@@ -277,29 +258,21 @@ def test_install_script_stages_before_runtime_transition() -> None:
     assert "your shell resolves" in script
 
 
-def test_published_install_references_match_package_version() -> None:
+def test_version_has_one_source_and_docs_do_not_pin_a_release() -> None:
     root = Path(__file__).resolve().parents[1]
-    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
-
-    assert isinstance(version, str)
-    assert f'__version__ = "{version}"' in (root / "src/cross_agent_chat/__init__.py").read_text()
-    changelog = (root / "CHANGELOG.md").read_text()
-    published = re.findall(r"^## (\d+\.\d+\.\d+) - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)[0]
-    if re.fullmatch(r"\d+\.\d+\.\d+rc\d+", version):
-        assert f"## {version} - Unreleased" in changelog
-    else:
-        assert version == published
-    install_script = (root / "install.sh").read_text()
-    assert f"git+https://github.com/kwonsyup/cross-agent-chat.git@v{published}" in install_script
-    readme = (root / "README.md").read_text()
-    install_url = (
-        f"https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v{published}/install.sh"
-    )
-    assert install_url in readme
-    assert f"released `v{published}` tag" in readme
+    from cross_agent_chat import __version__
     from cross_agent_chat.codex import _client_info
 
-    assert _client_info() == {"name": "cross-agent-chat", "version": version}
+    assert tomllib.loads((root / "pyproject.toml").read_text())["project"]["dynamic"] == ["version"]
+    changelog = (root / "CHANGELOG.md").read_text()
+    latest = re.findall(r"^## (\S+) - ", changelog, re.MULTILINE)[0]
+    assert latest == __version__
+    install_url = "https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh"
+    for document in ("README.md", "docs/guide.md", "install.sh"):
+        text = (root / document).read_text()
+        assert __version__ not in text
+    assert install_url in (root / "README.md").read_text()
+    assert _client_info() == {"name": "cross-agent-chat", "version": __version__}
 
 
 def test_staged_install_parser_accepts_explicit_device(tmp_path: Path) -> None:
@@ -1177,6 +1150,17 @@ def test_install_script_signal_handlers_terminate_after_cleanup() -> None:
     assert "trap 'exit 130' INT" in script
     assert "trap 'exit 143' TERM" in script
     assert "trap cleanup EXIT HUP INT TERM" not in script
+
+
+def test_setup_keeps_the_key_order_of_provider_files(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    claude_settings = home / ".claude" / "settings.json"
+    claude_settings.parent.mkdir(parents=True)
+    claude_settings.write_text(json.dumps({"zeta": 1, "alpha": 2, "hooks": {}}))
+
+    Installer(home=home, executable=Path("/opt/cross-agent-chat"), device="studio").setup()
+
+    assert list(json.loads(claude_settings.read_text()))[:2] == ["zeta", "alpha"]
 
 
 def test_setup_preserves_unrelated_provider_configuration(tmp_path: Path) -> None:

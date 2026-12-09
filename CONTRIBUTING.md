@@ -1,149 +1,74 @@
 # Contributing
 
-Cross Agent Chat is a macOS beta under active correctness work. The
-fastest useful contributions are contained bug reports, regression tests that
-reproduce a real failure, and focused fixes that preserve the effect and
-identity boundaries described below.
+Bug reports with a reproduction, regression tests for real failures, and
+focused fixes are the most useful contributions.
 
-## Development setup
+## Set up and check
 
-Requires macOS and Python ≥ 3.11.
-
-```bash
-python3.11 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev]'
-```
-
-## Contained checks
-
-```bash
-.venv/bin/python -m pytest          # full contained suite; excludes live tests
-.venv/bin/ruff check .
-.venv/bin/ruff format --check .
-.venv/bin/mypy --strict src tests
-sh -n install.sh
-.venv/bin/python -m build
-```
-
-These are the same checks CI runs on every push and pull request.
-
-### Manual release procedure
-
-After the release commit is merged and release approval is recorded, create the
-version tag and build the two published artifacts from that exact checkout:
-
-```bash
-VERSION=0.6.1
-git tag -a "v$VERSION" -m "Cross Agent Chat $VERSION"
-git push origin "v$VERSION"
-python -m build
-shasum -a 256 dist/*.whl dist/*.tar.gz > SHA256SUMS
-gh release create "v$VERSION" dist/*.whl dist/*.tar.gz SHA256SUMS \
-  --title "Cross Agent Chat $VERSION" --generate-notes
-```
-
-The release assets are the wheel, source archive, and `SHA256SUMS`. Verify the
-tag, artifact names, and checksums before publishing; this repository does not
-create releases automatically.
-
-## Contained vs. live testing
-
-The default suite is contained: `tests/conftest.py` redirects `HOME`,
-`CODEX_HOME`, socket roots, temporary files, and provider/service subprocess
-calls into fixture-owned paths, and fails any test that reaches for a real
-`claude`, `codex`, `launchctl`, `lsof`, or `tailscale` binary. It is a guard,
-not an OS sandbox — review any new child-process path you add.
-
-Tests marked `live` spawn real provider subprocesses and are excluded by
-default (`-m 'not live'` in `pyproject.toml`). Run them only on a supported
-Mac where you intend the provider interaction, e.g. after a provider upgrade:
-
-```bash
-.venv/bin/python -m pytest -m live
-```
-
-A dev checkout is not an installed product. Do not run `install.sh` or
-`cross-agent-chat setup` from a development environment unless you mean to
-modify that Mac's real provider configuration — they write to the selected
-provider roots and launchd (the installer additionally requires
-`CROSS_AGENT_CHAT_APPROVE=1`). `doctor` is safe to run anywhere; it is
-read-only and reports `needs setup` on an unconfigured host.
-
-## Where things live
-
-[docs/source-map.md](docs/source-map.md) maps each module to its
-responsibility, shows where identity and durable effects are decided, and
-lists the test file that covers each area. Read it before moving code between
-modules — several test fixtures monkeypatch module names.
-
-## Boundaries to preserve
-
-Reviews reject changes that weaken these, even to make a test pass:
-
-- No replay of accepted or uncertain work. `TRANSPORT_ACCEPTED` is custody,
-  `UNKNOWN_DELIVERY` means an effect may have happened; neither may be retried
-  by the product.
-- Exact-recipient selection. Ambiguous names, name selection against an
-  incomplete roster, a raw pre-upgrade handle, and a token whose session or
-  generation no longer re-attests all refuse before any effect. Endpoint tokens are self-contained;
-  there is no binding store to migrate.
-- Bound sender identity. Codex thread metadata, Claude process/profile checks,
-  and Devin's single-use trusted-hook capability — the model never nominates
-  its own sender identity.
-- Keep intent and receipt records body-free. Private local inbox files hold
-  unread bodies. Preserve atomic publication, deduplication, TTL pruning,
-  and generation checks when changing a hook or queue.
-- Private file modes and atomic writes for anything under the state, cache,
-  and runtime roots.
-- Foreign configuration preservation: setup and uninstall touch only owned
-  entries and restore recorded prior values.
-
-When a provider update lands, record the installed provider version and the
-native surfaces relied on, run the affected contained adapter contracts, then
-note the verified versions in the release notes (see
-[CHANGELOG.md](CHANGELOG.md)).
-
-### Qualifying a Codex update
-
-Check the actual server that owns the conversation. CAC verifies the route
-and probes the socket for the input methods it uses. Exercise the missing
-method fallback and the supported active-turn and idle handoffs on the
-actual candidate. The Desktop client and helper have separate admission checks.
-
-Generate the official experimental schema with each bound binary:
+Requires macOS and Python 3.11+.
 
 ```sh
-/path/to/baseline/codex app-server generate-json-schema --experimental --out /tmp/cac-baseline
-/path/to/candidate/codex app-server generate-json-schema --experimental --out /tmp/cac-candidate
+python3 -m venv .venv
+.venv/bin/pip install -e '.[dev]'
+
+.venv/bin/pytest                    # contained suite (CI runs the same checks)
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
+.venv/bin/mypy --strict src tests
 ```
 
-Compare `v1/Initialize{Params,Response}.json` and
-`v2/{ThreadRead,ThreadTurnsList,ThreadQueueAdd,TurnSteer}{Params,Response}.json`,
-including their referenced types. Check the fields consumed by
-`codex_daemon.py`: profile, original thread/cwd/originator, direct-input
-eligibility, active turn, expected turn, input and event identity, and exact
-acceptance receipts. A schema match alone does not qualify runtime behavior.
-Run `pytest -q tests/test_codex_daemon.py` and the affected transport tests.
+The default suite is contained: `tests/conftest.py` redirects `HOME`,
+provider roots, sockets and temporary files into fixture paths, and fails a
+test that reaches a real `claude`, `codex`, `launchctl`, `lsof` or `tailscale`
+binary. Tests marked `live` drive real providers and are skipped by default;
+run them with `pytest -m live` on a Mac where you intend that.
 
-Use a disposable ordinary TUI original on the candidate's existing daemon.
-Verify its route PID is that daemon and its originator is `codex-tui`, then
-exercise a useful request and independently checked answer while idle and a
-distinct request during an active turn. Preserve unknown events without
-replay. An embedded server needs its own matching owner. Use the provider's
-normal session settings when testing the daemon path. Unset inherited Native
-originator metadata when launching a terminal original from a Native tool.
+Do not run `install.sh` or `cross-agent-chat setup` from a checkout unless you
+mean to change that Mac's provider configuration. `doctor` is read-only.
 
-After transactional installation, repeat discovery, request, original use and
-answer on the shipped, newly loaded code. Record source, installed files,
-loaded process evidence and recipient use separately. Retained productive
-sessions keep their loaded code until their normal lifecycle permits adoption.
+[docs/source-map.md](docs/source-map.md) shows which module owns what.
+
+## Rules a change must keep
+
+- **No replay.** `TRANSPORT_ACCEPTED` and `UNKNOWN_DELIVERY` are never retried
+  by the product.
+- **Exact recipients.** Ambiguous names, names resolved against an incomplete
+  peer list, and stale handles are refused before anything is sent.
+- **Bound sender identity.** The sender is established by the provider
+  integration (Codex thread metadata, the Claude process, Devin's single-use
+  hook capability), never named by the model.
+- **Private, atomic state.** Files under the state, cache and runtime roots are
+  written atomically with owner-only modes. Intent and receipt records never
+  hold message bodies.
+- **Owned configuration only.** Setup and uninstall touch only their own
+  entries and restore recorded prior values.
+
+## Provider updates
+
+When a provider changes a surface CAC uses (hooks, MCP, Codex app-server
+methods, ACP), add or update the contained adapter test first, then note the
+verified provider version in [CHANGELOG.md](CHANGELOG.md).
+
+For Codex app-server changes, compare the generated schemas:
+
+```sh
+codex app-server generate-json-schema --experimental --out /tmp/codex-schema
+```
+
+and run `pytest tests/test_codex_daemon.py`.
+
+## Releasing
+
+1. Set `__version__` in `src/cross_agent_chat/__init__.py` and add a
+   `## X.Y.Z - YYYY-MM-DD` entry to `CHANGELOG.md`.
+2. Merge, then push the tag: `git tag -a vX.Y.Z -m "Cross Agent Chat X.Y.Z" && git push origin vX.Y.Z`.
+
+The release workflow builds the wheel and source archive and publishes them
+with `SHA256SUMS`. The installer picks up the new tag automatically.
 
 ## Reporting issues
 
-Include, redacted: `cross-agent-chat --version`, provider and harness, macOS
-version/architecture, receiving mode, expected vs. actual result,
-`doctor --json` output, and relevant event IDs with `chat_status` output. Do
-not attach credentials, session identifiers, message bodies, provider
-transcripts, or `~/.cache/cross-agent-chat/backups/` snapshots — they can
-contain secrets from your configuration files. For security issues use
-GitHub's private vulnerability reporting (see [SECURITY.md](SECURITY.md)).
+Include `cross-agent-chat --version`, the provider and its version, your macOS
+version, `doctor --json` output and the affected event IDs with
+`cross-agent-chat status` output. Do not attach credentials, message bodies,
+provider transcripts or anything from `~/.cache/cross-agent-chat/backups/`.
+Report security issues privately (see [SECURITY.md](SECURITY.md)).
