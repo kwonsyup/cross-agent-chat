@@ -597,7 +597,6 @@ def mcp(provider: str, device: str, state_root_value: str | None) -> None:
         stream=sys.stdin,
         emit=lambda payload: print(json.dumps(payload, separators=(",", ":")), flush=True),
         initialize_result=lambda: {
-            "protocolVersion": "2025-03-26",
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "cross-agent-chat", "version": __version__},
             "instructions": MCP_INSTRUCTIONS,
@@ -754,7 +753,6 @@ def external_mcp(root: Path, credential_path: Path) -> None:
         stream=sys.stdin,
         emit=lambda payload: print(json.dumps(payload, separators=(",", ":")), flush=True),
         initialize_result=lambda: {
-            "protocolVersion": "2025-03-26",
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "cross-agent-chat-external", "version": __version__},
             "instructions": MCP_INSTRUCTIONS + " This connection represents an owner-enrolled "
@@ -806,8 +804,8 @@ def parser() -> argparse.ArgumentParser:
     external_client = commands.add_parser("external-mcp", help="authenticated local external MCP")
     external_client.add_argument("--state-root")
     external_client.add_argument("--credential-file", type=Path, required=True)
-    setup = commands.add_parser("setup", help="install and verify native provider integrations")
-    setup.add_argument("--device")
+    setup = commands.add_parser("setup", help="integrate the installed providers on this Mac")
+    setup.add_argument("--device", help="name for this Mac in peer listings")
     setup.add_argument(
         "--provider",
         choices=_PROVIDER_NAMES,
@@ -831,40 +829,29 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="return this active Codex profile to natural Stop delivery",
     )
-    doctor = commands.add_parser("doctor", help="verify installed integrations")
-    doctor.add_argument("--device")
-    doctor.add_argument("--json", action="store_true")
-    uninstall = commands.add_parser("uninstall", help="remove only owned integrations")
-    uninstall.add_argument("--device")
-    peers_parser = commands.add_parser("peers", help="list exact available live sessions")
-    peers_parser.add_argument("--local-only", action="store_true")
-    peers_parser.add_argument("--json", action="store_true")
+    doctor = commands.add_parser("doctor", help="check setup and broker health (read-only)")
+    doctor.add_argument("--device", help="name for this Mac in peer listings")
+    doctor.add_argument("--json", action="store_true", help="print JSON")
+    uninstall = commands.add_parser(
+        "uninstall", help="remove what setup added and restore prior settings"
+    )
+    uninstall.add_argument("--device", help="name for this Mac in peer listings")
+    peers_parser = commands.add_parser("peers", help="list the sessions you can message")
+    peers_parser.add_argument("--local-only", action="store_true", help="skip other Macs")
+    peers_parser.add_argument("--json", action="store_true", help="print JSON")
     status_parser = commands.add_parser(
         "status",
-        help=(
-            "read the recorded custody and current receiving observation for one event "
-            "(it never sends, wakes, or acknowledges; a proven late transport "
-            "receipt records its confirmation as custody)"
-        ),
+        help="show what happened to one sent message (never sends)",
     )
     status_parser.add_argument("event_id")
     status_parser.add_argument(
         "--recipient",
-        help=(
-            "exact remote recipient handle that presented the recorded target; "
-            "asks that one node for its own read-only receiving observation"
-        ),
+        help="exact handle of a remote recipient, to ask that Mac what it observed",
     )
-    status_parser.add_argument("--json", action="store_true")
+    status_parser.add_argument("--json", action="store_true", help="print JSON")
     resolve_parser = commands.add_parser(
         "resolve",
-        help=(
-            "record that you accept one undecided event's uncertainty: an UNKNOWN_DELIVERY, "
-            "or a PENDING/REMOTE_AUTHORIZED intent left behind by an operation that never "
-            "finished. A young in-flight intent is refused so resolving it cannot open a "
-            "duplicate-delivery window. It does not contact, cancel, or confirm anything at "
-            "the recipient, and never makes re-sending that same task safe"
-        ),
+        help="accept that an undecided message's outcome is unknown (does not re-send)",
     )
     resolve_parser.add_argument("event_id")
     agy_acp = commands.add_parser(
@@ -974,6 +961,8 @@ def parser() -> argparse.ArgumentParser:
         )
         bridge.add_argument("--disable-iterm2-bridge", dest="iterm2_bridge", action="store_false")
         command_parser.set_defaults(iterm2_bridge=None)
+    # Underscore commands are provider hook and service entry points, not for people.
+    commands.metavar = "{" + ",".join(c for c in commands.choices if not c.startswith("_")) + "}"
     return root
 
 

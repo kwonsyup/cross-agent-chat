@@ -1,4 +1,4 @@
-"""JSON-RPC 2025-03-26 contract tests for the stdio MCP surface."""
+"""JSON-RPC and MCP lifecycle tests for the stdio MCP server."""
 
 from __future__ import annotations
 
@@ -318,12 +318,22 @@ def test_malformed_initialize_params_are_rejected_and_do_not_open_operation(
     assert _error(responses[1])["code"] == -32600
 
 
-@pytest.mark.parametrize("version", ["2024-11-05", "2025-06-18", "1.0.0"])
-def test_other_declared_versions_are_answered_with_the_supported_revision(
+@pytest.mark.parametrize(
+    ("version", "answered"),
+    [
+        ("2024-11-05", "2024-11-05"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-11-25", "2025-11-25"),
+        ("1.0.0", "2025-11-25"),
+        ("2099-01-01", "2025-11-25"),
+    ],
+)
+def test_a_supported_client_version_is_echoed_and_any_other_gets_the_newest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     version: str,
+    answered: str,
 ) -> None:
     monkeypatch.delenv("CROSS_AGENT_CHAT_PRESENCE", raising=False)
     monkeypatch.setattr(
@@ -340,7 +350,7 @@ def test_other_declared_versions_are_answered_with_the_supported_revision(
     mcp("claude", "studio", str(tmp_path / "state"))
 
     responses = _responses(capsys)
-    assert _result(responses[0])["protocolVersion"] == "2025-03-26"
+    assert _result(responses[0])["protocolVersion"] == answered
     # An older provider client that completes the handshake still operates.
     assert "tools" in _result(responses[1])
 

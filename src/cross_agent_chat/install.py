@@ -945,6 +945,32 @@ def _agy_hook_group(executable: Path, device: str) -> dict[str, object]:
     return group
 
 
+def _is_owned_agy_hook_group(group: object) -> bool:
+    """True when every handler runs some cross-agent-chat `_agy-*` command."""
+    if not isinstance(group, dict) or set(group) != set(AGY_HOOK_OPERATIONS):
+        return False
+    for event, entries in group.items():
+        if event == "PostToolUse":
+            if not (isinstance(entries, list) and len(entries) == 1):
+                return False
+            entries = entries[0].get("hooks") if isinstance(entries[0], dict) else None
+        if not isinstance(entries, list) or not entries:
+            return False
+        for handler in entries:
+            command = handler.get("command") if isinstance(handler, dict) else None
+            try:
+                argv = shlex.split(command) if isinstance(command, str) else []
+            except ValueError:
+                return False
+            if (
+                len(argv) < 2
+                or Path(argv[0]).name != SERVER_NAME
+                or not argv[1].startswith("_agy-")
+            ):
+                return False
+    return True
+
+
 def _remove_server(value: dict[str, object]) -> None:
     servers = value.get("mcpServers")
     if isinstance(servers, dict):
@@ -3812,7 +3838,9 @@ class Installer:
             ):
 
                 def remove_agy_hooks(value: dict[str, object]) -> None:
-                    if value.get(SERVER_NAME) == _agy_hook_group(self.executable, self.device):
+                    # Match by shape, not by this executable's path: uninstall may run
+                    # from a different entrypoint than the one the hooks name.
+                    if _is_owned_agy_hook_group(value.get(SERVER_NAME)):
                         del value[SERVER_NAME]
 
                 self._update_json_for_uninstall(

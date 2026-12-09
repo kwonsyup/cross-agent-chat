@@ -1,4 +1,4 @@
-"""Bounded stdio MCP surface implementing the 2025-03-26 JSON-RPC contract."""
+"""Bounded stdio MCP server: initialize, ping, and the caller's tools/list and tools/call."""
 
 from __future__ import annotations
 
@@ -14,6 +14,10 @@ TARGET_FIELDS = ("to", "recipient", "destination")
 REPLY_HINTS = ("wait_for_reply", "request_reply")
 
 MAX_FRAME_BYTES: Final = 65536
+
+# Newest first. The tools-only surface is the same in each; an unknown client
+# version gets the newest, as the MCP lifecycle specifies.
+PROTOCOL_VERSIONS: Final = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 PARSE_ERROR: Final = -32700
 INVALID_REQUEST: Final = -32600
@@ -179,7 +183,14 @@ class _Session:
             if params_error is not None:
                 return _error(identifier, INVALID_PARAMS, params_error)
             self._phase = _Phase.AWAIT_INITIALIZED
-            return _success(identifier, self._initialize_result())
+            requested = params["protocolVersion"]
+            result = {
+                **self._initialize_result(),
+                "protocolVersion": requested
+                if requested in PROTOCOL_VERSIONS
+                else PROTOCOL_VERSIONS[0],
+            }
+            return _success(identifier, result)
         if method == "ping":
             return _success(identifier, {})
         if self._phase is not _Phase.OPERATIONAL:

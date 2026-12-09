@@ -1529,7 +1529,6 @@ class IntentStore:
             self.path,
             [item.to_dict() for item in rows if item.event_id not in moved],
         )
-        DeliveryReceiptStore(self.root).prune(RECEIPT_RETENTION_SECONDS)
 
     def _archive_index(self, written: dict[str, dict[str, Intent]]) -> dict[str, str]:
         """Merge this pass's archived months into the durable id index.
@@ -1605,6 +1604,9 @@ class DeliveryReceiptStore:
                 "recorded_at": recorded_at or utc_now(),
             },
         )
+        # Receipts are written on the receiving Mac, so prune here rather than
+        # rely on that Mac's own sending history.
+        self.prune(RECEIPT_RETENTION_SECONDS)
 
     def _read(self, event_id: str) -> dict[str, Any] | None:
         path = self._path(event_id)

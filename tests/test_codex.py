@@ -1239,7 +1239,7 @@ def test_helper_native_queue_retains_body_only_after_unknown_queue_outcome(
         ("invalid_params", ChatError, 1),
         ("internal_error", UnknownDeliveryError, 1),
         ("bad_receipt", UnknownDeliveryError, 1),
-        ("malformed", UnknownDeliveryError, 1),
+        ("log_line_first", None, 1),
         ("oversized", UnknownDeliveryError, 1),
         ("queue_timeout", UnknownDeliveryError, 1),
     ],
@@ -1283,9 +1283,8 @@ with open(os.environ["TEST_TRACE"], "a", buffering=1) as log:
             if mode == "queue_timeout":
                 time.sleep(3)
                 continue
-            if mode == "malformed":
-                print("invalid JSON", flush=True)
-                continue
+            if mode == "log_line_first":
+                print("app-server: not a JSON-RPC frame", flush=True)
             if mode == "oversized":
                 print("x" * 8192, flush=True)
                 continue

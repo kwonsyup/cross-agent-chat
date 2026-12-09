@@ -188,7 +188,10 @@ def queue_native_input(
         while time.monotonic() < deadline:
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
-                value = json.loads(line)
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue  # a log line is not a response
                 if isinstance(value, dict) and value.get("id") == identifier:
                     return cast(dict[str, object], value)
             events = selector.select(max(0.0, deadline - time.monotonic()))
@@ -308,7 +311,10 @@ def native_thread_titles(
         while time.monotonic() < deadline:
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
-                value = json.loads(line)
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue  # a log line is not a response
                 if isinstance(value, dict) and value.get("id") == identifier:
                     return cast(dict[str, object], value)
             if selector.select(max(0.0, deadline - time.monotonic())):

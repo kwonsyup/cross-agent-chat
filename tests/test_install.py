@@ -1140,6 +1140,79 @@ def test_install_script_falls_back_from_runtime_internal_entrypoint(tmp_path: Pa
     )
 
 
+def _captured_stable_entrypoint(tmp_path: Path, home: Path, path_dir: Path) -> str:
+    fake_bin = tmp_path / "fake-bin"
+    fake_cross_agent = tmp_path / "fake-cross-agent"
+    fake_bin.mkdir()
+    fake_cross_agent.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then exit 0; fi\n'
+        'printf "%s" "$5" > "$HOME/stable-captured"\n'
+        'printf "cross-agent-chat-runtime-v1:committed\\n" > "$3/.cross-agent-chat-release"\n'
+        "exit 0\n"
+    )
+    fake_cross_agent.chmod(0o700)
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = venv ]; then\n'
+        '  stage="$4"\n'
+        '  mkdir -p "$stage/bin"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$stage/bin/python"\n'
+        '  cp "$FAKE_CROSS_AGENT" "$stage/bin/cross-agent-chat"\n'
+        '  chmod +x "$stage/bin/python" "$stage/bin/cross-agent-chat"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    fake_uv.chmod(0o755)
+    completed = subprocess.run(
+        ["sh", str(Path(__file__).resolve().parents[1] / "install.sh")],
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:{path_dir}:/usr/bin:/bin",
+            "FAKE_CROSS_AGENT": str(fake_cross_agent),
+            "CROSS_AGENT_CHAT_SOURCE": "candidate-wheel",
+            "CROSS_AGENT_CHAT_APPROVE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return (home / "stable-captured").read_text()
+
+
+def test_install_script_never_adopts_a_foreign_entrypoint(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    dev_bin = home / "src/cac/.venv/bin"
+    dev_bin.mkdir(parents=True)
+    (dev_bin / "cross-agent-chat").write_text("#!/bin/sh\nexit 0\n")
+    (dev_bin / "cross-agent-chat").chmod(0o755)
+
+    stable = _captured_stable_entrypoint(tmp_path, home, dev_bin)
+
+    assert stable == str(home.resolve() / ".local/bin/cross-agent-chat")
+    assert (dev_bin / "cross-agent-chat").read_text() == "#!/bin/sh\nexit 0\n"
+
+
+def test_install_script_reuses_an_entrypoint_an_earlier_install_created(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    runtime_bin = home / ".local/share/cross-agent-chat-runtime/current/bin"
+    runtime_bin.mkdir(parents=True)
+    (runtime_bin / "cross-agent-chat").write_text("#!/bin/sh\nexit 0\n")
+    (runtime_bin / "cross-agent-chat").chmod(0o755)
+    custom_bin = home / "bin"
+    custom_bin.mkdir()
+    (custom_bin / "cross-agent-chat").symlink_to(runtime_bin / "cross-agent-chat")
+
+    stable = _captured_stable_entrypoint(tmp_path, home, custom_bin)
+
+    assert stable == str(home.resolve() / "bin/cross-agent-chat")
+
+
 def test_install_script_signal_handlers_terminate_after_cleanup() -> None:
     script = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
 

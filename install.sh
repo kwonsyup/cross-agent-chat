@@ -175,14 +175,19 @@ else
     "$staged_runtime/bin/python" -m pip install "$@"
 fi
 
+# Reuse an entrypoint only if an earlier install created it (a symlink into
+# the runtime); never replace someone else's cross-agent-chat, such as a dev venv.
 stable_entrypoint=$home_root/.local/bin/cross-agent-chat
 previous_executable=$(command -v cross-agent-chat 2>/dev/null || true)
-if [ -n "$previous_executable" ]; then
-    previous_parent=$(cd "$(dirname "$previous_executable")" 2>/dev/null && pwd -P || true)
-    previous_canonical=$previous_parent/cross-agent-chat
-    case "$previous_canonical" in
-        "$product_root"/*) ;;
-        "$home_root"/*) stable_entrypoint=$previous_canonical ;;
+if [ -n "$previous_executable" ] && [ -L "$previous_executable" ]; then
+    case "$(readlink "$previous_executable")" in
+        */.local/share/cross-agent-chat-runtime/*)
+            previous_parent=$(cd "$(dirname "$previous_executable")" 2>/dev/null && pwd -P || true)
+            case "$previous_parent" in
+                "$product_root"/*) ;;
+                "$home_root"/*) stable_entrypoint=$previous_parent/cross-agent-chat ;;
+            esac
+            ;;
     esac
 fi
 
