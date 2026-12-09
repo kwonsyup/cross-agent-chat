@@ -504,14 +504,6 @@ def _pretool_resolution(
     return None, authoritative_tool_input(recipient, message, summary)
 
 
-def _pretool_denial(expected: dict[str, object], payload: object) -> ClaudeUnknownPhase | None:
-    return _pretool_resolution(expected, payload)[0]
-
-
-def pretool_decision(expected: dict[str, object], payload: object) -> bool:
-    return _pretool_denial(expected, payload) is None
-
-
 def _read_gate_expectation(path: Path) -> str:
     """Read the gate expectation through an fstat-validated descriptor.
 
@@ -616,30 +608,7 @@ def run_pretool_gate(expected_path: str) -> bool:
     return allowed
 
 
-def _tool_records(text: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    uses: list[dict[str, object]] = []
-    results: list[dict[str, object]] = []
-    for line in text.splitlines():
-        if not line:
-            continue
-        record = json.loads(line)
-        message = record.get("message") if isinstance(record, dict) else None
-        blocks = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(blocks, list):
-            continue
-        for block in blocks:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                uses.append(cast(dict[str, object], block))
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                results.append(cast(dict[str, object], block))
-    return uses, results
-
-
-# The provider's decided SendMessage refusal carries `success`, `message` and
-# optionally `display`, the refusal text rendered for a UI surface. `display`
-# is the only extra key measured on a refusal in Claude Code 2.1.278 (the
-# plain-text `to` path emits {success, message, display}); none of the three
-# can mark an effect -- the only effect marker in this protocol is `msg_id`.
+# A decided SendMessage refusal carries only these keys; only `msg_id` marks an effect.
 REFUSAL_RESULT_KEYS: Final = frozenset({"success", "message", "display"})
 
 

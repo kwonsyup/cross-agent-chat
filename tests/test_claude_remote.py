@@ -29,9 +29,8 @@ from cross_agent_chat.claude_runtime import (
     ClaudeUnknownPhase,
     _listing_target_refs,
     _parse_targeted_claude_agents,
-    _pretool_denial,
     _pretool_resolution,
-    _tool_records,
+    _stream_tool_records,
     authoritative_tool_input,
     claude_binary,
     courier_environment,
@@ -39,7 +38,6 @@ from cross_agent_chat.claude_runtime import (
     gate_consumed,
     parse_claude_agents,
     parse_sendmessage_receipt,
-    pretool_decision,
     run_pretool_gate,
     sendmessage,
 )
@@ -473,7 +471,7 @@ def test_pretool_gate_binds_recipient_and_full_message() -> None:
     phase, arguments = _pretool_resolution(expected, payload)
     assert phase is None
     assert arguments == authoritative_tool_input(recipient, message, SEND_SUMMARY)
-    assert pretool_decision(expected, payload)
+    assert _pretool_resolution(expected, payload)[0] is None
 
     # The delivered arguments do not depend on what the model proposed.
     payload["tool_input"] = {"to": "Other work [XYZ789]", "message": "forged"}
@@ -482,10 +480,10 @@ def test_pretool_gate_binds_recipient_and_full_message() -> None:
     assert again == arguments
 
     # A malformed expected contract still denies deterministically.
-    assert not pretool_decision({"recipient": recipient, "message": message}, payload)
-    assert not pretool_decision(
+    assert _pretool_resolution({"recipient": recipient, "message": message}, payload)[0]
+    assert _pretool_resolution(
         {"recipient": "API work", "message": message, "summary": SEND_SUMMARY}, payload
-    )
+    )[0]
 
 
 @pytest.mark.parametrize(
@@ -538,7 +536,7 @@ def test_pretool_gate_accepts_bounded_one_line_summary_variants(summary: str) ->
 def test_pretool_gate_denies_invalid_expected_summary(summary: object) -> None:
     expected = _expected_gate("API work [ABC123]", "one exact body", summary)  # type: ignore[arg-type]
 
-    assert _pretool_denial(expected, _gate_payload()) == "sendmessage_payload_mismatch"
+    assert _pretool_resolution(expected, _gate_payload())[0] == "sendmessage_payload_mismatch"
 
 
 # Used to deny malformed model-transcribed fields; the gate now replaces every
@@ -682,7 +680,7 @@ def test_pretool_gate_denies_malformed_expected_target_ref(
 ) -> None:
     expected = _expected_gate(recipient, "one exact body", SEND_SUMMARY)  # type: ignore[arg-type]
 
-    assert _pretool_denial(expected, _gate_payload()) == "sendmessage_payload_mismatch"
+    assert _pretool_resolution(expected, _gate_payload())[0] == "sendmessage_payload_mismatch"
 
 
 def test_pretool_gate_denies_replay_after_consumption(
@@ -2135,7 +2133,7 @@ def test_live_gate_substitutes_the_target_the_courier_never_saw(tmp_path: Path) 
     assert absent in str(refused.value)
 
     assert streams, "the courier subprocess never ran"
-    uses, results = _tool_records(streams[0])
+    uses, results, _terminal = _stream_tool_records(streams[0])
     assert len(uses) == 1, "the courier did not make exactly one SendMessage call"
     proposal = uses[0]["input"]
     assert isinstance(proposal, dict)

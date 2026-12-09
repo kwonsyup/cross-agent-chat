@@ -52,8 +52,6 @@ DevinHookName = Literal[
     "SessionStart",
     "SessionEnd",
 ]
-StopDecision = Literal["block"]
-
 # Hook envelopes include provider metadata and JSON escaping around the core
 # message. Keep this frame bound separate from the smaller CAC body limit.
 DEVIN_HOOK_INPUT_MAX_BYTES: Final = 64 * 1024
@@ -925,29 +923,6 @@ def build_stop_callback_payload(event_id: str, source_text: str) -> dict[str, st
     if len(encoded) > _callback_byte_budget(identifier):
         raise ChatError("Devin Stop callback exceeds the bounded limit")
     return payload
-
-
-def inject_stop_callback_once(
-    hook: DevinHookEvent,
-    *,
-    event_id: str,
-    source_text: str,
-    consume: Callable[[dict[str, str]], None],
-) -> bool:
-    """Call the injected consumer once for an eligible natural Stop.
-
-    ``stop_hook_active`` is Devin's loop guard.  An active hook receives no
-    callback and returns ``False``.  The consumer owns its external effect;
-    this helper makes no retry and keeps no durable ledger.
-    """
-
-    if hook.hook_event_name != "Stop":
-        raise ChatError("Devin callback requires a Stop hook event")
-    if hook.stop_hook_active is not False:
-        return False
-    payload = build_stop_callback_payload(event_id, source_text)
-    consume(payload)
-    return True
 
 
 def build_user_prompt_callback_payload(source_text: str) -> dict[str, object]:

@@ -49,7 +49,6 @@ from cross_agent_chat.runtime import (
 from cross_agent_chat.tailnet import (
     TailnetIdentity,
     local_tailnet_address,
-    parse_ifconfig_tailnet_address,
     parse_known_tailnet_address,
     parse_local_tailnet_address,
     parse_tailnet_identity,
@@ -1116,25 +1115,10 @@ def test_known_tailnet_address_survives_stopped_backend() -> None:
     assert parse_known_tailnet_address(payload) == "100.64.0.13"
 
 
-def test_ifconfig_tailnet_address_requires_one_utun_ipv4() -> None:
-    payload = """en0: flags=8863<UP>
-    inet 100.64.0.99 netmask 0xffffff00
-utun4: flags=8051<UP>
-    inet 100.64.0.13 --> 100.64.0.13 netmask 0xffffffff
-"""
-
-    assert parse_ifconfig_tailnet_address(payload) == "100.64.0.13"
-    second_interface = payload + "utun5: flags=8051<UP>\n    inet 100.64.0.14\n"
-    assert parse_ifconfig_tailnet_address(second_interface) is None
-
-
 def test_unverified_cgnat_interface_never_becomes_a_tailnet_listener(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("cross_agent_chat.tailnet._status_output", lambda: None)
-    monkeypatch.setattr(
-        "cross_agent_chat.tailnet._ifconfig_tailnet_address", lambda: "100.90.10.11"
-    )
 
     assert local_tailnet_address() is None
 

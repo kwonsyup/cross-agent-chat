@@ -122,9 +122,7 @@ def device_binding() -> str:
             check=False,
         ).stdout.decode("ascii", "replace")
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise ChatError(
-            "this Mac's hardware identity is unavailable; nothing was delivered"
-        ) from error
+        raise ChatError(NO_IDENTITY) from error
     found = re.search(r'"IOPlatformUUID" = "([0-9A-F-]{36})"', listing)
     if found is None:
         raise ChatError(NO_IDENTITY)
@@ -151,9 +149,7 @@ def read_callback(path: Path, *, stored: bool = False) -> CallbackConfig:
         if not isinstance(value.get("device"), str):
             raise ChatError("configure this callback again on this Mac; nothing was delivered")
         if value["device"] != device_binding():
-            raise ChatError(
-                "external callback was configured on another Mac; nothing was delivered"
-            )
+            raise ChatError(OTHER_MAC)
     return CallbackConfig(value["url"], value["bearer"])
 
 

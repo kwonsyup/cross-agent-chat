@@ -45,7 +45,6 @@ from cross_agent_chat.runtime import (
     peers,
     receive_remote,
     send,
-    send_local,
     wrapped_message,
 )
 from cross_agent_chat.tailnet import TailnetIdentity
@@ -276,7 +275,6 @@ def test_non_token_values_are_not_parsed_as_tokens() -> None:
     assert parse_recipient_token("cac1.legacy") is None
 
 
-@pytest.mark.parametrize("sender", [send, send_local], ids=["send", "send_local"])
 @pytest.mark.parametrize(
     "recipient",
     [
@@ -288,7 +286,6 @@ def test_non_token_values_are_not_parsed_as_tokens() -> None:
 def test_malformed_recipient_refuses_before_intent_or_provider_without_settling_old_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    sender: Callable[[Path, Route, str, str], dict[str, object]],
     recipient: str,
 ) -> None:
     source, target = _source(tmp_path), _route(tmp_path)
@@ -310,7 +307,7 @@ def test_malformed_recipient_refuses_before_intent_or_provider_without_settling_
         monkeypatch.setattr(runtime, name, unexpected)
 
     with pytest.raises(ChatError) as refused:
-        sender(tmp_path, source, recipient, "new independent fixture request")
+        send(tmp_path, source, recipient, "new independent fixture request")
 
     assert type(refused.value) is ChatError
     assert str(refused.value) == (
@@ -324,15 +321,10 @@ def test_malformed_recipient_refuses_before_intent_or_provider_without_settling_
     ]
 
 
-@pytest.mark.parametrize(
-    ("sender", "scope"),
-    [(send, "local"), (send_local, "local"), (send, "remote")],
-    ids=["send-local", "send_local", "send-remote"],
-)
+@pytest.mark.parametrize("scope", ["local", "remote"])
 def test_sender_does_not_reclassify_downstream_unknown_after_valid_recipient_parse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    sender: Callable[[Path, Route, str, str], dict[str, object]],
     scope: Literal["local", "remote"],
 ) -> None:
     source, target = _source(tmp_path), _route(tmp_path)
@@ -359,7 +351,7 @@ def test_sender_does_not_reclassify_downstream_unknown_after_valid_recipient_par
 
     monkeypatch.setattr(runtime, f"_send_{scope}_token_target", downstream)
     with pytest.raises(UnknownDeliveryError) as refused:
-        sender(tmp_path, source, recipient, "independent fixture request")
+        send(tmp_path, source, recipient, "independent fixture request")
 
     assert selected == [expected]
     assert refused.value is unknown
@@ -839,15 +831,11 @@ def test_local_scope_token_cannot_send_to_a_remote_peer_and_vice_versa(
 
     with pytest.raises(ChatError, match=r"different state|unavailable or changed"):
         send(tmp_path, source, local_token(tmp_path, handle, generation), "hi")
-    with pytest.raises(ChatError, match="remote device"):
-        send_local(tmp_path, source, remote_token(OWNER_NODE, handle, generation), "hi")
 
 
-@pytest.mark.parametrize("sender", [send, send_local], ids=["send", "send_local"])
 def test_legacy_raw_handles_are_rejected_before_any_effect(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    sender: Callable[[Path, Route, str, str], dict[str, object]],
 ) -> None:
     source = _source(tmp_path)
     monkeypatch.setattr(
@@ -867,7 +855,7 @@ def test_legacy_raw_handles_are_rejected_before_any_effect(
     )
 
     with pytest.raises(ChatError, match="opaque tokens"):
-        sender(tmp_path, source, "ab" * 32, "hello")
+        send(tmp_path, source, "ab" * 32, "hello")
 
 
 def test_duplicate_local_aliases_are_ambiguous_and_cannot_shadow_a_remote_token(
@@ -911,11 +899,9 @@ def test_duplicate_local_aliases_are_ambiguous_and_cannot_shadow_a_remote_token(
 # --- Alias sends revalidate like token sends --------------------------------
 
 
-@pytest.mark.parametrize("sender", [send, send_local], ids=["send", "send_local"])
 def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    sender: Callable[[Path, Route, str, str], dict[str, object]],
 ) -> None:
     """Partial health cannot make a legitimate duplicate full alias unique."""
     first = _route(tmp_path, provider="devin")
@@ -958,20 +944,20 @@ def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
     assert complete["local_discovery"] == "complete"
     assert len(cast(list[dict[str, str]], complete["peers"])) == 2
     with pytest.raises(ChatError, match="ambiguous"):
-        sender(tmp_path, first, first.alias, "fixture only")
+        send(tmp_path, first, first.alias, "fixture only")
     missing.add(second.generation)
     partial = peers(tmp_path, include_remote=False, query=first.alias)
     assert partial["local_discovery"] == "incomplete"
     (healthy,) = cast(list[dict[str, str]], partial["peers"])
     assert _public_handle(healthy).handle == session_key("devin", first.session_id)
     with pytest.raises(ChatError, match="local peer discovery is incomplete"):
-        sender(tmp_path, first, first.alias, "fixture only")
+        send(tmp_path, first, first.alias, "fixture only")
     # Even the endpoint-extension path must not accept this partial alias.
     with pytest.raises(ChatError, match="local peer discovery is incomplete"):
         send(tmp_path, first, first.alias, "fixture only", include_external=True)
     assert selected == []
     probes.clear()
-    assert sender(tmp_path, first, healthy["handle"], "fixture only")["status"] == (
+    assert send(tmp_path, first, healthy["handle"], "fixture only")["status"] == (
         "DRY_RUN_SELECTION_ONLY"
     )
     assert probes == [first.generation]
@@ -984,13 +970,13 @@ def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
         tmp_path, session_key("devin", second.session_id), second.generation
     )
     with pytest.raises(ChatError, match="unavailable or changed"):
-        sender(tmp_path, first, missing_token, "fixture only")
+        send(tmp_path, first, missing_token, "fixture only")
     # A successor at the same session key never inherits the old generation.
     successor = replace(first, generation=str(uuid4()))
     Registry(tmp_path).upsert(successor)
     routes[successor.generation] = successor
     with pytest.raises(ChatError, match="unavailable or changed"):
-        sender(tmp_path, successor, healthy["handle"], "fixture only")
+        send(tmp_path, successor, healthy["handle"], "fixture only")
     assert selected == [session_key("devin", first.session_id)] * 2
     assert IntentStore(tmp_path).intents() == []
     filtered = peers(tmp_path, include_remote=False, query="absent label")
@@ -1217,8 +1203,6 @@ def test_local_discovery_external_failure_cannot_establish_unique_alias(
     monkeypatch.setattr(
         runtime, "_send_local_target", lambda *_args, **_kwargs: pytest.fail("selected an alias")
     )
-    with pytest.raises(ChatError, match="local peer discovery is incomplete"):
-        send_local(tmp_path, source, source.alias, "fixture only")
     with pytest.raises(ChatError, match="local peer discovery is incomplete"):
         send(tmp_path, source, source.alias, "fixture only", include_external=True)
 

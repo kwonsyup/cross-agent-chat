@@ -1719,22 +1719,3 @@ def authenticate_sender(
             fail("exact Codex sender is unavailable")
         return matches[0]
     fail("sender provider is invalid")
-
-
-def _query_matches(route: Route, query: str) -> bool:
-    if query.casefold() == route.alias.casefold():
-        return True
-    query_tokens = re.findall(r"[^\W_]+", query.casefold())
-    route_tokens = set(re.findall(r"[^\W_]+", route.alias.casefold()))
-    return bool(query_tokens) and all(token in route_tokens for token in query_tokens)
-
-
-def resolve_target(routes: list[Route], query: str) -> Route:
-    if not query.strip() or len(query) > 160:
-        fail("target query is invalid")
-    matches = [item for item in routes if _query_matches(item, query)]
-    if len(matches) != 1:
-        candidates = ", ".join(item.alias for item in matches)
-        suffix = f": {candidates}" if candidates else ""
-        fail(f"target is ambiguous or unavailable{suffix}")
-    return matches[0]

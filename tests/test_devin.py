@@ -36,7 +36,6 @@ from cross_agent_chat.devin import (
     build_pretool_callback,
     build_stop_callback_payload,
     capability_arguments_digest,
-    inject_stop_callback_once,
     parse_hook_input,
     parse_pretool_input,
 )
@@ -520,53 +519,6 @@ def test_stop_callback_budget_handles_json_escaping_at_valid_core_limit(characte
     assert payload["reason"].endswith(source)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     assert len(encoded) <= DEVIN_STOP_CALLBACK_MAX_BYTES
-
-
-def test_injected_consumer_is_called_once_and_active_stop_is_quiet() -> None:
-    event = parse_hook_input(_hook("Stop"))
-    consumed: list[dict[str, str]] = []
-    consumer: Callable[[dict[str, str]], None] = consumed.append
-
-    assert (
-        inject_stop_callback_once(
-            event, event_id=str(uuid4()), source_text="exact source", consume=consumer
-        )
-        is True
-    )
-    assert len(consumed) == 1
-
-    active = DevinHookEvent("Stop", event.session_id, event.prompt_id, True)
-    assert (
-        inject_stop_callback_once(
-            active, event_id=str(uuid4()), source_text="must not inject", consume=consumer
-        )
-        is False
-    )
-    assert len(consumed) == 1
-
-
-def test_injected_consumer_failure_is_not_retried() -> None:
-    event = parse_hook_input(_hook("Stop"))
-    calls = 0
-
-    def fail_once(_payload: dict[str, str]) -> None:
-        nonlocal calls
-        calls += 1
-        raise OSError("consumer unavailable")
-
-    with pytest.raises(OSError, match="consumer unavailable"):
-        inject_stop_callback_once(
-            event, event_id=str(uuid4()), source_text="one attempt", consume=fail_once
-        )
-    assert calls == 1
-
-
-def test_injected_consumer_rejects_non_stop_event() -> None:
-    event = parse_hook_input(_hook("SessionStart"))
-    with pytest.raises(ChatError, match="requires a Stop"):
-        inject_stop_callback_once(
-            event, event_id=str(uuid4()), source_text="source", consume=lambda _payload: None
-        )
 
 
 def test_devin_stop_hook_emits_one_bounded_callback_and_acknowledges_once(
@@ -1218,6 +1170,7 @@ def test_devin_originates_local_send_with_exact_source_alias(
         pid=target.pid,
     )
     monkeypatch.setattr(runtime, "_local_discovery", lambda _root: ([target_view], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
     monkeypatch.setattr(
         runtime,
         "request_socket",
@@ -1230,7 +1183,7 @@ def test_devin_originates_local_send_with_exact_source_alias(
         },
     )
 
-    result = runtime.send_local(root, source, target.alias, "bounded local fact")
+    result = runtime.send(root, source, target.alias, "bounded local fact")
 
     assert result["to"] == target.alias
     intent = IntentStore(root).intents()[0]

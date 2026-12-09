@@ -35,7 +35,6 @@ from cross_agent_chat.core import (
     atomic_json,
     authenticate_sender,
     bounded_message,
-    resolve_target,
     session_key,
 )
 from cross_agent_chat.recipient import (
@@ -64,14 +63,10 @@ from cross_agent_chat.runtime import (
     presence_is_enabled,
     request_socket,
     send,
-    send_local,
     sender_readiness,
     socket_path,
     unregister,
     wrapped_message,
-)
-from cross_agent_chat.runtime import (
-    resolve_target as resolve_live_target,
 )
 from cross_agent_chat.tailnet import TailnetIdentity
 
@@ -310,28 +305,12 @@ def test_authenticate_codex_sender_binds_thread_and_parent_pid(tmp_path: Path) -
         authenticate_sender([item], "codex", 1501, item.session_id)
 
 
-def test_target_resolution_rejects_ambiguity(tmp_path: Path) -> None:
-    first = route(tmp_path, project="api")
-    second = route(tmp_path, project="api", device="laptop")
-
-    with pytest.raises(ChatError, match="ambiguous"):
-        resolve_target([first, second], "api")
-
-
-def test_target_resolution_accepts_exact_alias(tmp_path: Path) -> None:
-    first = route(tmp_path, project="api")
-    second = route(tmp_path, project="web")
-
-    assert resolve_target([first, second], second.alias) == second
-
-
 def test_unicode_project_aliases_preserve_identity_without_ascii_filtering(tmp_path: Path) -> None:
     first = route(tmp_path, project="클루로")
     second = route(tmp_path, project="클루로\u0301")
 
     assert first.project != second.project
     assert first.alias != second.alias
-    assert resolve_target([first], "클루로") == first
 
 
 def test_target_handle_selects_one_duplicate_display_alias(tmp_path: Path) -> None:
@@ -358,9 +337,6 @@ def test_target_handle_selects_one_duplicate_display_alias(tmp_path: Path) -> No
 
     assert first.alias == second.alias
     assert first.public()["handle"] == first.session_key
-    assert resolve_live_target([first, second], second.session_key) == second
-    with pytest.raises(ChatError, match="ambiguous"):
-        resolve_live_target([first, second], first.alias)
 
 
 def test_transport_envelope_distinguishes_delivery_principal_from_original_source(
@@ -369,7 +345,6 @@ def test_transport_envelope_distinguishes_delivery_principal_from_original_sourc
     source = route(tmp_path, provider="claude", session_id=str(uuid4()))
     duplicate = route(tmp_path, provider="claude", session_id=str(uuid4()))
     source_handle = session_key(source.provider, source.session_id)
-    duplicate_handle = session_key(duplicate.provider, duplicate.session_id)
 
     assert source.alias == duplicate.alias
     body = wrapped_message(source.alias, source_handle, "reply when ready", str(uuid4()), "claude")
@@ -393,32 +368,6 @@ def test_transport_envelope_distinguishes_delivery_principal_from_original_sourc
             )
     with pytest.raises(ChatError, match="source handle is invalid"):
         wrapped_message(source.alias, "not-a-handle", "message", str(uuid4()), "claude")
-    assert (
-        resolve_live_target(
-            [
-                Target(
-                    source.alias,
-                    source.provider,
-                    source.device,
-                    source.project,
-                    source.generation,
-                    source_handle,
-                    False,
-                ),
-                Target(
-                    duplicate.alias,
-                    duplicate.provider,
-                    duplicate.device,
-                    duplicate.project,
-                    duplicate.generation,
-                    duplicate_handle,
-                    False,
-                ),
-            ],
-            source_handle,
-        ).session_key
-        == source_handle
-    )
 
 
 def test_local_delivery_wraps_reply_with_authenticated_sender_handle(
@@ -461,7 +410,7 @@ def test_local_delivery_wraps_reply_with_authenticated_sender_handle(
         }
 
     monkeypatch.setattr(runtime, "request_socket", accept)
-    send_local(
+    send(
         root,
         source,
         local_token(root, resolved.session_key, resolved.generation),
@@ -1459,21 +1408,6 @@ def test_duplicate_codex_aliases_are_ambiguous_after_complete_discovery(
 
     with pytest.raises(ChatError, match="ambiguous"):
         send(tmp_path / "state", source, aliases[0].alias, "hello")
-
-
-def test_unknown_opaque_handle_cannot_fall_back_to_fuzzy_target_matching() -> None:
-    target = Target(
-        alias="codex@studio:api:known",
-        provider="codex",
-        device="studio",
-        project="api",
-        generation=str(uuid4()),
-        session_key="b" * 64,
-        remote=False,
-    )
-
-    with pytest.raises(ChatError, match="target handle is unavailable"):
-        resolve_live_target([target], "a" * 64)
 
 
 def test_local_titles_use_the_registered_codex_profile(
@@ -3138,6 +3072,7 @@ def test_local_pre_effect_response_closes_intent_and_allows_fresh_send(
         pid=target.pid,
     )
     monkeypatch.setattr("cross_agent_chat.runtime._local_discovery", lambda _: ([resolved], True))
+    monkeypatch.setattr("cross_agent_chat.runtime._remote_discovery", lambda **_: ([], True))
 
     def reject(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
         return {
@@ -3151,7 +3086,7 @@ def test_local_pre_effect_response_closes_intent_and_allows_fresh_send(
     monkeypatch.setattr("cross_agent_chat.runtime.request_socket", reject)
 
     with pytest.raises(ChatError, match="target changed"):
-        send_local(root, source, target.alias, "hello")
+        send(root, source, target.alias, "hello")
 
     rejected = IntentStore(root).intents()[0]
     assert rejected.status == "PRE_EFFECT_REJECTED"

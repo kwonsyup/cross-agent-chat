@@ -438,7 +438,7 @@ def test_local_send_retries_busy_courier_until_the_held_delivery_finishes(
         def send() -> None:
             try:
                 results.append(
-                    runtime.send_local(
+                    runtime.send(
                         root,
                         source,
                         local_token(
@@ -498,7 +498,7 @@ def test_local_send_busy_until_the_deadline_fails_pre_effect(
         assert accept_entered.wait(10.0)
         monkeypatch.setattr(runtime, "OPERATION_TIMEOUT_SECONDS", 4.0)
         with pytest.raises(ChatError) as caught:
-            runtime.send_local(
+            runtime.send(
                 root,
                 source,
                 local_token(root, session_key(item.provider, item.session_id), item.generation),
@@ -547,7 +547,7 @@ def test_local_send_does_not_retry_a_decided_non_busy_rejection(
     try:
         _bootstrap(root, item)
         with pytest.raises(ChatError, match="Claude Code executable is unavailable"):
-            runtime.send_local(
+            runtime.send(
                 root,
                 source,
                 local_token(root, session_key(item.provider, item.session_id), item.generation),

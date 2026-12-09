@@ -4233,65 +4233,6 @@ def remote_targets(
     )[0]
 
 
-def all_targets(
-    root: Path,
-    *,
-    include_remote: bool = True,
-    include_delivery_mode: bool = False,
-    include_title: bool = False,
-) -> list[Target]:
-    if include_remote:
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            local = workers.submit(local_targets, root)
-            remote = workers.submit(
-                remote_targets,
-                root,
-                include_delivery_mode=include_delivery_mode,
-                include_title=include_title,
-                include_devin=True,
-            )
-            targets = [*local.result(), *remote.result()]
-    else:
-        targets = local_targets(root)
-    handles = [target.session_key for target in targets]
-    if len(set(handles)) != len(handles):
-        raise ChatError("peer discovery returned duplicate handles")
-    return sorted(targets, key=lambda target: (target.alias.casefold(), target.session_key))
-
-
-def _target_matches(target: Target, query: str) -> bool:
-    if target.alias.casefold() == query.casefold():
-        return True
-    wanted = re.findall(r"[^\W_]+", query.casefold())
-    available = set(re.findall(r"[^\W_]+", target.alias.casefold()))
-    return bool(wanted) and all(token in available for token in wanted)
-
-
-def resolve_target(targets: list[Target], query: str) -> Target:
-    if not query.strip() or len(query) > 160:
-        raise ChatError("target query is invalid")
-    handle_matches = [target for target in targets if target.session_key == query]
-    if len(handle_matches) == 1:
-        return handle_matches[0]
-    if len(handle_matches) > 1:
-        raise ChatError("target handle is unavailable")
-    if re.fullmatch(r"[0-9a-f]{64}", query):
-        raise ChatError("target handle is unavailable")
-    exact_matches = [target for target in targets if target.alias.casefold() == query.casefold()]
-    if len(exact_matches) == 1:
-        return exact_matches[0]
-    if len(exact_matches) > 1:
-        candidates = ", ".join(target.alias for target in exact_matches)
-        raise ChatError(f"target is ambiguous or unavailable: {candidates}")
-    matches = [target for target in targets if _target_matches(target, query)]
-    if len(matches) != 1:
-        candidates = ", ".join(target.alias for target in matches)
-        raise ChatError(
-            "target is ambiguous or unavailable" + (f": {candidates}" if candidates else "")
-        )
-    return matches[0]
-
-
 def _delivery_principal(target_provider: str) -> str:
     if target_provider == "claude":
         return "the installed Claude Code Cross Agent Chat helper"
@@ -5062,56 +5003,6 @@ def _bound_alias_send(
         event_id=event_id,
         source_lock_fd=source_lock_fd,
         parked_alias=parked,
-    )
-
-
-def send_local(
-    root: Path,
-    source: SourceIdentity,
-    target_query: str,
-    message: str,
-    *,
-    event_id: str | None = None,
-    source_lock_fd: int | None = None,
-) -> dict[str, object]:
-    deadline = time.monotonic() + OPERATION_TIMEOUT_SECONDS
-    token = _parse_send_recipient(target_query)
-    if token is not None:
-        if token.scope != "local":
-            raise ChatError("recipient token selects a remote device, not a local session")
-        return _send_local_token_target(
-            root,
-            source,
-            token,
-            message,
-            deadline=deadline,
-            **_source_lock_option(source_lock_fd),
-            **_event_option(event_id),
-        )
-    bound = _bound_alias_send(
-        root,
-        source,
-        target_query,
-        message,
-        deadline=deadline,
-        event_id=event_id,
-        source_lock_fd=source_lock_fd,
-    )
-    if bound is not None:
-        return bound
-    if re.fullmatch(r"[0-9a-f]{64}", target_query) is not None:
-        raise ChatError(
-            "recipient handles are now opaque tokens; call chat_peers and send to the fresh handle"
-        )
-    target = resolve_target(_local_endpoint_targets(root), target_query)
-    return _send_local_target(
-        root,
-        source,
-        target,
-        message,
-        deadline=deadline,
-        **_source_lock_option(source_lock_fd),
-        **_event_option(event_id),
     )
 
 

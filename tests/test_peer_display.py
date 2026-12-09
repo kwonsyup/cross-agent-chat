@@ -211,10 +211,6 @@ def test_identical_devin_aliases_stay_unselectable_and_tokens_stay_pinned(
     source = routes[0]
     target = routes[1]
 
-    targets = runtime.local_targets(root)
-    with pytest.raises(ChatError, match="ambiguous"):
-        runtime.resolve_target(targets, target.alias)
-
     token = parse_recipient_token(
         local_token(root, session_key("devin", target.session_id), target.generation)
     )
