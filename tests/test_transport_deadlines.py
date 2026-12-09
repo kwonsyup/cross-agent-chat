@@ -134,7 +134,7 @@ def _scheduling_gap_spy(
 
 def _socket_path(name: str) -> Path:
     """A courier socket path under the conftest's short /tmp socket root."""
-    return Path(os.environ["CROSS_AGENT_CHAT_TEST_SOCKET_ROOT"]) / name
+    return Path(os.environ["CROSS_AGENT_CHAT_SOCKET_DIR"]) / name
 
 
 def _unix_listener(path: Path) -> socket.socket:

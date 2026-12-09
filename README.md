@@ -88,7 +88,7 @@ session off the peer list, start it with `CROSS_AGENT_CHAT_PRESENCE=off`.
 | Claude Code | Right away, through Claude Code's cross-session messaging, or at the next turn. |
 | Codex CLI | Right away when its app-server supports queued input; otherwise when the current turn ends. |
 | Codex Desktop | Through a managed helper that hands the message to the original thread. |
-| Antigravity CLI | At the next prompt or tool call, or when the session goes idle. |
+| Antigravity CLI | At its next turn; a session that has just gone idle is asked to continue. |
 | Devin | At the next tool call, turn end or prompt; while idle when started through [Devin Desktop's ACP entry](docs/guide.md#devin-desktop). |
 
 Unread messages wait in a private local inbox and are delivered at the next

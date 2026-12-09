@@ -791,8 +791,12 @@ def presence_is_enabled() -> bool:
     raise ChatError(f"{PRESENCE_ENV_VAR} must be empty or 'off'")
 
 
+SOCKET_DIR_ENV_VAR: Final = "CROSS_AGENT_CHAT_SOCKET_DIR"
+
+
 def socket_path(root: Path, route: Route) -> Path:
-    directory = Path("/tmp") / f"cross-agent-chat-{os.getuid()}"
+    # Unix socket paths are short on macOS, so sockets live under /tmp, not the state root.
+    directory = Path(os.environ.get(SOCKET_DIR_ENV_VAR) or f"/tmp/cross-agent-chat-{os.getuid()}")
     ensure_private_dir(directory)
     identity = f"{root.resolve()}:{route.provider}:{route.session_id}:{route.generation}"
     digest = hashlib.sha256(identity.encode()).hexdigest()
