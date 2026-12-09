@@ -1,14 +1,4 @@
-"""Recipient selection contract: a token reaches only its attesting endpoint.
-
-Replaces the retired ``recipients.json`` binding cache tests. A public handle is
-now a self-contained versioned token pinning raw session key + route generation
-to a trusted Tailnet stable node ID (remote) or to the issuing state root
-(local). Discovery is observational only: nothing a listing or another caller
-does can retarget a minted selection, and there is no mutable selection cache
-to lose, corrupt, or evict. Sends that cannot re-attest the exact handle and
-generation at the selected endpoint refuse before any externally visible
-effect.
-"""
+"""Recipient selection: a token reaches only the endpoint that presents its exact handle."""
 
 from __future__ import annotations
 

@@ -181,20 +181,15 @@ def bounded_message(message: str) -> str:
     return message
 
 
-# A send is bounded by OPERATION_TIMEOUT_SECONDS, so a PENDING or
-# REMOTE_AUTHORIZED row older than this is probably an orphan: a live operation
-# would normally have marked it. Elapsed time is a heuristic, not proof -- a
-# suspended host can resume and record its result later, and that result then
-# replaces any owner disposition. Deadline room only ever permits an attempt to
-# begin; it cannot promise a definitive answer, so a receipt lost after possible
-# acceptance stays legitimately UNKNOWN_DELIVERY rather than a guessed outcome.
-# The margin covers clock skew and a slow write.
+# A send is bounded by OPERATION_TIMEOUT_SECONDS, so a PENDING or REMOTE_AUTHORIZED
+# row older than this (plus margin for clock skew and a slow write) is probably an
+# orphan. Age is a heuristic: a resumed host can still record a result, which then
+# replaces any owner disposition.
 ABANDONED_INTENT_SECONDS: Final = 600.0
 
-# Decided intent rows older than this leave the hot file for the dated archive.
-# The horizon is deliberately short: archived ids stay uniquely owned and
-# checkable forever, undecided rows never leave the hot file, and a late
-# outcome can still update an archived row in place.
+# Rows with a known result older than this move from the hot file to the dated
+# archive. Archived ids stay uniquely owned, unresolved rows never move, and a
+# late outcome can still update an archived row in place.
 INTENT_ARCHIVE_AGE_SECONDS: Final = 7.0 * 86400.0
 # Compaction piggybacks on intents-lock mutations, so it only ever runs under
 # the lock; the floors keep tiny stores from paying archive bookkeeping at all.
@@ -203,9 +198,9 @@ INTENT_COMPACTION_MIN_ARCHIVED: Final = 256
 _INTENT_TERMINAL_STATUSES: Final = frozenset(
     {"TRANSPORT_ACCEPTED", "PRE_EFFECT_REJECTED", "RESOLVED_BY_OWNER"}
 )
-# A receipt only matters while its event's custody is undecided; they are
-# pruned with intent compaction at this horizon, well past the intent archive
-# horizon, so a late reader can still find the transport's proof.
+# A receipt only matters while its event's result is unknown. Receipts are pruned
+# with intent compaction at this horizon, well past the archive horizon, so a late
+# reader can still find the transport's proof.
 RECEIPT_RETENTION_SECONDS: Final = 90.0 * 86400.0
 
 
@@ -626,9 +621,9 @@ class Registry:
         return routes
 
     def _write(self, routes: list[Route]) -> None:
-        # Each binding is itself the authoritative active/offline route. One
-        # rename changes generation and custody together. Older processes can
-        # continue reading their original, closed-schema route registries.
+        # Each binding is the authoritative active/offline route; a rename changes
+        # generation and binding together. Older processes keep reading their original
+        # closed-schema route registries.
         active = {r.logical_alias: r for r in routes if r.logical_alias is not None}
         for path in (self.root / "aliases").glob("*.json"):
             prior, was_active = self._binding(path)
@@ -665,9 +660,8 @@ class Registry:
     def _publish_owner_anchor(self, route: Route, anchor: dict[str, object] | None) -> None:
         """Write an image anchor inside the routes lock, before the route.
 
-        Keeping this in the same critical section as _write means another
-        session's compaction can never prune an anchor between its write and
-        the route's publication.
+        Sharing the critical section with _write keeps another session's compaction from
+        pruning the anchor between its write and the route's publication.
         """
         if anchor is None:
             return
@@ -676,7 +670,7 @@ class Registry:
 
     @staticmethod
     def _binding_data(route: Route, active: bool) -> dict[str, object]:
-        # Keep the legacy Route serialization consumable during upgrades.
+        # Keep the older Route serialization readable during upgrades.
         binding: dict[str, object] = {"route": route.to_dict(), "active": active}
         if route.client is not None:
             client = route.client
@@ -1084,8 +1078,7 @@ class IntentStore:
     def _archive_month_files(self) -> set[str]:
         """Months with a dated archive file on disk.
 
-        A missing archive directory means no archives; an unreadable one is
-        not proof of that, so it is a ChatError rather than an empty answer.
+        An unreadable archive directory raises ChatError rather than answering empty.
         """
         try:
             entries = list(self.archive.iterdir())
@@ -1102,12 +1095,9 @@ class IntentStore:
     def _archived_months(self) -> dict[str, str]:
         """The event-id -> archive month index.
 
-        A missing index means "no archives" only when no dated month file is
-        on disk; month files without their index are a damaged store -- an
-        index that had existed was lost, since compaction lands the index
-        before its first dated file -- so id-reuse and lookup checks fail
-        closed instead of reporting those events absent. Compaction rebuilds
-        the index by rescanning the dated files (``_archive_index``).
+        A missing index means "no archives" only when no dated month file exists. Month
+        files without an index mean the index was lost (compaction writes it first), so
+        lookups fail closed until compaction rebuilds it from the dated files.
         """
         path = self.archive / "ids.json"
         if not path.exists():
@@ -1219,20 +1209,16 @@ class IntentStore:
         valid_uuid(target_generation, "target generation")
         with state_lock(self.root, "intents"):
             existing = self.intents()
-            # An event id must stay uniquely owned for the archive horizon too:
-            # reusing an id already decided and moved out of the hot file would
-            # record a second delivery under one custody record. The index is
-            # consulted only for caller-chosen ids -- a fresh uuid4 cannot
-            # realistically collide.
+            # An event id stays uniquely owned through the archive horizon, so reusing an
+            # archived id would record a second delivery for one event. Only caller-chosen ids
+            # are checked; a fresh uuid4 cannot realistically collide.
             if any(item.event_id == identifier for item in existing) or (
                 event_id is not None and identifier in self._archived_months()
             ):
                 fail("event id is unavailable")
-            # The in-flight gate is per (source, target) pair: this sender must
-            # not start a second send while its own earlier event to this
-            # recipient is still undecided, but another session's unresolved
-            # intent is a different event and must not block this one -- the
-            # recipient courier already serializes provider effects.
+            # The in-flight gate is per (source, target): this sender cannot start a second
+            # send while its earlier event to this recipient is unresolved, but another
+            # session's event must not block it. The recipient courier serializes effects.
             unresolved = [
                 item
                 for item in existing
@@ -1348,12 +1334,12 @@ class IntentStore:
         }:
             fail("intent status is invalid")
         # A delivery outcome recorded after an owner disposition replaces it:
-        # RESOLVED_BY_OWNER labels an undecided record and is never a result.
+        # RESOLVED_BY_OWNER labels an unresolved row and is never a result.
         with state_lock(self.root, "intents"):
             existing = self.intents()
             if self._find_one(existing, event_id) is None:
-                # A late outcome can still arrive for a row already archived as
-                # decided; the archive file carries that update in place.
+                # A late outcome can still arrive for an archived row; the archive file is updated
+                # in place.
                 if self._mark_archived(event_id, status):
                     return
                 fail("intent is unavailable")
@@ -1376,19 +1362,18 @@ class IntentStore:
         return True
 
     def resolve_by_owner(self, event_id: str) -> IntentStatus:
-        """Record the owner's acceptance of one undecided event and return its prior status.
+        """Record the owner's acceptance of one unresolved event and return its prior status.
 
-        Eligibility and the write are one transition under the intents lock, so a
-        result recorded concurrently is refused as decided rather than overwritten.
+        Eligibility and the write happen under the intents lock, so a concurrently
+        recorded result is refused rather than overwritten.
         """
         valid_uuid(event_id, "event id")
         with state_lock(self.root, "intents"):
             existing = self.intents()
             current = self._find_one(existing, event_id)
             if current is None:
-                # Archived rows are decided by construction; a late outcome can
-                # still mark one UNKNOWN in place, so resolve handles every
-                # status an archive could honestly carry.
+                # Archived rows have known results, but a late outcome can still mark one UNKNOWN
+                # in place, so handle every status an archive can carry.
                 archived = self.archived(event_id)
                 if archived is None:
                     fail("intent is unavailable")
@@ -1403,17 +1388,16 @@ class IntentStore:
                 )
             if current.status == "RESOLVED_BY_OWNER":
                 return current.status
-            # TRANSPORT_ACCEPTED and PRE_EFFECT_REJECTED are decided; resolving one
-            # would launder a known result into an owner disposition.
+            # TRANSPORT_ACCEPTED and PRE_EFFECT_REJECTED are known results; resolving one
+            # would overwrite a known result with an owner disposition.
             if current.status not in {"UNKNOWN_DELIVERY", "PENDING", "REMOTE_AUTHORIZED"}:
                 fail(
                     f"event {event_id} is {current.status}, which is already decided; "
                     "nothing to resolve"
                 )
             if current.status in {"PENDING", "REMOTE_AUTHORIZED"}:
-                # A young row may still belong to a running send. Unblocking its
-                # target would let the owner start the same work again and have
-                # both arrive.
+                # A young row may still belong to a running send; unblocking its target would let
+                # the owner start the same work again and have both arrive.
                 age = intent_age_seconds(current.timestamp)
                 if age < ABANDONED_INTENT_SECONDS:
                     fail(
@@ -1448,13 +1432,9 @@ class IntentStore:
     def _maybe_compact(self, rows: list[Intent]) -> None:
         """Best-effort archival while the intents lock is held.
 
-        Compaction only ever runs after a decided transition has already
-        landed durably. It is housekeeping, so a failure is recorded as a
-        diagnostic instead of raised: a compaction error can never undo the
-        transition that triggered it. It never runs in a pre-send or in-flight
-        window (``begin_identity``, ``claim_remote_authorization``), where a
-        failed post-write step could orphan an undecided row no courier ever
-        saw.
+        Runs only after a result has landed durably, and a failure is recorded as a
+        diagnostic instead of raised, so it can never undo that transition. It never
+        runs before or during a send, where a failed step could orphan an unresolved row.
         """
         try:
             self._compact(rows)
@@ -1470,18 +1450,12 @@ class IntentStore:
                 )
 
     def _compact(self, rows: list[Intent]) -> None:
-        """Archive decided rows past the horizon; caller holds the lock.
+        """Archive rows with known results past the horizon; caller holds the lock.
 
-        The hot file is what every send and status call pays to parse; decided
-        rows older than INTENT_ARCHIVE_AGE_SECONDS move to dated
-        ``intents-archive/YYYY-MM.json`` files with an ``ids.json`` index so
-        every event id stays uniquely owned and checkable forever. Undecided
-        rows -- anything a late receipt or owner disposition could still
-        change -- never leave the hot file. Archives and their index land
-        before the hot file shrinks, so a crash mid-compaction can only
-        duplicate a row (active lookup wins), never lose one. A first pass
-        lands an empty index before its first dated file, so interruption
-        still reads as "no archives yet" instead of wedging every later read.
+        Old rows move to ``intents-archive/YYYY-MM.json`` with an ``ids.json`` index, so
+        every event id stays checkable while the hot file stays small. Unresolved rows
+        never move. Archives and index land before the hot file shrinks, so a crash can
+        only duplicate a row (active lookup wins), never lose one.
         """
         if len(rows) < INTENT_COMPACTION_MIN_ROWS:
             return
@@ -1502,11 +1476,9 @@ class IntentStore:
         ensure_private_dir(self.archive)
         index_path = self.archive / "ids.json"
         if not index_path.exists() and not self._archive_month_files():
-            # Land an empty index before the first dated file: a pass
-            # interrupted after its first month write then still reads as "no
-            # archives yet" -- every archived row is also still hot -- and
-            # dated files without ids.json can only mean a later index loss,
-            # which reads refuse and a later pass rescans to rebuild.
+            # Write an empty index before the first dated file, so an interrupted pass still
+            # reads as "no archives yet"; dated files without ids.json then always mean a
+            # lost index, which reads refuse and a later pass rebuilds.
             atomic_json(index_path, {"schema_version": SCHEMA_VERSION, "months": {}})
         written: dict[str, dict[str, Intent]] = {}
         for month, group in sorted(grouped.items()):
@@ -1533,12 +1505,9 @@ class IntentStore:
     def _archive_index(self, written: dict[str, dict[str, Intent]]) -> dict[str, str]:
         """Merge this pass's archived months into the durable id index.
 
-        The index only ever gains entries -- archived rows are immutable
-        custody and never leave their dated file -- so updating the months
-        just written keeps it exact without re-parsing every archive under
-        the lock. An index that cannot be parsed is rebuilt once from the
-        dated files this pass did not just write, and entries for month files
-        that no longer exist are dropped either way.
+        Archived rows never move, so updating only the months just written keeps the
+        index exact. An unparsable index is rebuilt from the other dated files, and
+        entries for missing month files are dropped.
         """
         present = self._archive_month_files()
         try:
@@ -1562,14 +1531,11 @@ class IntentStore:
 class DeliveryReceiptStore:
     """The transport's own durable proof of a provider-boundary acceptance.
 
-    A courier writes one small per-event file under ``delivered/`` before it
-    answers an accept request, so a caller that timed out or died after the
-    provider hand-off can still learn the decided result from this exact
-    receipt. A receipt binds the event id to the addressed target identities --
-    the courier's own (key, generation) and, for a native helper, the original
-    session the sender actually addressed. It is transport-custody evidence
-    only: it never claims provider or original-session consumption, and no
-    receipt is ever written for a send that was not accepted.
+    A courier writes one per-event file under ``delivered/`` before answering an
+    accept request, so a caller that timed out or died can still learn the result.
+    It binds the event id to the courier's (key, generation) and, for a native
+    helper, the original session addressed. It proves transport acceptance only,
+    never consumption, and is never written for a send that was not accepted.
     """
 
     _RECEIPT_KEYS: Final = frozenset({"schema_version", "event_id", "targets", "recorded_at"})
@@ -1670,7 +1636,7 @@ class DeliveryReceiptStore:
         return None
 
     def confirm(self, event_id: str, *, from_status: str) -> None:
-        """Annotate that an undecided intent was settled late by this receipt."""
+        """Annotate that an unresolved intent was settled late by this receipt."""
         receipt = self._read(event_id)
         if receipt is None or receipt.get("confirmed") is not None:
             return

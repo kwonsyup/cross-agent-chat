@@ -1,12 +1,4 @@
-"""One typed retry for the sender's read-only Claude identity inventory.
-
-``claude agents --json`` runs inside ``canonical_source_alias`` before any
-intent row or transport effect exists, so a typed subprocess timeout on that
-read-only inventory may be retried exactly once inside the original operation
-deadline. Every other failure -- exit status, spawn error, malformed roster,
-a missing or ambiguous exact session -- stays decided, an exhausted budget
-fails closed, and a superseded source generation aborts before effect.
-"""
+"""One retry for a timed-out read of the sender's Claude identity inventory, before any effect."""
 
 from __future__ import annotations
 

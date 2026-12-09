@@ -460,9 +460,8 @@ def test_one_observed_basis_grades_receiving_and_reply_identically() -> None:
         False,
         "next_turn",
     )
-    # A daemon-qualified mechanism plugs in only by reporting the pair: no
-    # version string appears anywhere in the basis, so Lane A's qualification
-    # needs no second codepath here.
+    # A daemon-qualified mechanism plugs in only by reporting the pair; no version
+    # string appears in the basis, so it needs no second code path.
     receiving = runtime.destination_receiving(
         _target(mode="codex_experimental_queue", mechanism="direct_queue")
     )

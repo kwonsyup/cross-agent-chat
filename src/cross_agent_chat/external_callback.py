@@ -47,11 +47,9 @@ class CallbackConfig:
 def loopback_port(url: str) -> int | None:
     """Port of a same-device receiver written exactly as http://127.0.0.1:PORT/path.
 
-    CAC posts a callback from the device whose state root holds the endpoint
-    record, so this address never leaves the Mac the endpoint was enrolled on.
-    Only the literal IPv4 loopback with an explicit unprivileged port and no
-    credentials or fragment qualifies, and never CAC's own broker port; every
-    other plain-HTTP, private or local destination is still refused.
+    Only literal IPv4 loopback with an explicit unprivileged port that is not CAC's
+    broker port, and no credentials or fragment, qualifies. The callback is posted
+    from the enrolling Mac, so the address never leaves it.
     """
     try:
         parts = urlsplit(url)
@@ -109,10 +107,8 @@ def callback_destination(url: str) -> tuple[str, str]:
 def device_binding() -> str:
     """A domain-separated digest of this Mac's hardware UUID, kept in the private state root.
 
-    A same-Mac callback records it when configured and is posted only while it
-    still matches, so an accidentally copied state root cannot post to another
-    Mac's loopback. It is not a secret: anyone who can write the state root can
-    recompute it.
+    A same-Mac callback posts only while it still matches, so a copied state root
+    cannot post to another Mac's loopback. It is not a secret.
     """
     try:
         listing = subprocess.run(
@@ -204,8 +200,8 @@ def _post_https(config: CallbackConfig, body: str) -> CallbackOutcome:
             },
         )
         response = connection.getresponse()
-        # No response body is necessary for custody, and no redirects/retries
-        # are followed. Any other response has no qualified no-run meaning.
+        # No response body is needed and no redirects or retries are followed. Any other
+        # response says nothing about whether the receiver ran.
         return "TRANSPORT_ACCEPTED" if 200 <= response.status < 300 else "UNKNOWN_DELIVERY"
     except (ChatError, OSError, ValueError, http.client.HTTPException):
         return "UNKNOWN_DELIVERY" if attempted else "PRE_EFFECT_REJECTED"

@@ -1,12 +1,4 @@
-"""Contained lifecycle regressions for the ACP-hosted Devin adapter.
-
-The adapter owns a real engine child: every exit path must drain accepted
-input, boundedly terminate, then kill and reap it, and no path may close the
-buffered engine stdin while the writer can still own its lock. The private
-attestation carries a freshness lease that is renewed from the current
-nonclosing membership and must expire when renewal can neither rewrite nor
-remove it.
-"""
+"""Lifecycle regressions for the ACP-hosted Devin adapter: bounded teardown and lease expiry."""
 
 from __future__ import annotations
 

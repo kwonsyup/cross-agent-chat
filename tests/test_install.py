@@ -265,7 +265,7 @@ def test_version_has_one_source_and_docs_do_not_pin_a_release() -> None:
 
     assert tomllib.loads((root / "pyproject.toml").read_text())["project"]["dynamic"] == ["version"]
     changelog = (root / "CHANGELOG.md").read_text()
-    latest = re.findall(r"^## (\S+) - ", changelog, re.MULTILINE)[0]
+    latest = re.findall(r"^## (\d+\.\d+\.\d+) - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)[0]
     assert latest == __version__
     install_url = "https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh"
     for document in ("README.md", "docs/guide.md", "install.sh"):

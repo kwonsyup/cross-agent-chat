@@ -379,10 +379,8 @@ def native_thread_consumer_kind(
 ) -> CodexConsumerKind:
     """Read the provider's native session metadata and classify its consumer.
 
-    ``originator`` and ``source`` are provider-owned session fields.  A
-    ``codex_exec``/``exec`` session is detached from an interactive consumer;
-    it must never be woken by the Stop hook.  Missing or unrecognized metadata
-    stays ``unknown`` so older providers retain their existing behavior.
+    A ``codex_exec``/``exec`` session has no interactive consumer and must never be
+    woken by the Stop hook. Missing or unrecognized metadata stays ``unknown``.
     """
     identifier = valid_uuid(thread_id, "Codex thread id")
     if time.monotonic() >= deadline:
@@ -478,7 +476,7 @@ def native_thread_consumer_kind(
 
 
 class CodexCourier:
-    """Destination queue with optional durable inbox custody for hook delivery."""
+    """Destination queue with an optional durable inbox for hook delivery."""
 
     def __init__(
         self,
@@ -509,25 +507,18 @@ class CodexCourier:
         # Each pending body is stored with its monotonic enqueue time so a
         # read-only inspect can report the oldest pending age without the body.
         self._pending: OrderedDict[str, tuple[str, float]] = OrderedDict()
-        # _unresolved holds the staged event ids whose helper notice RPC is
-        # still in flight, and _handed_off the subset whose body already left
-        # through a guarded native dispatch. A handoff observation must outlive
-        # the body's acknowledgement so a late definitive notice failure can
-        # never masquerade as a no-effect rejection; both sets live only while
-        # that one effect is unresolved and stay bounded by the queue capacity.
+        # _unresolved holds staged event ids whose helper notice RPC is in flight, and
+        # _handed_off those whose body already left through a guarded native dispatch,
+        # so a late notice failure is never read as a no-effect rejection.
         self._unresolved: set[str] = set()
         self._handed_off: set[str] = set()
-        # _retired records event ids this courier incarnation provably handed
-        # to the provider boundary (hook dequeue, provider queue acceptance, or
-        # owning-daemon input). It is what lets a read-only inspect say
-        # "handed off" only for work this courier itself completed; an id it
-        # never saw -- or one a same-generation restart or bound eviction
-        # forgot -- stays "unseen" instead of being misreported as delivered.
+        # _retired holds ids this courier incarnation handed to the provider boundary, so
+        # inspect says "handed off" only for its own work; an id it never saw or forgot
+        # (restart, eviction) stays "unseen".
         self._retired: OrderedDict[str, float] = OrderedDict()
         self._pre_effect_rejected: OrderedDict[str, float] = OrderedDict()
-        # The courier listener and the one delivery worker share this queue, so
-        # every read or mutation takes the short lock; the native-queue RPC in
-        # accept is deliberately outside it so queue controls never wait on a
+        # The listener and the delivery worker share this queue under a short lock; the
+        # native-queue RPC in accept stays outside it so queue controls never wait on a
         # provider call.
         self._lock = threading.Lock()
 
@@ -586,11 +577,9 @@ class CodexCourier:
             except ChatError as error:
                 handed_off = False
                 if newly_admitted:
-                    # Only a body that never left is safely retracted. If a
-                    # guarded dispatch claimed the body while this notice was
-                    # in flight, the message may already have been submitted to
-                    # the bound original thread, so a late definitive notice
-                    # failure is uncertain, not a no-effect rejection.
+                    # Only a body that never left is safely retracted. If a guarded dispatch claimed
+                    # it while this notice was in flight, it may already have reached the original
+                    # thread, so a late notice failure is uncertain, not a no-effect rejection.
                     with self._lock:
                         handed_off = identifier in self._handed_off
                         self._handed_off.discard(identifier)
@@ -605,9 +594,8 @@ class CodexCourier:
                     self._handed_off.discard(identifier)
                     self._unresolved.discard(identifier)
             if not self.native_helper:
-                # The provider queue accepted the body; this courier's custody
-                # ends as a completed handoff, so an inspect must not call the
-                # event unseen or pretend it is still queued here.
+                # The provider queue accepted the body, so inspect reports a completed handoff
+                # rather than unseen or still queued.
                 self.retire(identifier)
             return {
                 "schema_version": 1,
@@ -698,11 +686,8 @@ class CodexCourier:
     def inspect(self, event_id: str) -> dict[str, object]:
         """Body-free view of one event and the queue this courier holds.
 
-        "handed_off" means only that this courier incarnation passed the event
-        to the provider boundary (hook dequeue, provider queue, or owning
-        daemon) -- never that the original session consumed it. "unseen" means
-        this incarnation holds no record: it may never have accepted the event,
-        or a same-generation restart or bound eviction forgot it.
+        "handed_off" means this courier incarnation passed the event to the provider
+        boundary, never that the session consumed it. "unseen" means it has no record.
         """
 
         identifier = valid_uuid(event_id, "event id")
@@ -748,8 +733,8 @@ class CodexCourier:
     def reject_pending(self) -> tuple[list[str], list[str]]:
         """Drop only queued bodies never handed to a provider boundary.
 
-        The first list is a decided no-effect refusal.  The second list is
-        conservatively unknown when a native dispatch claim already exists.
+        The first list is a known no-effect refusal. The second list is unknown when a
+        native dispatch claim already exists.
         """
         if self.inbox is not None:
             ids = self.pending_ids()

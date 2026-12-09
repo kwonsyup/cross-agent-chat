@@ -273,7 +273,7 @@ def test_unchanged_fragment_expires_at_the_deadline(
 def test_oversized_frame_is_dropped_without_spinning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A frame too large to buffer stays undecided until the deadline, as before."""
+    """A frame too large to buffer stays incomplete until the deadline."""
     monkeypatch.setattr(broker, "PEEK_REQUEST_DEADLINE_SECONDS", 0.4)
     client, raw_server = socket.socketpair()
     server_side = _CountingSocket(raw_server)

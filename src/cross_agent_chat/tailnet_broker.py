@@ -207,9 +207,8 @@ def handle_broker_request(root: Path, raw: object, peer_address: str) -> dict[st
         "target_generation",
     }
     if operation == "inspect" and set(request) == inspect_fields:
-        # One read-only custody question from a permitted peer: it answers with
-        # closed body-free volatile state and can never authorize, enqueue,
-        # wake, acknowledge, or reorder anything.
+        # One read-only status question from a permitted peer: it answers with body-free
+        # volatile state and never authorizes, enqueues, wakes, acknowledges, or reorders.
         valid_tailnet_address(peer_address)
         inspect_values = cast(dict[str, object], request)
         if request.get("schema_version") != SCHEMA_VERSION or not all(
@@ -283,7 +282,7 @@ def _parse_peeked(buffered: bytes) -> dict[object, object] | None:
 
 
 def _ready_request(connection: socket.socket) -> dict[object, object] | None:
-    """A complete request already buffered, or None while anything is undecided."""
+    """A complete request already buffered, or None while it is still incomplete."""
     try:
         buffered = connection.recv(65536, socket.MSG_PEEK | socket.MSG_DONTWAIT)
     except OSError:
@@ -294,7 +293,7 @@ def _ready_request(connection: socket.socket) -> dict[object, object] | None:
 def _peeked_request(
     connection: socket.socket,
 ) -> tuple[dict[object, object], float] | None:
-    """Copy the buffered request frame and its deadline, or None if undecided."""
+    """Copy the buffered request frame and its deadline, or None if incomplete."""
     deadline = time.monotonic() + PEEK_REQUEST_DEADLINE_SECONDS
     buffered = b""
     stall_wait = PEEK_STALL_WAIT_MIN_SECONDS
@@ -313,10 +312,8 @@ def _peeked_request(
             buffered = peeked
             stall_wait = PEEK_STALL_WAIT_MIN_SECONDS
             continue
-        # The buffered bytes did not grow, so the socket stays readable and an
-        # immediate re-peek would return the same unchanged fragment forever.
-        # Wait a bounded, growing interval -- still inside the same deadline --
-        # for the rest of the frame instead of spinning on it.
+        # The buffer did not grow, so the socket stays readable and an immediate re-peek
+        # would spin on the same fragment; wait a bounded, growing interval instead.
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -330,19 +327,18 @@ def probe_broker_connection(root: Path, connection: socket.socket, peer_address:
     """Serve an overflowed authorize, refuse anything else before reading it."""
     peeked = _peeked_request(connection)
     if peeked is None:
-        # Undecided without consuming a byte: drop silently, as before.
+        # Still incomplete and nothing consumed: drop silently.
         return
     request, deadline = peeked
     if request.get("operation") != "authorize":
-        # The request was only peeked at, never consumed or dispatched, so the
-        # capacity refusal is truthful and cannot be confused with a response
-        # to a request that was read.
+        # The request was only peeked, never consumed, so the capacity refusal cannot be
+        # confused with a response to a request that was read.
         connection.settimeout(REFUSAL_WRITE_TIMEOUT_SECONDS)
         emit_frame_safely(connection, BROKER_CAPACITY_REFUSAL)
         return
     try:
-        # Consuming the already-peeked frame runs on what remains of the same
-        # probe deadline, not a fresh wait that would double the reserve hold.
+        # Consuming the peeked frame uses what remains of the probe deadline, so the
+        # reserve hold is not doubled.
         raw: object = json.loads(read_frame(connection, deadline=deadline))
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise ChatError("Tailnet broker request is invalid") from error
@@ -421,23 +417,18 @@ def dispatch_broker_connection(
     if admission.acquire(peer_address):
         workers.submit(_serve_and_close, root, connection, peer_address, admission)
         return True
-    # A complete request already buffered names its lane without consuming a
-    # byte, so an overflowed non-authorize request is refused outright and
-    # never spends a callback-lane seat.
+    # A complete buffered request names its lane without consuming a byte, so an
+    # overflowed non-authorize request is refused without spending a callback seat.
     ready = _ready_request(connection)
     if ready is not None and ready.get("operation") != "authorize":
         if _refuse_overflow(connection, refusals):
             return True
         connection.close()
         return False
-    # A receive handler holds its admission while it waits on a reverse
-    # authorization callback to the sender's broker, and that callback needs
-    # admission of its own there. When reciprocal traffic fills a peer budget
-    # with receive handlers, the callbacks they wait on are refused and every
-    # admitted send dies as an unknown outcome. Overflow connections therefore
-    # get one bounded reserve lane that serves only authorize requests, so a
-    # completion callback always reaches a worker while every other operation
-    # keeps the same truthful rejection it had before.
+    # A receive handler holds its admission while it waits on an authorization
+    # callback to the sender's broker, which needs admission there too. Reciprocal
+    # traffic could fill both budgets and fail every send as unknown, so overflow
+    # connections get one bounded reserve lane that serves only authorize requests.
     if callbacks is not None:
         callback_workers, callback_admission = callbacks
         if callback_admission.acquire(peer_address):
@@ -445,10 +436,9 @@ def dispatch_broker_connection(
                 _probe_and_close, root, connection, peer_address, callback_admission
             )
             return True
-    # Nothing admitted this connection and no request byte was read, so no
-    # effect is possible: answer with the definite capacity refusal instead of
-    # an ambiguous close that freezes the send as unknown. The writer budget
-    # keeps a flood of refused connections from owning unbounded workers.
+    # Nothing was admitted and no byte was read, so no effect is possible: send the
+    # capacity refusal rather than an ambiguous close that leaves the send unknown.
+    # The writer budget keeps a flood of refusals from owning unbounded workers.
     if _refuse_overflow(connection, refusals):
         return True
     connection.close()

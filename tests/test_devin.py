@@ -179,8 +179,8 @@ def test_rejected_devin_session_end_keeps_custom_child_hold_at_boundaries(
     with pytest.raises(ChatError, match="exact Devin session route is unavailable"):
         _session_end(monkeypatch, session_id)(457, str(state))
 
-    # The mutate-then-raise ordering would have released this queued body to a
-    # boundary that can belong to the still-running custom child.
+    # Mutating before refusing would release this queued body to a boundary that can
+    # belong to the still-running custom child.
     message = {"event_id": str(uuid4()), "message": "root only"}
     monkeypatch.setattr(runtime, "_devin_route", lambda *_args, **_kwargs: route)
     monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
@@ -1427,7 +1427,7 @@ def test_devin_post_tool_rejects_other_events(
 def test_built_in_background_subagent_holds_ordinary_boundaries_until_it_finishes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Working control: the tested default-profile path still delivers to the root."""
+    """Control: the default-profile path still delivers to the root."""
     session_id = str(uuid4())
     queue: list[dict[str, str]] = []
     acknowledged = _queued_devin_route(monkeypatch, tmp_path, queue, session_id)
@@ -1463,7 +1463,7 @@ def test_built_in_background_subagent_holds_ordinary_boundaries_until_it_finishe
 def test_nesting_capable_profile_keeps_messages_in_custody_until_the_next_prompt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Review 2A: a max-nesting child calls run_subagent/read_subagent with the root's ids."""
+    """A max-nesting child calls run_subagent/read_subagent with the root's ids."""
     session_id = str(uuid4())
     message = {"event_id": str(uuid4()), "message": "root only"}
     acknowledged = _queued_devin_route(monkeypatch, tmp_path, [message], session_id)
@@ -1508,7 +1508,7 @@ def test_finished_custom_profile_leaves_only_its_built_in_descendant_restricted(
 def test_one_finished_child_and_a_send_now_prompt_do_not_release_a_running_sibling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Review 2B: a Stop is not evidence that every child finished."""
+    """A Stop is not evidence that every child finished."""
     session_id = str(uuid4())
     acknowledged = _queued_devin_route(monkeypatch, tmp_path, [], session_id)
     hooks = _DevinHooks(monkeypatch, tmp_path, capsys, session_id)

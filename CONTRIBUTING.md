@@ -58,8 +58,8 @@ and run `pytest tests/test_codex_daemon.py`.
 
 ## Releasing
 
-1. Set `__version__` in `src/cross_agent_chat/__init__.py` and add a
-   `## X.Y.Z - YYYY-MM-DD` entry to `CHANGELOG.md`.
+1. Set `__version__` in `src/cross_agent_chat/__init__.py` and rename
+   `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z - YYYY-MM-DD`.
 2. Merge, then push the tag: `git tag -a vX.Y.Z -m "Cross Agent Chat X.Y.Z" && git push origin vX.Y.Z`.
 
 The release workflow builds the wheel and source archive and publishes them

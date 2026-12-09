@@ -151,8 +151,8 @@ def _broker_loop(
     admission = BrokerAdmission()
     callback_admission = BrokerAdmission()
     refusal_budget = threading.BoundedSemaphore(MAX_BROKER_CONNECTIONS)
-    # The harness also runs against the pre-reserve broker to reproduce the
-    # starvation this file documents; older revisions take no reserve lane.
+    # The harness also runs against a broker without the reserve lane, which
+    # reproduces the starvation; such a broker takes no reserve parameters.
     parameters = inspect.signature(dispatch_ready_brokers).parameters
     reserve_supported = "callbacks" in parameters
     refusal_supported = "refusals" in parameters

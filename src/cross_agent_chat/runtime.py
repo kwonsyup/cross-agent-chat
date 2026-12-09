@@ -159,10 +159,8 @@ from cross_agent_chat.tailnet import (
 from cross_agent_chat.transport import remote_envelope
 
 MAX_FRAME_BYTES: Final = 64 * 1024
-# The one answer a broker can give a connection it refuses to admit: no request
-# byte was consumed and no effect is possible, so the refusal is decided rather
-# than unknown. It is emitted only before any request byte is read, which keeps
-# it impossible to confuse with a response to a request that was dispatched.
+# A broker that refuses a connection does so before reading any request byte,
+# so the refusal proves no effect and cannot be mistaken for a response.
 BROKER_CAPACITY_REFUSAL: Final[dict[str, object]] = {
     "schema_version": SCHEMA_VERSION,
     "status": "REFUSED",
@@ -192,20 +190,17 @@ COURIER_STOP_METADATA_UNKNOWN_REASON: Final = (
     "Codex consumer kind is unknown; Stop delivery was deferred pending authoritative metadata"
 )
 # A frame whose read finished after shutdown or a route generation change was
-# never effect-admitted; the decided pre-effect rejection tells its sender so.
+# never admitted to an effect; the pre-effect rejection tells its sender so.
 COURIER_STOPPED_PRE_EFFECT_REASON: Final = "session courier stopped before admitting a delivery"
 # Each accepted courier connection gets one bounded worker seat for its whole
-# service -- frame read, provider inventory, queue control, or delivery -- so a
-# slow provider call or a trickled frame can never serialize the listener. The
-# seat count matches the listen backlog; beyond it a connection is refused.
+# service, so a slow provider call or a trickled frame cannot block the listener.
+# The seat count matches the listen backlog; beyond it a connection is refused.
 COURIER_CONNECTION_LIMIT: Final = 16
 COURIER_REFUSAL_WORKERS: Final = 4
 COURIER_REFUSAL_FRAME_SECONDS: Final = 1.0
-# Shared bounds for retrying a provably pre-effect refusal -- a busy courier or
-# a broker that refused admission before reading a request byte: the identical
-# frame may be re-sent inside the caller's own deadline. The retry room only
-# guards whether another attempt may start; a late-admitted attempt whose
-# provider answer outlives the deadline still truthfully ends UNKNOWN.
+# Retry bounds for a provably pre-effect refusal (a busy courier, or a broker that
+# refused admission before reading a byte). The room only gates starting another
+# attempt; one whose provider answer outlives the deadline still ends UNKNOWN.
 PRE_EFFECT_RETRY_SECONDS: Final = 0.25
 PRE_EFFECT_RETRY_MAX_SECONDS: Final = 1.0
 PRE_EFFECT_RETRY_ROOM_SECONDS: Final = 2.0
@@ -217,9 +212,8 @@ LOCAL_DISCOVERY_TIMEOUT_SECONDS: Final = HEALTH_TIMEOUT_SECONDS
 NATIVE_TITLE_TIMEOUT_SECONDS: Final = 2.0
 NATIVE_DESKTOP_APPLICATIONS: Final = Path("/Applications")
 NATIVE_DESKTOP_BUNDLE_IDS: Final = ("com.openai.chat", "com.openai.codex")
-# Contents-relative paths of the exact bundled Codex client images a Desktop
-# process may own: the original flat resource and the codex-cli layout's
-# signed CodexCLI.app server binary observed since ChatGPT 26.928.21956.
+# Contents-relative paths of the bundled Codex client images a Desktop process may
+# own: the original flat resource and the codex-cli layout's CodexCLI.app binary.
 NATIVE_DESKTOP_CLIENT_LAYOUTS: Final = (
     ("Resources", "codex"),
     ("Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
@@ -324,11 +318,7 @@ def recipient_owner_identity(
 
 
 def _owner_vnode_region(pid: int, address: int) -> tuple[int, int, int] | None:
-    """Return (dev, ino, next address) of the region at-or-after ``address``.
-
-    The call answers one exact-size region record or nothing; there is no
-    partial or synthesized region to mistake for an observation.
-    """
+    """Return (dev, ino, next address) of the region at-or-after ``address``, or None."""
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
     libproc.proc_pidinfo.argtypes = [
         ctypes.c_int,
@@ -357,10 +347,9 @@ def _owner_vnode_region(pid: int, address: int) -> tuple[int, int, int] | None:
 def _owner_image_vnode(pid: int, target: tuple[int, int] | None = None) -> tuple[int, int]:
     """Return the process's image vnode, or the ``target`` vnode when anchored.
 
-    The lowest vnode-backed region is the running image's __TEXT. When a target
-    is bound (an anchor), a bounded scan of the remaining regions tolerates an
-    unrelated file mapped below the image after registration; the exec
-    generation bound into the image identity still rejects any exec.
+    The lowest vnode-backed region is the running image's __TEXT. With a target, the
+    remaining regions are scanned too, since an unrelated file may be mapped below the
+    image after registration.
     """
     address = 0
     for _ in range(REGION_SCAN_MAX):
@@ -379,9 +368,8 @@ def _owner_image_vnode(pid: int, target: tuple[int, int] | None = None) -> tuple
 def _owner_exec_facts(pid: int) -> tuple[bytes, int, int, int, int, int]:
     """Return the kernel exec generation and birth facts for one live process.
 
-    ``p_uuid`` and ``p_idversion`` change on exec while ``p_uniqueid``, uid,
-    and the BSD start time stay bound to the process; a package update changes
-    none of them. An unavailable flavor raises rather than defaulting.
+    ``p_uuid`` and ``p_idversion`` change on exec; ``p_uniqueid``, uid, and start
+    time do not, and a package update changes none of them.
     """
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
     libproc.proc_pidinfo.argtypes = [
@@ -474,12 +462,8 @@ def _owner_anchor_document(
 ) -> dict[str, object] | None:
     """Build this generation's image anchor when kernel and path agree.
 
-    The document exists only while the observed text vnode is the same file
-    object as the resolved provider path and the exec generation is readable.
-    Any disagreement or failure -- including an unavailable exec-facts read --
-    yields None, so the caller publishes a legacy-only route instead of
-    failing the registration. The document is written by the registry publish
-    methods, inside the routes lock.
+    Returns None on any disagreement or read failure, so the caller publishes an
+    unanchored route instead of failing registration.
     """
     if route.owner_identity is None or route.profile_root is None:
         return None
@@ -508,9 +492,8 @@ def _owner_anchor_document(
 def _route_owner_anchor(root: Path, route: Route) -> tuple[int, int, str] | None:
     """Return the bound (dev, ino, image identity) for this route, or None.
 
-    A present anchor must stay private, parse exactly, and bind this route's
-    provider, pid, generation, owner identity, and profile root. Anything else
-    raises so callers fail closed instead of falling back to the path check.
+    A present anchor that is not private, does not parse, or does not match this
+    route raises, so callers fail closed instead of falling back to the path check.
     """
     path = owner_anchor_path(root, route.generation)
     try:
@@ -575,13 +558,11 @@ def _anchored_owner_current(root: Path, route: Route) -> bool:
 
 
 def _route_owner_current(root: Path, route: Route) -> bool:
-    """Decide owner currency for one route: anchor-bound when anchored, else path.
+    """Check whether a route's owner is current: by anchor if anchored, else by path.
 
-    An anchored route proves itself against the running image's vnode, which
-    survives the provider's package directory being renamed aside or deleted.
-    An unanchored route keeps the exact legacy path-bound check; a malformed,
-    foreign, or non-private anchor fails the route closed. A route with no
-    bound owner identity has nothing to prove and is never owner-current.
+    An anchored route is checked against the running image's vnode, which survives the
+    provider package being renamed or deleted. A malformed, foreign, or non-private
+    anchor fails closed; a route with no owner identity is never current.
     """
     if route.owner_identity is None:
         return False
@@ -623,15 +604,10 @@ def _reusable_anchored_route(root: Path, provider: str, session_id: str, pid: in
 def _handover_anchored_route(root: Path, route: Route) -> Route:
     """Carry a validated anchored route through courier recovery only.
 
-    The route is returned exactly as published -- generation, cwd, project,
-    and alias all stay bound to the original record, so a hook reporting a
-    different cwd inside an updated session keeps the original route's cwd
-    until the session restarts. A gone courier respawns on the same
-    generation-keyed socket; a busy or answering courier is left alone; an
-    unverifiable one refuses exactly like the minted path. A dead courier's
-    leftover socket is removed only after the courier lifetime lock proves
-    no same-generation courier can still own it and the lock records that
-    exact socket's inode.
+    The route is returned unchanged, so a session whose cwd changed keeps the
+    original cwd until it restarts. A gone courier respawns on the same socket; a
+    busy or answering one is left alone. A dead courier's socket is removed only when
+    its lifetime lock proves no courier still owns that exact inode.
     """
     try:
         bootstrap = request_socket(
@@ -650,9 +626,8 @@ def _handover_anchored_route(root: Path, route: Route) -> Route:
         if not missing and not refused:
             # A busy courier may still own an accepted provider effect.
             return route
-        # Refusal is not proof of death: a live courier with a full listen
-        # backlog refuses connects too. Only the released lifetime lock
-        # proves the courier is gone and its leftover socket is stale.
+        # A refused connect is not proof of death: a live courier with a full backlog
+        # refuses too. Only the released lifetime lock proves the socket is stale.
         if refused and not _reclaim_dead_courier_socket(root, route):
             return route
         _spawn_courier(root, route)
@@ -742,8 +717,7 @@ class Target:
             result["handle"] = self.session_key if handle is None else handle
         if include_title and self.title is not None:
             result["title"] = self.title
-        # Retained strict readers cannot recognize a newly qualified mechanism.
-        # Its stronger ingress remains available, but old metadata stays conservative.
+        # Readers that did not ask for a newer mechanism get the older one it falls back to.
         mode, mechanism = self.delivery_mode, self.delivery_mechanism
         if mode == "codex_daemon_input" and not include_owning_daemon:
             mode, mechanism = "codex_stop_bound", "stop_bound"
@@ -832,9 +806,8 @@ def read_frame(
     *,
     deadline: float | None = None,
 ) -> bytes:
-    # One absolute deadline bounds the whole frame. Callers that pass no
-    # deadline get theirs from the socket's configured timeout, so a slow
-    # trickle spends the same budget instead of renewing it on every recv.
+    # One absolute deadline bounds the whole frame (default: the socket timeout), so
+    # a slow trickle cannot renew its budget on every recv.
     if deadline is None:
         configured = connection.gettimeout()
         if configured is not None:
@@ -941,11 +914,10 @@ def request_tailnet(
 
 
 def _hook_json_record() -> str:
-    """Read one bounded JSON object without requiring the provider to close stdin.
+    """Read one bounded JSON object without waiting for stdin to close.
 
-    Native app-server hooks can keep the pipe open until the hook exits. JSON
-    object framing therefore owns completion; EOF is not a completion signal
-    that the hook may require. JSON decoding and event validation remain below.
+    Native app-server hooks can keep the pipe open until the hook exits, so the
+    object's own framing marks completion, not EOF.
     """
     characters: list[str] = []
     depth = 0
@@ -994,9 +966,8 @@ class ForeignHookInput(ChatError):
 def _foreign_hook_envelope(raw: dict[object, object]) -> bool:
     """Whether the envelope lacks every field the owning harness always sends.
 
-    Claude Code includes ``cwd`` and ``transcript_path`` in every lifecycle
-    payload.  A valid event envelope missing both was produced by a different
-    harness that imported this hook command (Devin's ``read_config_from``).
+    Claude Code always sends ``cwd`` and ``transcript_path``; an envelope missing both
+    came from another harness importing this hook (Devin's ``read_config_from``).
     """
     return "cwd" not in raw and "transcript_path" not in raw
 
@@ -1060,13 +1031,9 @@ def _owned_socket_identity(path: Path) -> tuple[int, int] | None:
 def _acquire_courier_lock(path: Path) -> int:
     """Take the exclusive nonblocking flock proving this courier is alive.
 
-    The returned descriptor must stay open for the courier's whole lifetime:
-    the kernel drops the flock on any exit, including SIGKILL, so a held lock
-    is the only proof a same-generation courier still owns its socket. The
-    lock file records the inode of the socket its holder bound, and only
-    that exact inode may later be reclaimed; it is never unlinked -- a
-    leftover is harmless, and removal could race a handover that already
-    opened the old inode.
+    Keep the descriptor open for the courier's lifetime: the kernel drops the lock on
+    any exit, including SIGKILL. The lock file is never unlinked, because removal
+    could race a handover that already opened the old inode.
     """
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -1084,12 +1051,7 @@ def _acquire_courier_lock(path: Path) -> int:
 
 
 def _record_courier_socket(descriptor: int, path: Path) -> None:
-    """Record the bound socket's inode in the held lifetime lock file.
-
-    The lock file records the inode of the socket its holder bound; only
-    that exact inode may later be reclaimed. ``descriptor`` is the lock's
-    own open file, already held under LOCK_EX for the courier's life.
-    """
+    """Record the bound socket's inode in the held lock; only that inode may be reclaimed."""
     metadata = path.lstat()
     payload = f"{metadata.st_dev} {metadata.st_ino}\n".encode()
     os.ftruncate(descriptor, 0)
@@ -1100,9 +1062,8 @@ def _record_courier_socket(descriptor: int, path: Path) -> None:
 def _open_courier_lock(path: Path, flags: int) -> int | None:
     """Open a courier lifetime lock that is present and privately owned.
 
-    Returns None when no lock file exists -- the courier predates this
-    version and nothing can be proven about it. Any occupant that is not
-    this uid's own 0600 regular file fails closed.
+    Returns None when no lock file exists (an older courier; nothing can be proven).
+    Anything other than this uid's own 0600 regular file fails closed.
     """
     try:
         descriptor = os.open(path, flags | os.O_NOFOLLOW)
@@ -1138,9 +1099,8 @@ def _try_courier_lock(descriptor: int) -> bool:
 def _lock_path_is_current(descriptor: int, path: Path) -> bool:
     """True only while the locked inode is still the lock path's entry.
 
-    A same-uid process could unlink and recreate the lock file while a live
-    courier still holds the orphaned old inode; taking a lock on an inode
-    the path no longer names must never count as proof the courier is gone.
+    A same-uid process could replace the lock file while a live courier holds the old
+    inode; locking an inode the path no longer names proves nothing.
     """
     try:
         current = path.lstat()
@@ -1156,10 +1116,8 @@ def _lock_path_is_current(descriptor: int, path: Path) -> bool:
 def _courier_lock_is_held(root: Path, route: Route) -> bool:
     """True while a same-generation courier demonstrably still lives.
 
-    A courier holds LOCK_EX on its lifetime lock for its whole life and the
-    kernel drops it on any exit, including SIGKILL. A missing lock file
-    means the courier predates this version, so False: nothing can be proven
-    either way and callers keep their pre-lock behaviour.
+    A missing lock file means an older courier, so this returns False and callers
+    keep their pre-lock behaviour.
     """
     descriptor = _open_courier_lock(courier_lock_path(root, route), os.O_RDWR)
     if descriptor is None:
@@ -1173,9 +1131,7 @@ def _courier_lock_is_held(root: Path, route: Route) -> bool:
 def _recorded_socket_identity(descriptor: int) -> tuple[int, int] | None:
     """Parse the (dev, ino) a courier recorded in its lock; None if absent.
 
-    Only the exact canonical form ``"<dev> <ino>\\n"`` is a record: a padded,
-    truncated-at-the-read-limit, or otherwise reserialized-different file is
-    not attributable to a courier and proves nothing.
+    Only the exact form ``"<dev> <ino>\\n"`` counts; anything else proves nothing.
     """
     try:
         content = os.pread(descriptor, 129, 0)
@@ -1204,21 +1160,11 @@ def _recorded_socket_identity(descriptor: int) -> tuple[int, int] | None:
 def _reclaim_dead_courier_socket(root: Path, route: Route) -> bool:
     """Unlink a dead courier's leftover socket; True only when death is proven.
 
-    Runs under the per-session registration lock held by every caller of
-    ``_handover_anchored_route`` (``register`` and ``_register_devin_prompt``
-    are its only callers).
-
-    ECONNREFUSED cannot separate a dead courier from a live one whose listen
-    backlog is full, so liveness is proven by the lifetime lock: a courier
-    holds LOCK_EX for its whole life and the kernel drops it on any exit,
-    including SIGKILL. A held lock, a missing lock file (a courier that
-    predates this version), or a socket the lock does not record all return
-    False: the lock file records the inode of the socket its holder bound,
-    and only that exact inode may be reclaimed, so a socket some other
-    courier rebound is left alone and the session recovers on restart. With
-    the lock taken and the recorded inode matching an owned private socket,
-    the socket is unlinked and the lock released before returning True so
-    the replacement courier can take it.
+    Callers hold the per-session registration lock. A refused connect cannot tell a
+    dead courier from one with a full backlog, so death is proven by taking its
+    lifetime lock. A held lock, a missing lock file, or a socket inode the lock does
+    not record returns False. On success the socket is unlinked and the lock released
+    so the replacement courier can take it.
     """
     lock_path = courier_lock_path(root, route)
     descriptor = _open_courier_lock(lock_path, os.O_RDWR)
@@ -1338,8 +1284,7 @@ def _native_claude_cwd(session_id: str) -> str | None:
     try:
         agents = claude_runtime.claude_agents(session_id, timeout=2.0)
     except TypeError as error:
-        # Preserve compatibility with test/provider shims that predate the optional
-        # timeout while keeping the real provider call bounded above.
+        # Shims without the timeout parameter are retried without it.
         if "timeout" not in str(error):
             return None
         try:
@@ -1470,10 +1415,9 @@ def _hook_invoker_binary(pid: int) -> Path | None:
 def _devin_hook_invocation(pid: int) -> bool:
     """Whether the harness process that invoked this hook is a Devin binary.
 
-    Devin imports the installed Claude hooks through ``read_config_from`` and
-    fires them for its own lifecycle events.  The invoker's executable -- not
-    an inherited environment variable -- identifies that harness, so a Claude
-    session nested under Devin still registers as itself.
+    Devin imports the installed Claude hooks via ``read_config_from``. The invoker's
+    executable, not an inherited environment variable, identifies the harness, so a
+    Claude session nested under Devin still registers as itself.
     """
     binary = _hook_invoker_binary(pid)
     if binary is None:
@@ -1770,11 +1714,9 @@ def register_route(
                         return _handover_anchored_route(root, prior)
                 raise DetachedCodexClient("the launcher's Codex client is offline")
         registry.compact_dead()
-        # Under the session lock, before any mint: an existing live route whose
-        # anchor validates is reused with its generation, whether the owner
-        # path is merely changed (renamed aside) or already gone. Only when no
-        # such anchored route exists does the legacy path compute run, and a
-        # missing path then mints nothing.
+        # Under the session lock, before any mint: a live route whose anchor validates is
+        # reused with its generation even if the owner path was renamed or removed.
+        # Otherwise the path-based check runs, and a missing path mints nothing.
         reused = _reusable_anchored_route(root, provider, session_id, pid)
         if (
             reused is not None
@@ -1967,10 +1909,8 @@ def _register_devin_prompt(
     ):
         registry = Registry(root)
         registry.compact_dead()
-        # Same rule as register(): a validated anchored route for this exact
-        # session and pid is reused with its generation before any mint, and
-        # still goes through courier recovery. Devin keeps its strict cwd
-        # binding: a drifted workspace is refused exactly like a minted route.
+        # As in register(): reuse a validated anchored route for this session and pid
+        # before minting. Devin keeps its strict cwd binding; a drifted cwd is refused.
         reused = _reusable_anchored_route(root, "devin", event.session_id, pid)
         if reused is not None:
             if reused.cwd != cwd:
@@ -2068,12 +2008,9 @@ def unregister_devin(pid: int, state_root_value: str | None) -> None:
         _registration_sigterm_scope(),
         state_lock(root, "register-" + session_key("devin", event.session_id)),
     ):
-        # SessionEnd shares the per-session registration lock with the first
-        # trusted prompt, so validation and retirement are atomic against a
-        # new owner registering the same session: a delayed end that matched
-        # the previous generation cannot clear fresh state, and an end whose
-        # pid/cwd does not match the current route refuses before any
-        # capability or custody mutation.
+        # SessionEnd shares the per-session registration lock with the first trusted
+        # prompt, so a delayed end cannot clear a newer generation's state, and an end
+        # whose pid/cwd does not match the current route refuses before any mutation.
         session_routes = [
             item
             for item in Registry(root).routes()
@@ -2083,25 +2020,22 @@ def unregister_devin(pid: int, state_root_value: str | None) -> None:
         if route is None and session_routes:
             raise ChatError("exact Devin session route is unavailable")
         if route is not None:
-            # The pinned generation retires first: while the route still
-            # resolves, an unlocked PostToolUse or Stop boundary would read
-            # cleared custody against the live route and could hand a held
-            # body to a running subagent.
+            # Retire the pinned generation first: while the route still resolves, an
+            # unlocked PostToolUse or Stop could read cleared state against the live route
+            # and hand a held body to a running subagent.
             Registry(root).remove(
                 route.provider, route.session_id, route.pid, generation=route.generation
             )
             iterm2_bridge.forget_pane(root, route)
             devin_tool_boundary_path(root, route).unlink(missing_ok=True)
-        # A genuinely absent session still gets idempotent cleanup, decided
-        # here inside the lock where no live current route can exist.
+        # A genuinely absent session still gets idempotent cleanup; inside the lock no
+        # live current route can exist.
         DevinCapabilityStore(root).revoke_session(event.session_id)
         DevinSubagentStore(root).clear(event.session_id)
         if route is None:
             return
-    # The shutdown request runs outside the registration lock: the courier
-    # socket path already pins this exact route generation, so it cannot
-    # reach a later generation's courier, and the lock must not be held
-    # across provider socket work.
+    # Send shutdown outside the registration lock: the socket path pins this route
+    # generation, and the lock must not be held across provider socket work.
     with suppress(ChatError):
         request_socket(
             socket_path(root, route),
@@ -2377,7 +2311,7 @@ def _record_devin_subagents(
     session_id: str,
     change: Callable[[DevinSubagentStore, frozenset[str]], None],
 ) -> None:
-    """Apply one lifecycle change, falling back to holding custody on failure."""
+    """Apply one lifecycle change, falling back to holding the message on failure."""
 
     store = DevinSubagentStore(root)
     try:
@@ -2497,16 +2431,13 @@ def courier_accept(
 
 
 def _record_transport_receipt(root: Path, route: Route, response: dict[str, object]) -> None:
-    """Durably record one transport acceptance for exact later confirmation.
+    """Durably record one transport acceptance for later confirmation.
 
-    The caller's answer can be lost after the provider hand-off (timeout, kill,
-    emit failure); the receipt is what proves the decided effect afterward. It
-    binds the event id to the identity the sender's intent names -- the
-    addressed session's (key, generation) -- plus this courier's own identity,
-    which for a native helper is a different generation than the original the
-    sender addressed. Only TRANSPORT_ACCEPTED writes a receipt; a rejected or
-    unknown outcome must leave no positive proof. Bookkeeping failure never
-    disturbs a decided answer already computed.
+    The caller's answer can be lost after the provider hand-off (timeout, kill, emit
+    failure); the receipt proves the effect afterward. It binds the event id to the
+    addressed (key, generation) plus this courier's own identity, which differs for a
+    native helper. Only TRANSPORT_ACCEPTED writes a receipt, and a bookkeeping
+    failure never changes the answer already computed.
     """
     if response.get("status") != "TRANSPORT_ACCEPTED":
         return
@@ -2732,10 +2663,8 @@ def courier_health(
                 exact_agent(route.session_id, route.cwd),
             )
         except ClaudeAgentUnlisted:
-            # The provider inventory answered with no row at all for a live
-            # session -- a hidden child. It keeps its route but can never
-            # carry a peer delivery, so the courier attests a decided status
-            # for diagnostics while discovery still counts the route as an
+            # The provider listed no row for a live session: a hidden child. It keeps its
+            # route but can never receive a peer delivery; discovery still counts it as an
             # unresolved probe.
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -2770,15 +2699,14 @@ def courier_health(
     if route.provider == "agy" and agy_acp_host_observed and include_delivery_mode:
         response["delivery_mode"] = "agy_acp_hosted"
     if route.provider == "devin" and include_devin_tool_boundary and devin_tool_boundary_observed:
-        # Affirmed only by a receiver whose loaded Devin session has run the
-        # tool-boundary hook; an older receiver never sends these values.
+        # Set only by a receiver whose loaded Devin session has run the tool-boundary
+        # hook; older receivers never send these values.
         if include_delivery_mode:
             response["delivery_mode"] = "devin_tool_boundary"
         if include_delivery_mechanism:
             response["delivery_mechanism"] = "devin_tool_boundary"
     if route.provider == "devin" and include_devin_acp_host and devin_acp_host_observed:
-        # Affirmed only while a live CAC ACP adapter relays this exact
-        # session; an older reader never sends the flag. The mechanism keeps
+        # Set only while a live CAC ACP adapter relays this session. The mechanism keeps
         # the tool-boundary evidence, which alone qualifies active-turn input.
         if include_delivery_mode:
             response["delivery_mode"] = "devin_acp_hosted"
@@ -2800,9 +2728,8 @@ def courier_health(
 def _devin_current_boundary(root: Path, route: Route) -> DevinCurrentBoundary:
     """Read the session's current receive restriction, conservatively.
 
-    Lifecycle state that cannot be read is treated exactly like the
-    unobserved-launch hold: the report stays content-free and never releases
-    or advances a held body.
+    Unreadable lifecycle state is treated as the unobserved-launch hold: the report
+    stays content-free and never releases a held body.
     """
 
     try:
@@ -2931,25 +2858,19 @@ def courier_server(
         if provider in {"codex", "devin", "agy"}
         else None
     )
-    # One opaque incarnation per courier process: a same-generation restart
-    # answers inspect with a different value, so a reader can tell the courier
-    # answering now from the one that may have accepted an earlier event.
+    # One opaque incarnation per courier process, so a reader can tell a restarted
+    # courier from the one that may have accepted an earlier event.
     incarnation = str(uuid4())
     bound = path.lstat()
-    # Many listers probe health at once while a delivery occupies the effect
-    # lock; the backlog matches the broker listener so an ordinary burst is
-    # queued rather than refused.
+    # Many listers probe health while a delivery holds the effect lock; the backlog
+    # matches the broker listener so an ordinary burst queues rather than refuses.
     server.listen(COURIER_CONNECTION_LIMIT)
     server.settimeout(1.0)
     stopping = threading.Event()
     bootstrapped = threading.Event()
-    # Every connection's whole service -- its frame read, provider inventory,
-    # queue control, or delivery -- runs on one bounded worker seat, so a slow
-    # Claude agents call, a held native-queue RPC, or a trickled partial frame
-    # occupies one seat and never the listener. The non-blocking lock keeps
-    # effects serialized: a second accept is rejected outright instead of
-    # queueing into an unbounded wait. Shared courier queue state is protected
-    # inside CodexCourier itself, so no lock crosses the provider call.
+    # Each connection's whole service runs on one bounded worker seat, so a slow
+    # provider call or a trickled frame never blocks the listener. The non-blocking
+    # lock serializes effects: a second accept is rejected rather than queued.
     accept_lock = threading.Lock()
     admission = threading.BoundedSemaphore(COURIER_CONNECTION_LIMIT)
     workers = ThreadPoolExecutor(
@@ -2996,12 +2917,8 @@ def courier_server(
                         )
                     except OSError:
                         return
-                    # Readiness publishes only after its acknowledgement was
-                    # delivered: a failed emit must never leave the courier
-                    # admitting effects no caller could have asked for, and an
-                    # accept landing in the narrow emit-to-publish window earns
-                    # only a decided retryable refusal, never a wrong effect.
-                    # The denying transition (shutdown) publishes in the
+                    # Publish readiness only after its acknowledgement was delivered, so a failed
+                    # emit never leaves the courier admitting effects. Shutdown publishes in the
                     # opposite order for the same reason.
                     bootstrapped.set()
                 elif operation == "inspect":
@@ -3022,9 +2939,7 @@ def courier_server(
                             identifier = valid_uuid(event_id, "event id")
                         except ChatError:
                             return
-                        # Read-only and body-free: inspect never enqueues,
-                        # wakes, acknowledges, or reorders anything, and the
-                        # answer contains only custody metadata.
+                        # Read-only: inspect never enqueues, wakes, acknowledges, or reorders.
                         observation = (
                             courier.inspect(identifier)
                             if courier is not None
@@ -3151,14 +3066,9 @@ def courier_server(
                         },
                     )
                 elif operation == "shutdown":
-                    # Publish the stop BEFORE its acknowledgement: the accept
-                    # admission recheck reads this flag, so any caller that has
-                    # observed STOPPED can never race a worker that still sees
-                    # a running courier into starting a new effect. Emitting
-                    # first would leave an observable window -- acknowledged
-                    # yet still admitting -- which is not already-admitted
-                    # drain. If the emit fails the stop still stands, which is
-                    # the safe direction.
+                    # Publish the stop before acknowledging it: admission rechecks this flag, so no
+                    # caller that saw STOPPED can race a worker into starting a new effect. If the
+                    # emit fails, the stop still stands, which is the safe direction.
                     stopping.set()
                     emit_frame_safely(connection, {"schema_version": 1, "status": "STOPPED"})
                 elif operation == "accept":
@@ -3183,17 +3093,9 @@ def courier_server(
                         )
                     elif accept_lock.acquire(blocking=False):
                         try:
-                            # Admission is the linearization point, and the
-                            # shutdown branch publishes `stopping` before its
-                            # STOPPED acknowledgement, so a frame admitted to a
-                            # worker seat before the stop but never
-                            # effect-admitted can no longer start an effect
-                            # once STOPPED is observable. A generation
-                            # replacement fails the same recheck, while an
-                            # effect admitted just before the stop may still
-                            # drain. The recheck reads only local registry
-                            # state, so provider I/O stays outside the lock
-                            # and shutdown stays prompt.
+                            # Recheck at admission: shutdown sets `stopping` before acknowledging,
+                            # so a seated frame cannot start an effect once STOPPED is visible. Only
+                            # local registry state is read under the lock.
                             if stopping.is_set() or not _route_current(root, route):
                                 try:
                                     identifier = valid_uuid(event_id, "event id")
@@ -3221,10 +3123,8 @@ def courier_server(
                                         daemon_ingress=daemon_ingress,
                                         consumer_kind=consumer_kind,
                                     )
-                                # The receipt must land before the answer: a
-                                # caller whose emit or read fails after the
-                                # provider hand-off needs this exact proof to
-                                # settle its durable custody record later.
+                                # Record the receipt before answering: a caller whose read fails
+                                # after the provider hand-off needs it to settle the event later.
                                 _record_transport_receipt(root, route, response)
                                 emit_frame_safely(connection, response)
                                 if (
@@ -3344,15 +3244,11 @@ def courier_server(
             admission.release()
 
     def refuse_connection(connection: socket.socket) -> None:
-        """Give one overflowed accept the decided busy answer, then close.
+        """Give one overflowed connection the busy answer, then close.
 
-        The connection seats are full, so this request can never be admitted.
-        A complete in-bound accept frame is read and refused with the same
-        no-effect busy answer an occupied effect worker gives: nothing was
-        dispatched, so the identical frame stays safe to retry. Every other
-        request closes without a response, exactly like a gated request on a
-        live seat; the bounded read keeps a trickled frame from holding this
-        refusal seat open.
+        A complete accept frame gets the same no-effect busy answer an occupied worker
+        gives, so it stays safe to retry. Any other request closes without a response;
+        the bounded read keeps a trickled frame from holding this seat.
         """
         try:
             with connection:
@@ -3489,8 +3385,8 @@ def _local_target_probe(
         and response.get("generation") == route.generation
         and set(response) == {"schema_version", "status", "generation"}
     ):
-        # Attested but never a target: an unaddressable session cannot widen
-        # or break peer discovery for the routes that remain.
+        # Reported but never a target: an unaddressable session cannot affect discovery
+        # of the remaining routes.
         return UNSUPPORTED_ROUTE
     alias = response.get("alias")
     expected = {"schema_version", "status", "generation", "alias"}
@@ -3535,9 +3431,8 @@ def _local_target_probe(
                 or observed_consumer_kind not in {"interactive", "exec", "unknown"}
             )
         )
-        # The current restriction rides the mechanism layer and is only
-        # meaningful on the Devin courier that publishes it; anything else is
-        # an invalid shape, not a partial truth the reader may keep.
+        # The current restriction is only valid on a Devin courier; on anything else the
+        # shape is invalid, not a partial answer.
         or (
             observed_boundary is not None
             and (
@@ -3587,9 +3482,8 @@ def _local_target_probe(
                 if observed_consumer_kind in {"interactive", "exec", "unknown"}
                 else None
             ),
-            # The reader shares the custody store's filesystem, so the local
-            # boundary is read straight from it: exact, current, and correct
-            # even when an older courier cannot answer the negotiated field.
+            # The reader shares the state directory, so the local boundary is read directly:
+            # current even when an older courier cannot answer the negotiated field.
             current_boundary=(
                 _devin_current_boundary(root, route) if route.provider == "devin" else None
             ),
@@ -3617,7 +3511,7 @@ def _local_target(
 def _local_discovery(
     root: Path, *, handle: str | None = None, include_devin: bool = True
 ) -> tuple[list[Target], bool]:
-    """Retain healthy rows and whether every eligible local route attested."""
+    """Retain healthy rows and whether every eligible local route reported."""
     routes = [
         route
         for route in Registry(root).routes()
@@ -3872,10 +3766,9 @@ def _targets_from_tailnet(
         if title is not None and (not include_title or not isinstance(title, str)):
             raise ChatError("Tailnet peer returned invalid discovery")
         observed_boundary = item.get("current_boundary")
-        # The negotiated restriction is Devin-only: any other provider's row
-        # carrying it is malformed, and a reader that never asked for it must
-        # never receive it (an old courier simply omits the key, which the
-        # reader keeps as unobserved rather than dropping the peer).
+        # The restriction is Devin-only: on another provider it is malformed, and a
+        # reader that never asked for it must not receive it. An older courier omits
+        # it, which the reader keeps as unobserved.
         if observed_boundary is not None and (
             not include_current_boundary
             or observed_boundary not in DEVIN_CURRENT_BOUNDARIES
@@ -3960,8 +3853,8 @@ def _remote_node_targets(
     if include_devin:
         variants.append(({**legacy, "include_devin": True}, False))
     variants.append((legacy, False))
-    # Ask newer brokers explicitly, then retain all old variants as fallback.
-    # No optional metadata is added to a response an old reader did not request.
+    # Ask newer brokers explicitly, then fall back through older request shapes; an
+    # old reader never gets metadata it did not request.
     if include_delivery_mechanism:
         mechanism_variants = [
             (
@@ -3971,13 +3864,9 @@ def _remote_node_targets(
             for payload, mode_requested in variants
             if mode_requested
         ]
-        # A broker that predates the Devin tool-boundary flag refuses it, so
-        # each negotiated shape is retried without it before the next shape.
-        # The newest boundary flag rides only on shapes that already carry the
-        # tool-boundary flag it layers onto: a broker that understands it
-        # necessarily understands the older layer, so no extra refusal probe
-        # is spent on unreachable combinations. The ACP-host flag layers the
-        # same way on top of the tool-boundary shapes.
+        # A broker that predates the Devin tool-boundary flag refuses it, so each shape is
+        # retried without it. Newer flags (boundary, ACP host) ride only on shapes that
+        # carry the tool-boundary flag, since any broker that knows them knows it too.
         tool_boundary_variants: list[tuple[dict[str, object], bool]] = []
         for shape, _ in mechanism_variants:
             with_tool_boundary = {**shape, "include_devin_tool_boundary": True}
@@ -3994,8 +3883,8 @@ def _remote_node_targets(
             tool_boundary_variants.append((with_tool_boundary, True))
             tool_boundary_variants.append((shape, True))
         variants = tool_boundary_variants + variants
-    # Only unscoped discovery needs to prove name uniqueness. Exact tokens
-    # retain the existing scoped attestation shapes, including legacy brokers.
+    # Only unscoped discovery needs to prove name uniqueness; exact tokens keep the
+    # scoped shapes, including those older brokers accept.
     if handle is None:
         first, mode_requested = variants[0]
         variants.insert(0, ({**first, "include_local_discovery": True}, mode_requested))
@@ -4018,8 +3907,8 @@ def _remote_node_targets(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                # A pause can consume the deadline after a proven refusal; the
-                # last decided answer still governs instead of a generic miss.
+                # A pause can consume the deadline after a proven refusal; that refusal still
+                # governs instead of a generic miss.
                 if capacity_refused:
                     break
                 return [], False
@@ -4036,9 +3925,8 @@ def _remote_node_targets(
             if raw != BROKER_CAPACITY_REFUSAL:
                 capacity_refused = False
                 break
-            # Admission is refused before the broker reads a request byte, so
-            # the identical read-only probe is safe to retry inside the
-            # deadline; no payload variant could change the capacity answer.
+            # Admission is refused before the broker reads a byte, so the identical read-only
+            # probe is safe to retry within the deadline.
             capacity_refused = True
             paused = _pre_effect_retry_pause(deadline, retry_delay)
             if paused is None:
@@ -4206,9 +4094,8 @@ def _remote_discovery(
                 try:
                     discovered, node_complete = future.result()
                 except ChatError:
-                    # A decided per-node refusal (for example a broker at
-                    # capacity) is still an incomplete discovery here; the
-                    # precise reason only matters on the exact-token send path.
+                    # A per-node refusal (e.g. a broker at capacity) still leaves discovery
+                    # incomplete; the reason only matters on the exact-token send path.
                     discovered, node_complete = [], False
                 targets.extend(discovered)
                 complete = complete and node_complete
@@ -4301,10 +4188,8 @@ def _envelope_reply_token(
 ) -> RecipientToken | None:
     """Extract the verified v2 reply token of a wrapped envelope body.
 
-    A body without the v2 head has no reply token to check. A body that opens
-    with the v2 marker must carry the exact deterministic head ``wrapped_message``
-    produces for this envelope's alias, event, and recipient provider; anything
-    else -- including a malformed token -- is rejected rather than ignored.
+    A body without the v2 marker has no token. A body with it must carry the exact
+    head ``wrapped_message`` produces for this envelope; anything else is rejected.
     """
     lines = message.split("\n", 3)
     if lines[0] != "Cross Agent Chat transport envelope v2":
@@ -4370,13 +4255,9 @@ def wrapped_message(
     try:
         return bounded_message(body)
     except ChatError as error:
-        # `bounded_message` rejects emptiness, NUL bytes, an unencodable string
-        # and the encoded-frame budget as well as the size cap. Only the size
-        # cap is worth restating, and only when the WRAPPED body is what crossed
-        # it: a message comfortably under 16 KiB can still fail once the envelope
-        # is added, and reporting the raw limit then tells the sender their
-        # message is too long when they can see that it is not. Every other
-        # reason keeps its own accurate message.
+        # Restate the size cap only when the wrapped body crossed it: a message under
+        # 16 KiB can fail once the envelope is added, and quoting the raw limit would
+        # mislead the sender. Other reasons keep their own message.
         if len(body.encode()) <= MAX_MESSAGE_BYTES:
             raise
         overhead = len(body.encode()) - len(message.encode())
@@ -4434,8 +4315,8 @@ def _begin_delivery(
     event_id: str,
 ) -> Intent | None:
     digest = hashlib.sha256(body.encode()).hexdigest()
-    # The external entry point holds its source endpoint lock through this send.
-    # Native callers retain the original one-use begin_identity behavior.
+    # The external entry point holds its source endpoint lock through this send;
+    # native callers keep the one-use begin_identity behavior.
     if isinstance(source, ExternalEndpoint):
         existing = store.intent_for_source(
             event_id=event_id, source_key=source.key, source_generation=source.generation
@@ -4466,12 +4347,9 @@ def _receiving_qualification(
 ) -> tuple[bool | Literal["unknown"], bool | Literal["unknown"], ReplyDelivery]:
     """Derive parked-wake, active-turn-input and reply guidance from one basis.
 
-    Everything keys on the observed ``(mode, mechanism)`` pair the peer
-    affirmed -- never a provider version string -- so a mechanism lane A later
-    qualifies for a daemon version only has to make health report the new
-    pair, and the same derivation applies automatically. An unqualified
-    combination such as an experimental ``direct_queue`` stays ``unknown``:
-    queue acceptance says nothing about when the original session can act.
+    Everything keys on the observed ``(mode, mechanism)`` pair, never a provider
+    version. An unqualified pair such as experimental ``direct_queue`` stays
+    ``unknown``: queue acceptance says nothing about when the session can act.
     """
     owning_daemon = mode == "codex_daemon_input" and mechanism == "owning_daemon"
     acp_hosted = mode == "devin_acp_hosted" and mechanism in {
@@ -4497,31 +4375,20 @@ def _receiving_qualification(
         return False, True, "next_turn"
     if deferred:
         return False, False, "next_turn"
-    # Generic Claude/helper labels do not attest the current host's wake
-    # behavior or the helper-to-original boundary. Historical qualification
-    # for one context cannot turn an unknown current wake into an idle reply
-    # promise. Delivery still uses the same native path.
+    # Generic Claude/helper labels do not prove the current host's wake behavior or
+    # the helper-to-original boundary, so wake stays unknown. Delivery is unchanged.
     return "unknown", "unknown", "unknown"
 
 
 def destination_receiving(target: Target | None) -> dict[str, object]:
     """Describe observed routing, never receipt or unqualified wake/steer support.
 
-    A Stop/prompt boundary cannot wake a parked original or inject into its active
-    turn. Queue and native mechanisms need host-specific proof for those stronger
-    promises; a health response alone does not provide that proof. The owning
-    daemon path verifies the actual socket owner, original thread, and support
-    for queue and expected-active-turn steer before advertising either capability.
-    A Devin route reports active-turn input only as the negotiated
-    ``devin_tool_boundary`` mode, which its receiver affirms after its loaded
-    session ran the tool hook; the legacy Devin mode stays deferred. Neither
-    wakes an idle Devin conversation. A Devin route whose exact engine is
-    owned by a live CAC ACP adapter reports ``devin_acp_hosted`` instead: the
-    adapter submits a queued message as a native prompt while the engine
-    idles, so parked wake and a while-idle reply are additionally qualified.
-    When the receiver also negotiated its
-    content-free current restriction, ``current_boundary`` discloses it and a
-    hold narrows active-turn input to what the restriction actually permits.
+    A Stop/prompt boundary cannot wake a parked session or inject into its active
+    turn; queue and native mechanisms need host-specific proof before claiming
+    either. A Devin route reports active-turn input only in ``devin_tool_boundary``
+    mode, and parked wake only when a live CAC ACP adapter owns its engine. When the
+    receiver negotiated its current restriction, ``current_boundary`` reports it and
+    a hold narrows active-turn input accordingly.
     """
     mode = target.delivery_mode if target is not None else None
     mechanism = target.delivery_mechanism if target is not None else None
@@ -4529,8 +4396,8 @@ def destination_receiving(target: Target | None) -> dict[str, object]:
     active_turn_input: bool | Literal["unknown", "limited"] = qualified_input
     boundary = target.current_boundary if target is not None else None
     if boundary in {"next_prompt_custom_subagent", "next_prompt_unobserved_launch"}:
-        # The receiver's custody guard holds every queued body until the root's
-        # next prompt; a tool boundary cannot inject while it does.
+        # The receiver holds every queued body until the root's next prompt; a tool
+        # boundary cannot inject while it does.
         active_turn_input = False
     elif boundary == "root_tools_only" and qualified_input is True:
         # Only the documented root-only tools can deliver mid-turn; a child may
@@ -4551,7 +4418,7 @@ def destination_receiving(target: Target | None) -> dict[str, object]:
 
 def _existing_delivery(root: Path, intent: Intent, target: Target) -> dict[str, object]:
     # A retried request re-reads its recorded intent; a proven late transport
-    # receipt settles the row here too rather than re-reporting stale custody.
+    # receipt settles the row here too.
     intent, late = _confirm_transport_receipt(root, intent)
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -4629,9 +4496,8 @@ def _remaining_operation_timeout(deadline: float, maximum: float) -> float:
 def _pre_effect_retry_pause(deadline: float, delay: float) -> float | None:
     """Pause before resending a provably pre-effect-refused frame.
 
-    Returns the next backoff delay, or None when the deadline no longer leaves
-    room for another attempt to start. An attempt admitted near the deadline
-    can still read out UNKNOWN; the room narrows that window, not closes it.
+    Returns the next backoff delay, or None when the deadline leaves no room for
+    another attempt to start.
     """
     remaining = deadline - time.monotonic() - PRE_EFFECT_RETRY_ROOM_SECONDS
     if remaining <= 0:
@@ -4719,8 +4585,7 @@ def _send_local_target(
         # the accept budget is only what remains after it, never a fresh one.
         timeout = _remaining_operation_timeout(deadline, ACCEPT_TIMEOUT_SECONDS)
     except ChatError:
-        # No delivery attempt has started, so the recorded row ends decided,
-        # not PENDING.
+        # No delivery attempt has started, so the row ends with a known result, not PENDING.
         store.mark(event_id, "PRE_EFFECT_REJECTED")
         raise
 
@@ -4777,9 +4642,8 @@ def _send_local_target(
                 return spool(event_id)
             store.mark(event_id, "PRE_EFFECT_REJECTED")
             raise
-        # A busy courier is a decided pre-effect answer, so the identical
-        # frame -- same event, same body -- can be retried inside this send's
-        # deadline instead of making the caller re-pick a live recipient.
+        # A busy courier refused before any effect, so the identical frame can be
+        # retried within this send's deadline.
         if pre_effect_error(response, event_id, target.provider) != COURIER_BUSY_PRE_EFFECT_REASON:
             break
         if hook_fallback:
@@ -4795,8 +4659,8 @@ def _send_local_target(
         try:
             timeout = _remaining_operation_timeout(deadline, ACCEPT_TIMEOUT_SECONDS)
         except ChatError:
-            # The pause itself can spend the last retry room; the row must end
-            # decided, not PENDING, when no further attempt can start.
+            # The pause can spend the last retry room; the row must not stay PENDING when
+            # no further attempt can start.
             store.mark(event_id, "PRE_EFFECT_REJECTED")
             raise ChatError(
                 "recipient stayed busy with another delivery until the send "
@@ -5082,11 +4946,8 @@ def send(
         raise ChatError("target is ambiguous or unavailable")
     else:
         local = _with_codex_titles(root, local, deadline)
-        # Identity-complete discovery is not title-complete discovery: optional
-        # enrichment may have timed out while retaining an exact live identity.
-        # Missing Codex/enrolled-endpoint titles therefore cannot establish that
-        # one visible name is unique. Synthetic Devin labels are not selectors;
-        # Claude's provider name remains part of its authenticated full alias.
+        # Discovery can be identity-complete without being title-complete, so missing
+        # Codex/endpoint titles cannot prove a name unique. Devin labels are not selectors.
         title_candidates = [
             item for item in [*local, *remote] if item.provider in {"codex", "external"}
         ]
@@ -5191,8 +5052,7 @@ def _send_remote_target(
         # the remote budget is only what remains after it, never a fresh one.
         timeout = _remaining_operation_timeout(deadline, REMOTE_TIMEOUT_SECONDS)
     except ChatError:
-        # No delivery attempt has started, so the recorded row ends decided,
-        # not PENDING.
+        # No delivery attempt has started, so the row ends with a known result, not PENDING.
         store.mark(event_id, "PRE_EFFECT_REJECTED")
         raise
     envelope = remote_envelope(
@@ -5232,10 +5092,8 @@ def _send_remote_target(
             raise
         if response != BROKER_CAPACITY_REFUSAL:
             break
-        # The broker refused admission before reading a request byte, so the
-        # identical envelope is provably pre-effect and can be re-sent inside
-        # this send's deadline. Older brokers close instead, which is read as
-        # an exception above and stays UNKNOWN.
+        # The broker refused before reading a byte, so the identical envelope can be
+        # re-sent within the deadline. Older brokers close instead, which stays UNKNOWN.
         paused = _pre_effect_retry_pause(deadline, retry_delay)
         if paused is None:
             store.mark(event_id, "PRE_EFFECT_REJECTED")
@@ -5244,8 +5102,8 @@ def _send_remote_target(
         try:
             timeout = _remaining_operation_timeout(deadline, REMOTE_TIMEOUT_SECONDS)
         except ChatError:
-            # The pause itself can spend the last retry room; the row must end
-            # decided, not PENDING, when no further attempt can start.
+            # The pause can spend the last retry room; the row must not stay PENDING when
+            # no further attempt can start.
             store.mark(event_id, "PRE_EFFECT_REJECTED")
             raise ChatError(
                 "recipient broker is at capacity; nothing was delivered; send again"
@@ -5253,8 +5111,7 @@ def _send_remote_target(
     rejection = pre_effect_error(response, event_id, target.provider)
     if rejection is not None:
         store.mark(event_id, "PRE_EFFECT_REJECTED")
-        # Older receivers did not retain a phase. Do not invent one from their
-        # generic refusal; only the new receiver can report its own call site.
+        # Older receivers report no phase; do not infer one from their generic refusal.
         if rejection == "remote destination rejected before provider effect":
             rejection = REMOTE_LEGACY_REFUSAL
         raise ChatError(
@@ -5298,12 +5155,9 @@ def authorize_remote(
         target_generation=exact_target_generation,
         payload_digest=payload_digest,
     ):
-        # A refusal here is decided, and it is decided before the receiver has
-        # touched its provider: the receiver checks this answer before it calls
-        # the delivery socket. Raising instead would close the connection with no
-        # frame, the receiver would read EOF as an unknown outcome, and this
-        # sender would end up recording its own refusal as UNKNOWN_DELIVERY --
-        # freezing an event that provably produced no effect. Answer definitively.
+        # Answer a refusal explicitly: the receiver checks this before touching its
+        # provider, but a raised error would close with no frame, read as EOF, and leave
+        # a provably no-effect event recorded as UNKNOWN_DELIVERY.
         return {
             "schema_version": SCHEMA_VERSION,
             "event_id": identifier,
@@ -5381,10 +5235,8 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
             "target_generation": generation,
             "payload_digest": payload_digest,
         }
-        # The authorization callback and the provider accept draw from one
-        # absolute budget: a slow answer from the sender's broker spends time
-        # the accept can no longer use, and the pair can never hold the
-        # receive longer than their combined configured bound.
+        # Authorization and the provider accept share one absolute budget, so together
+        # they never hold the receive longer than the configured bound.
         deadline = time.monotonic() + AUTHORIZE_TIMEOUT_SECONDS + ACCEPT_TIMEOUT_SECONDS
         failure_reason = REMOTE_SOURCE_AUTHORIZATION_FAILURE
         authorization = request_tailnet(
@@ -5491,8 +5343,8 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
                 break
             paused = _pre_effect_retry_pause(deadline, retry_delay)
             if paused is None:
-                # Authorization stays claimed; the forwarded busy rejection is
-                # still the decided pre-effect outcome for this event.
+                # Authorization stays claimed; the forwarded busy rejection is still the
+                # pre-effect outcome for this event.
                 break
             retry_delay = paused
             if deadline - time.monotonic() <= 0:
@@ -5715,9 +5567,8 @@ def _send_external_target(
 def _target_handle_token(root: Path, target: Target) -> str | None:
     """Mint the public endpoint token for one discovered target, or none.
 
-    A remote peer can only be offered when the local Tailscale read verified
-    the stable node identity that presented it; without that identity the peer
-    is not selectable and is left out of the public listing.
+    A remote peer is listed only when the local Tailscale read verified the stable
+    node identity that presented it.
     """
     if target.remote:
         if target.tailnet_node_id is None:
@@ -5727,10 +5578,11 @@ def _target_handle_token(root: Path, target: Target) -> str | None:
 
 
 def _devin_display_title(key: str) -> str:
-    """Stand in for the provider title Devin does not expose: the exact
-    session key's short digest, in the same display length the Codex alias
-    uses. Stable for one session and self-evidently synthetic, so it can
-    never be mistaken for a provider title or used as authority."""
+    """Return a synthetic display title for Devin: a short digest of the session key.
+
+    Devin exposes no provider title; the label is stable per session and is never
+    used as authority.
+    """
 
     return f"session {key[:CODEX_ALIAS_DIGEST_LENGTH]}"
 
@@ -5770,9 +5622,7 @@ def peers(
     wanted = (
         None
         if query is None
-        # A malformed query is refused before any probe or remote discovery
-        # can run; the MCP boundary validates the same argument earlier for
-        # its own callers.
+        # A malformed query is refused before any probe or remote discovery runs.
         else valid_name(query, "peer query").casefold()
     )
     deadline = time.monotonic() + (
@@ -5849,13 +5699,9 @@ def peers(
             item["generation"] = target.generation
             item["session_key"] = target.session_key
         if target.provider == "devin" and target.title is None and (not internal or include_title):
-            # Devin carries no provider title, so same-cwd Devin rows would be
-            # indistinguishable. The label is derived from the exact session
-            # key like the Codex alias digest: a display hint only, never a
-            # selector -- a truncated-digest collision stays ambiguous because
-            # nothing selects by it, and exact handles plus generation checks
-            # remain authoritative. Emitting inside the title gate keeps the
-            # strict broker reader shape for title-disabled listings.
+            # Devin has no provider title, so same-cwd Devin rows would look identical. The
+            # session-key digest is a display hint, never a selector; it is emitted inside
+            # the title gate to keep the broker reader shape for title-less listings.
             item["title"] = _devin_display_title(target.session_key)
         if target.provider == "external" and not internal:
             item["identity_assurance"] = "owner_enrolled_endpoint"
@@ -5908,9 +5754,8 @@ def sender_readiness(
 def sender_readiness_for_route(root: Path, source: Route) -> dict[str, str]:
     """Check one already-authenticated source route without PID re-resolution."""
 
-    # A Devin sender gets the same session label its roster row carries, so
-    # it can tell itself apart among same-alias peers; other provider shapes
-    # stay exactly as they were.
+    # A Devin sender gets the same session label its roster row carries, so it can
+    # tell itself apart among same-alias peers.
     label = (
         {"title": _devin_display_title(session_key(source.provider, source.session_id))}
         if source.provider == "devin"
@@ -5965,18 +5810,10 @@ REPLY_DELIVERY_TIMEOUT_SECONDS: Final = 1.0
 def reply_delivery(root: Path, source: SourceIdentity) -> ReplyDelivery:
     """Say how an answer sent to this authenticated source session reaches it.
 
-    A qualified owning-daemon route receives a new message while idle. Generic
-    Claude, Native helper, and experimental queue labels leave current host
-    qualification unknown. A Stop-bound Codex route is handed a queued message
-    only at its next turn boundary: the end
-    of the current turn if it has already arrived, otherwise the user's next prompt.
-    A Devin route also receives it at the next tool boundary of an active turn, but
-    an idle Devin conversation waits for the user's next prompt -- unless a live
-    CAC ACP adapter owns the exact engine, in which case the adapter submits a
-    queued reply as a native prompt while it idles. An unreachable,
-    busy, or unrecognized courier reports unknown.
-    Callers ask before sending: a slow or failing check must never turn an accepted
-    send into an apparent failure that invites a resend.
+    Owning-daemon routes get it while idle; Stop-bound Codex at the next turn
+    boundary; Devin at the next tool boundary or prompt (while idle under a live CAC
+    ACP adapter). Anything unqualified or unreachable is unknown, and a failing check
+    never makes an accepted send look failed.
     """
     if isinstance(source, ExternalEndpoint):
         return "unknown"
@@ -6129,9 +5966,7 @@ def _native_desktop_route(root: Path, route: Route) -> bool:
 def _native_bundle_root(executable: Path, inner: tuple[str, ...]) -> Path | None:
     """Return the ChatGPT.app root containing one bundled executable path.
 
-    ``inner`` is the exact Contents-relative path of the executable, so each
-    recognized layout is one tuple of literal component names and nothing
-    else inside the bundle can satisfy it.
+    ``inner`` is the exact Contents-relative path of the executable.
     """
 
     parts = executable.parts
@@ -6173,9 +6008,8 @@ def _supported_native_bundle(bundle: Path) -> Path | None:
 def _native_desktop_client(pid: int) -> tuple[Path, Path] | None:
     """Resolve the supported ChatGPT.app bundle and exact client owning one child.
 
-    The returned executable is the process's own image path: it only reaches
-    the caller when it matched one recognized bundled layout and the bounded
-    ancestor chain proved the same supported bundle owns the process.
+    The executable is returned only when it matches a recognized bundled layout and
+    the bounded ancestor chain shows the same bundle owns the process.
     """
 
     if pid <= 0:
@@ -6476,11 +6310,9 @@ def _receiving_delivery(
 ) -> tuple[Route | None, Route | None, ReceivingObserver | None, str | None]:
     """Resolve the exact courier a recorded target's event was addressed to.
 
-    Returns ``(original, delivery, observer, failure)``. A registered live
-    native helper owns receiving exactly as on the send path -- the original
-    courier was never offered the event -- so only the bound helper's socket
-    may be inspected. A dead, ambiguous, or stale binding leaves ``delivery``
-    None and the observation unknown; no unrelated helper is ever consulted.
+    Returns ``(original, delivery, observer, failure)``. A live native helper owns
+    receiving as on the send path, so only its socket is inspected; a dead,
+    ambiguous, or stale binding leaves ``delivery`` None and the result unknown.
     """
 
     original = next(
@@ -6595,9 +6427,8 @@ def _inspect_receiving_courier(
 def _native_dispatch_claim(root: Path, original: Route, helper: Route, event_id: str) -> str | None:
     """The durable claim this exact bound pair recorded for this event.
 
-    A NativeDispatchStore row is only ever a claim of a possible native effect:
-    it stays UNKNOWN and is never evidence the original session consumed the
-    event.
+    A claim only records a possible native effect; it never shows the original
+    session consumed the event.
     """
 
     claims = [
@@ -6658,8 +6489,8 @@ def _receiving_state_observation(
         and intent_status == "TRANSPORT_ACCEPTED"
         and observer == "original_courier"
     ):
-        # A provider-native route (Claude, direct Devin) accepted the event at
-        # transport and holds no CAC queue; custody ended at the provider side.
+        # A provider-native route (Claude, direct Devin) accepted the event at transport
+        # and has no CAC queue; the provider side now has the message.
         observation["stage"] = "handed_off"
         observation["detail"] = (
             "provider-native delivery completed at transport acceptance; there "
@@ -6699,10 +6530,10 @@ def _receiving_state_observation(
 def _receiving_observation(
     root: Path, intent: Intent, *, recipient: str | None = None
 ) -> dict[str, object]:
-    """Body-free view of where the recorded target generation's courier holds
-    this event. It only reads volatile courier state: nothing is sent, woken,
-    acknowledged, dequeued, or reordered, and an unreachable answer stays
-    ``unknown`` rather than guessing at custody."""
+    """Body-free view of where the recorded target's courier holds this event.
+
+    Reads only volatile courier state; an unreachable answer stays ``unknown``.
+    """
 
     if recipient is not None:
         return _remote_receiving_observation(intent, recipient)
@@ -6756,13 +6587,10 @@ def _receiving_observation(
 
 
 def _remote_receiving_observation(intent: Intent, recipient: str) -> dict[str, object]:
-    """Observe custody on the exact node that presented the recorded target.
+    """Observe where the event is on the exact node that presented the recorded target.
 
-    The token must name the recorded target before anything is probed, and the
-    probe is one bounded read-only broker inspect resolved through the local
-    Tailnet identity -- never an authorize, receive, peek, ack, or discovery
-    fanout. Every failure stays ``unknown`` with a safe next action rather than
-    guessing custody.
+    The token must name the recorded target before anything is probed; the probe is
+    one bounded read-only broker inspect. Every failure stays ``unknown``.
     """
 
     token = parse_recipient_token(recipient)
@@ -6823,8 +6651,7 @@ def _remote_receiving_observation(intent: Intent, recipient: str) -> dict[str, o
         else None
     )
     # A malformed receipt field fails the whole observation rather than being
-    # silently dropped: the remote node's answer must be exactly what this
-    # reader understands, not approximately so.
+    # silently dropped.
     receipt_field_valid = ("delivery_receipt" not in response) or receipt is not None
     valid_failure = (
         set(response) <= base | {"reason", "delivery_receipt"}
@@ -6894,10 +6721,9 @@ def _remote_receiving_observation(intent: Intent, recipient: str) -> dict[str, o
 def inspect_remote_receiving(
     root: Path, *, event_id: str, target_key: str, target_generation: str
 ) -> dict[str, object]:
-    """Answer one ACL-permitted broker inspect with this node's own read-only
-    receiving observation as closed body-free fields. The remote requester
-    re-derives every verdict locally; nothing here is enqueued, authorized,
-    woken, acknowledged, or reordered.
+    """Answer one ACL-permitted broker inspect with this node's read-only observation.
+
+    The requester re-derives every verdict locally; nothing here changes state.
     """
 
     identifier = valid_uuid(event_id, "event id")
@@ -6909,9 +6735,8 @@ def inspect_remote_receiving(
         "status": "INSPECTED",
         "event_id": identifier,
     }
-    # This node's own durable transport receipt is proof independent of courier
-    # liveness; it rides the same exact (event, target) binding the requester
-    # already authenticated, and carries no message content.
+    # This node's own transport receipt is proof independent of courier liveness;
+    # it uses the same (event, target) binding the requester authenticated.
     try:
         receipt = DeliveryReceiptStore(root).receipt_for(
             event_id=identifier, target_key=target_key, target_generation=generation
@@ -6941,9 +6766,8 @@ def inspect_remote_receiving(
     return answer
 
 
-# Custody values a late transport receipt may still settle. Decided rows never
-# change: a receipt cannot launder or alter a recorded result, and
-# RESOLVED_BY_OWNER is settled by the transport's mark precedence, not here.
+# Custody values a late transport receipt may still settle. Known results never
+# change; RESOLVED_BY_OWNER is settled by the transport's mark precedence.
 _LATE_UPGRADABLE_STATUSES: Final = frozenset({"PENDING", "REMOTE_AUTHORIZED", "UNKNOWN_DELIVERY"})
 
 
@@ -6961,15 +6785,12 @@ def _receipt_late_flag(root: Path, intent: Intent) -> bool:
 
 
 def _confirm_transport_receipt(root: Path, intent: Intent) -> tuple[Intent, bool]:
-    """Settle undecided custody on the transport's own exact receipt, once.
+    """Settle an unknown result from the transport's own exact receipt, once.
 
-    A courier records its durable receipt before answering an accept request,
-    so a caller that timed out or died still finds the decided proof here.
-    Only an exact (event id, target key, target generation) match upgrades
-    custody; nothing is sent, replayed, woken, or guessed, and an absent or
-    unrelated receipt changes nothing. The receipt is annotated so the late
-    confirmation stays visible on later reads. Returns the row to report and
-    whether a durable upgrade just happened.
+    A courier records its receipt before answering, so a caller that timed out or
+    died still finds the proof here. Only an exact (event id, target key, target
+    generation) match upgrades the row, and the receipt is marked late so later reads
+    show it. Returns the row to report and whether an upgrade happened.
     """
     if intent.status not in _LATE_UPGRADABLE_STATUSES:
         return intent, _receipt_late_flag(root, intent)
@@ -6988,8 +6809,8 @@ def _confirm_transport_receipt(root: Path, intent: Intent) -> tuple[Intent, bool
     try:
         IntentStore(root).mark(intent.event_id, "TRANSPORT_ACCEPTED")
     except (ChatError, OSError):
-        # An unwritable store cannot durably settle the row; report the
-        # recorded custody rather than failing the whole status read.
+        # An unwritable store cannot durably settle the row; report the recorded state
+        # rather than failing the whole status read.
         return intent, False
     # The durable upgrade already landed; the lateness annotation is
     # best-effort bookkeeping on top of it.
@@ -7025,17 +6846,16 @@ def _event_status_payload(
         payload["delivery_observation"] = "pre_effect_rejected"
         return payload
     if intent.status in _LATE_UPGRADABLE_STATUSES:
-        # The receiving node attests its own durable transport receipt over the
-        # authenticated inspect channel; the same exact (event, target) binding
-        # applies, so this is still transport proof, never a guess.
+        # The receiving node reports its own transport receipt over the authenticated
+        # inspect channel under the same (event, target) binding, so this is still proof.
         observation = payload["receiving_observation"]
         receipt = observation.get("delivery_receipt") if isinstance(observation, dict) else None
         if isinstance(receipt, dict) and receipt.get("event_id") == intent.event_id:
             try:
                 IntentStore(root).mark(intent.event_id, "TRANSPORT_ACCEPTED")
             except (ChatError, OSError):
-                # The remote proof is real, but an unwritable store cannot
-                # durably settle it; report the recorded custody instead.
+                # The remote proof is real, but an unwritable store cannot durably settle it;
+                # report the recorded state instead.
                 return payload
             payload["status"] = "TRANSPORT_ACCEPTED"
             payload["confirmed_late"] = True
@@ -7068,11 +6888,12 @@ def event_status(
 def owner_event_status(
     root: Path, event_id: str, *, recipient: str | None = None
 ) -> dict[str, object]:
-    """Body-free status for one owner-side event id. It reads the same durable
-    row and volatile receiving observation as ``event_status`` and can record
-    one proven late transport receipt as custody -- nothing is sent, woken,
-    acknowledged, or guessed. ``recipient`` asks the exact remote node that
-    presented the recorded target for its own read."""
+    """Body-free status for one owner-side event id.
+
+    Reads the same row and observation as ``event_status`` and may record a proven
+    late transport receipt; nothing is sent or woken. ``recipient`` asks that exact
+    remote node for its own read.
+    """
 
     identifier = valid_uuid(event_id, "event id")
     intent = IntentStore(root).lookup(identifier)
@@ -7086,7 +6907,7 @@ CODEX_STOP_FINISH_MARGIN_SECONDS: Final = 0.05
 
 
 def _hook_consumer_kind(raw: dict[str, object]) -> CodexConsumerKind:
-    """Use only provider-attested hook metadata as a Stop-time fallback."""
+    """Use only provider-reported hook metadata as a Stop-time fallback."""
     originator = raw.get("originator")
     source = raw.get("source")
     if originator == "codex_exec" or source == "exec":

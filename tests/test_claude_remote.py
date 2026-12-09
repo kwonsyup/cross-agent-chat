@@ -73,7 +73,7 @@ def _write_private_marker(path: Path, value: bytes) -> None:
 
 
 def _terminal_record(**overrides: object) -> dict[str, object]:
-    """The provider's final stream record, measured on Claude Code 2.1.278."""
+    """The provider's final stream record."""
     record: dict[str, object] = {
         "type": "result",
         "subtype": "success",
@@ -460,9 +460,8 @@ def test_claude_binary_keeps_the_recipient_bound_executable(
 
 
 def test_pretool_gate_binds_recipient_and_full_message() -> None:
-    # Used to HMAC-compare the model's transcription against the expected body;
-    # the gate now ignores the proposal and supplies the authoritative
-    # recipient/message/summary from the expected file itself.
+    # The gate ignores the proposal and supplies recipient/message/summary from the
+    # expected file itself.
     message = "one exact body"
     recipient = "API work [ABC123]"
     expected = _expected_gate(recipient, message, SEND_SUMMARY)
@@ -509,8 +508,7 @@ def test_pretool_gate_accepts_bounded_one_line_summary_variants(summary: str) ->
     assert arguments == authoritative_tool_input(recipient, message, summary)
 
 
-# Used to deny `type`/`summary` violations inside the model-transcribed input;
-# the proposal is never inspected now, so summary validation moved to the
+# The proposal is never inspected, so summary validation happens on the
 # sender-declared `expected` file and every violation is a payload mismatch.
 @pytest.mark.parametrize(
     "summary",
@@ -539,9 +537,9 @@ def test_pretool_gate_denies_invalid_expected_summary(summary: object) -> None:
     assert _pretool_resolution(expected, _gate_payload())[0] == "sendmessage_payload_mismatch"
 
 
-# Used to deny malformed model-transcribed fields; the gate now replaces every
-# VALUE, so no proposed value matters. The KEY SET is still constrained, because
-# a provider that merged rather than replaced would let an unsupplied key through.
+# The gate replaces every value, so no proposed value matters. The key set is
+# still constrained: a provider that merged rather than replaced would let an
+# unsupplied key through.
 @pytest.mark.parametrize(
     "tool_input_change",
     [
@@ -660,9 +658,8 @@ def test_pretool_gate_updated_input_is_independent_of_the_proposal(
     assert delivered == [expected_arguments, expected_arguments]
 
 
-# Used to deny when the model's `to`/`recipient` aliases diverged; the proposal
-# is ignored now, so the equivalent guard is that the sender-declared recipient
-# must be an exact `name [TOKEN]` target reference.
+# The proposal is ignored, so the guard is that the sender-declared recipient must
+# be an exact `name [TOKEN]` target reference.
 @pytest.mark.parametrize(
     "recipient",
     [
@@ -714,8 +711,7 @@ def test_pretool_gate_denies_replay_after_consumption(
 
 
 def test_pretool_gate_uses_full_unicode_body_not_cosmetic_preview() -> None:
-    # Used to assert the model's transcription HMAC-matched the full body; the
-    # gate now supplies the body itself, so updatedInput must carry it verbatim.
+    # The gate supplies the body itself, so updatedInput must carry it verbatim.
     message = "e\u0301 family 👨‍👩‍👧‍👦 " + "wide界" * 20
     recipient = "API work [ABC123]"
     expected = _expected_gate(recipient, message, SEND_SUMMARY)
@@ -727,9 +723,8 @@ def test_pretool_gate_uses_full_unicode_body_not_cosmetic_preview() -> None:
     assert arguments["message"].encode("utf-8") == message.encode("utf-8")
 
 
-# Used to deny with sendmessage_message_mismatch when the model's proposed body
-# contained an unpaired surrogate; the proposal is never inspected or delivered
-# now, so the gate allows and substitutes the authoritative arguments.
+# A proposed body with an unpaired surrogate does not matter: the proposal is
+# never inspected or delivered, so the gate allows and substitutes the real arguments.
 def test_pretool_gate_ignores_an_unpaired_surrogate_in_the_proposal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -961,9 +956,8 @@ def test_sendmessage_with_valid_helper_but_no_markers_is_unobserved(
 def test_sendmessage_with_valid_helper_and_denied_marker_is_decided(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The gate denied the courier's call and the complete stream carries no
-    # SendMessage call and no delivered receipt, so nothing provably ran. That
-    # is a decided pre-effect rejection, not an uncertain delivery.
+    # The gate denied the call and the complete stream has no SendMessage call or
+    # receipt, so nothing ran: a pre-effect rejection, not an uncertain delivery.
     stream = "\n".join(
         [
             json.dumps({"type": "system", "subtype": "init", "session_id": "abc"}),
@@ -995,8 +989,8 @@ def test_sendmessage_with_valid_helper_and_denied_marker_is_decided(
 def test_sendmessage_denied_marker_with_a_delivered_receipt_stays_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A denied marker plus a delivered receipt contradict each other: the deny
-    # did not hold, and the event must stay unknown rather than look decided.
+    # A denied marker plus a delivered receipt contradict each other, so the event
+    # stays unknown.
     stream = _sendmessage_receipt_stream(
         authoritative_tool_input("API work [ABC123]", "body", SEND_SUMMARY)
     )
@@ -1024,9 +1018,8 @@ def test_sendmessage_denied_marker_with_a_delivered_receipt_stays_unknown(
 def test_sendmessage_denied_marker_with_a_provider_refusal_surfaces_its_reason(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A denied marker plus the provider's own decided refusal receipt both say
-    # nothing was delivered; the provider's cause-specific reason is the better
-    # report.
+    # A denied marker and the provider's own refusal both say nothing was delivered;
+    # the provider's specific reason is the better report.
     reason = "No agent named 'API work [ABC123]' is reachable."
     stream = _sendmessage_refusal_stream(json.dumps({"success": False, "message": reason}))
 
@@ -1053,8 +1046,8 @@ def test_sendmessage_denied_marker_with_a_provider_refusal_surfaces_its_reason(
 def test_sendmessage_denied_marker_with_an_unreadable_stream_stays_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The gate denied the call but the stream cannot be checked for a delivered
-    # receipt, so the outcome cannot be proven decided.
+    # The gate denied the call but the stream cannot be checked for a receipt, so the
+    # outcome cannot be proven.
     def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         settings = json.loads(command[command.index("--settings") + 1])
         hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -1146,10 +1139,8 @@ def test_sendmessage_helper_stream_failures_are_body_free_and_enum_bound(
 def test_sendmessage_without_a_tool_call_is_decided(
     monkeypatch: pytest.MonkeyPatch, stream: str
 ) -> None:
-    # A complete, readable stream -- ending in the provider's terminal result
-    # record -- without any SendMessage tool call proves the courier finished
-    # without sending: the only delivery path is that tool, so nothing was
-    # delivered and the outcome is decided, not unknown.
+    # A complete stream ending in the terminal result with no SendMessage call proves
+    # nothing was delivered, since that tool is the only delivery path.
     monkeypatch.setattr(
         "cross_agent_chat.claude_runtime.claude_binary", lambda: Path("/usr/bin/false")
     )
@@ -1166,10 +1157,8 @@ def test_sendmessage_without_a_tool_call_is_decided(
     assert not isinstance(error.value, UnknownDeliveryError)
 
 
-# These used to assert that a divergent target, an altered body, or an
-# unexpected field in the model's proposal produced an unknown delivery; the
-# gate now replaces the whole tool input, so none of the logged proposal's
-# contents can affect the delivered arguments.
+# The gate replaces the whole tool input, so a divergent target, altered body, or
+# extra field in the logged proposal cannot affect the delivered arguments.
 @pytest.mark.parametrize(
     "tool_input",
     [
@@ -1209,14 +1198,12 @@ def test_sendmessage_ignores_the_courier_proposal(
     _assert_sendmessage_delivered(monkeypatch, tool_input)
 
 
-# The gate no longer inspects the model's proposal, so the old per-field
-# denials (target/message/type/summary mismatch) collapse into one contract
-# check: sendmessage_payload_mismatch for an invalid expected file or a
-# non-SendMessage event, pretool_gate_denied for unreadable/malformed inputs.
+# Contract checks: sendmessage_payload_mismatch for an invalid expected file or a
+# non-SendMessage event, pretool_gate_denied for unreadable or malformed inputs.
 @pytest.mark.parametrize(
     ("denial", "expected_kind", "payload_kind"),
     [
-        # The pre-repair HMAC schema is now a malformed expected file.
+        # An HMAC-schema expected file is malformed.
         ("sendmessage_payload_mismatch", "legacy_hmac_schema", None),
         ("sendmessage_payload_mismatch", "missing_summary", None),
         ("sendmessage_payload_mismatch", "extra_key", None),
@@ -1280,10 +1267,8 @@ def test_pretool_gate_writes_specific_fixed_denial_marker(
     if payload_kind == "unparseable_payload":
         stdin_text = "{malformed"
     elif payload_kind == "oversized_payload":
-        # Exercises the BYTE cap specifically: valid JSON that stdin can read
-        # whole (under 65537 characters) but whose UTF-8 encoding exceeds 65536
-        # bytes, so resolution is refused by the size guard rather than by a
-        # parse failure. ensure_ascii=False keeps the characters multibyte.
+        # Exercises the byte cap: valid JSON under 65537 characters whose UTF-8 encoding
+        # exceeds 65536 bytes, so the size guard refuses it rather than a parse failure.
         stdin_text = json.dumps({"pad": "\u754c" * 30000}, ensure_ascii=False)
         assert len(stdin_text) <= 65536 < len(stdin_text.encode())
     else:
@@ -1423,9 +1408,8 @@ def test_sendmessage_receipt_requires_exactly_one_sendmessage_use(uses: int) -> 
         parse_sendmessage_receipt(stream)
 
 
-# Used to verify the logged proposal's display-only `summary` was accepted; the
-# receipt no longer inspects tool_use.input at all, so any logged summary — or
-# none — still validates against the successful result alone.
+# The receipt never inspects tool_use.input, so any logged summary, or none,
+# validates against the successful result alone.
 @pytest.mark.parametrize(
     "summary",
     ["Cross Agent Chat", "Different one-line preview", "회신 미리보기"],
@@ -1446,9 +1430,8 @@ def test_sendmessage_receipt_accepts_display_only_summary_variants(
     assert parse_sendmessage_receipt(stream) == message_id
 
 
-# Used to reject proposals carrying control/`summary` violations; the logged
-# tool_use.input is the model's obsolete proposal, so the receipt returns the
-# msg_id regardless of what it contains.
+# The logged tool_use.input is the model's discarded proposal, so the receipt
+# returns the msg_id regardless of what it contains.
 @pytest.mark.parametrize(
     "tool_input_change",
     [
@@ -1545,9 +1528,8 @@ def test_sendmessage_receipt_rejects_result_contract_violations(
         parse_sendmessage_receipt(stream)
 
 
-# Used to reject when the logged tool_use.input body differed from the expected
-# message; the provider records the model's obsolete proposal, so the receipt
-# now validates delivery independent of the logged target and body.
+# The provider logs the model's discarded proposal, so the receipt validates
+# delivery independent of the logged target and body.
 def test_sendmessage_receipt_accepts_placeholder_proposal() -> None:
     message_id = str(uuid4())
     stream = _sendmessage_receipt_stream(
@@ -1656,9 +1638,8 @@ def test_sendmessage_accepts_exact_success_receipt(monkeypatch: pytest.MonkeyPat
     sendmessage("API work [ABC123]", "hello", Path("/usr/bin/false"))
 
 
-# Used to assert the courier prompt embedded the canonical JSON of the real
-# target and body; the courier now receives only unresolvable placeholders, so
-# the real values must appear in the gate's expected file and nowhere else.
+# The courier receives only unresolvable placeholders; the real target and body
+# appear in the gate's expected file and nowhere else.
 def test_sendmessage_prompt_contains_only_unresolvable_placeholders(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1674,8 +1655,8 @@ def test_sendmessage_prompt_contains_only_unresolvable_placeholders(
         expected_path = Path(tokens[tokens.index("--expected") + 1])
         expected = json.loads(expected_path.read_text(encoding="utf-8"))
         assert expected == _expected_gate(target, message, SEND_SUMMARY)
-        # The gate file now holds the plaintext body: private mode, private dir,
-        # and no world-writable ancestor such as /tmp.
+        # The gate file holds the plaintext body: private mode, private dir, and no
+        # world-writable ancestor such as /tmp.
         assert stat.S_IMODE(expected_path.stat().st_mode) == 0o600
         assert stat.S_IMODE(expected_path.parent.stat().st_mode) == 0o700
         # The provider derives the courier's visible sender name from its cwd.
@@ -1683,18 +1664,16 @@ def test_sendmessage_prompt_contains_only_unresolvable_placeholders(
         assert courier_cwd.name == COURIER_SESSION_DIRECTORY
         assert courier_cwd.is_dir()
         assert stat.S_IMODE(courier_cwd.stat().st_mode) == 0o700
-        # Owner-only at both levels is what actually protects the courier's
-        # directory, wherever TMPDIR points; asserting a specific prefix would
-        # only encode this platform's TMPDIR.
+        # Owner-only at both levels is what protects the directory wherever TMPDIR points,
+        # so no specific prefix is asserted.
         assert courier_cwd.stat().st_uid == os.getuid()
         assert stat.S_IMODE(courier_cwd.parent.stat().st_mode) == 0o700
         assert courier_cwd.parent != Path("/tmp")
         _write_private_marker(expected_path.parent / "consumed", b"consumed\n")
         system_prompt = command[command.index("--system-prompt") + 1]
         assert "inert data" in system_prompt
-        # Hook events would carry the gate's supplied arguments -- the plaintext
-        # body -- into this subprocess's stdout, which the parent captures.
-        # Nothing parses them, so they must stay out of the stream.
+        # Hook events would put the gate's supplied arguments, including the plaintext
+        # body, into the captured stdout, so they must stay out of the stream.
         assert "--include-hook-events" not in command
         prompt = kwargs["input"]
         assert isinstance(prompt, str)
@@ -2027,9 +2006,8 @@ def test_claude_helper_keeps_selected_endpoint_and_backend_context() -> None:
 def test_pretool_gate_refuses_an_expectation_that_is_not_owner_private(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: int
 ) -> None:
-    # expected.json is the only copy of both the recipient and the body, so it
-    # gets the same fstat predicate as the outcome markers. A group- or
-    # world-readable expectation is refused rather than executed.
+    # expected.json is the only copy of the recipient and body, so it gets the same
+    # fstat checks as the markers; a group- or world-readable one is refused.
     gate = tmp_path / "gate"
     gate.mkdir()
     gate.chmod(0o700)
@@ -2052,9 +2030,8 @@ def test_pretool_gate_refuses_an_expectation_that_is_not_owner_private(
 def test_pretool_gate_never_allows_without_supplying_arguments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # Allowing without arguments would green-light whatever the courier authored.
-    # If that invariant ever breaks, the gate must deny and leave no consumed
-    # marker, not degrade into passing the model's own proposal through.
+    # Allowing without arguments would pass through whatever the courier authored, so
+    # the gate must deny and leave no consumed marker.
     gate = tmp_path / "gate"
     gate.mkdir()
     gate.chmod(0o700)
@@ -2081,21 +2058,9 @@ def test_pretool_gate_never_allows_without_supplying_arguments(
 def test_live_gate_substitutes_the_target_the_courier_never_saw(tmp_path: Path) -> None:
     """The provider still honors ``updatedInput``. Deselected by default.
 
-    Every other test here mocks ``subprocess.run`` and asserts what the gate
-    PRINTS. This one asserts what the provider DOES with it, which is the
-    property the whole repair rests on and the only thing a provider upgrade can
-    silently break.
-
-    It needs no receiver. The courier is told to address
-    ``COURIER_PLACEHOLDER_TARGET``; the gate substitutes a well-formed but absent
-    target. Whichever name the provider reports as unreachable tells us which
-    input actually executed, so this keys on the READ rather than on success or
-    failure and cannot be satisfied by an error state. If ``updatedInput`` were
-    dropped, the provider would report the placeholder and this fails.
-
-    Measured on Claude Code 2.1.274 (2026-09-17) alongside three live deliveries
-    of 433 B, 815 B and 8835 B bodies, each byte-exact at the receiver, plus a
-    hook-removed control that reported the placeholder as unreachable.
+    The courier addresses ``COURIER_PLACEHOLDER_TARGET`` and the gate substitutes a
+    well-formed but absent target; whichever name the provider reports unreachable
+    shows which input ran. If ``updatedInput`` were dropped, this fails.
 
     Run with: pytest -m live tests/test_claude_remote.py
     """
@@ -2123,9 +2088,8 @@ def test_live_gate_substitutes_the_target_the_courier_never_saw(tmp_path: Path) 
 
     with (
         mock.patch.object(subprocess, "run", capture),
-        # The provider answers that the substituted target is unreachable, which
-        # is a decided non-delivery, not an uncertain one. This also exercises
-        # that classification against the real provider rather than a fixture.
+        # The substituted target is unreachable, a known non-delivery; this also checks
+        # that classification against the real provider.
         pytest.raises(ClaudeSendMessageRefused) as refused,
     ):
         sendmessage(absent, "live gate regression probe", shim)
@@ -2151,13 +2115,9 @@ def test_live_gate_substitutes_the_target_the_courier_never_saw(tmp_path: Path) 
 def test_authoritative_tool_input_key_set_is_pinned_to_a_measured_provider_shape() -> None:
     """Pin the argument shape so a silent edit shows up as a visible diff.
 
-    This asserts nothing about the provider. The shape was measured by capturing
-    a real PreToolUse payload on Claude Code 2.1.274 (2026-09-17): the provider
-    expands `to` into `recipient`, `message` into `content`, and adds
-    `type: "message"` before the gate observes the call. If a future provider
-    normalizes differently, re-measure with a capture-only hook and update this
-    set together with `authoritative_tool_input`; the live test above is what
-    will tell you it broke.
+    The provider expands `to` into `recipient`, `message` into `content`, and adds
+    `type: "message"` before the gate sees the call. Update this together with
+    `authoritative_tool_input`; the live test above detects a provider change.
     """
     arguments = authoritative_tool_input("API work [ABC123]", "body", SEND_SUMMARY)
 
@@ -2192,11 +2152,9 @@ def _sendmessage_refusal_stream(result_text: str) -> str:
 
 
 def test_receipt_treats_a_reported_non_delivery_as_decided_not_unknown() -> None:
-    # Exactly one SendMessage ran and the gate was consumed exactly once, both
-    # established before this parse. The provider then answered that it did not
-    # deliver and carried no message id, so nothing was created. Reporting that
-    # as UNKNOWN froze an event that provably delivered nothing, which is what
-    # drove the hand relays in the field reports.
+    # Exactly one SendMessage ran and the gate was consumed once; the provider said it
+    # did not deliver and returned no message id, so nothing was created and the
+    # result must not be reported as UNKNOWN.
     stream = _sendmessage_refusal_stream(
         json.dumps(
             {
@@ -2215,9 +2173,8 @@ def test_receipt_treats_a_reported_non_delivery_as_decided_not_unknown() -> None
 
 
 def test_receipt_treats_a_refusal_with_a_display_rendering_as_decided() -> None:
-    # Claude Code 2.1.278 emits the same decided refusal with a `display` key
-    # carrying the refusal text rendered for a UI surface. The key cannot mark
-    # an effect -- only `msg_id` can -- so the refusal stays decided.
+    # A refusal may also carry `display`, the UI rendering of its text. Only `msg_id`
+    # can mark an effect, so the refusal is still known.
     reason = "No agent named 'Gone [ABC123]' is reachable."
     stream = _sendmessage_refusal_stream(
         json.dumps(
@@ -2236,8 +2193,8 @@ def test_receipt_treats_a_refusal_with_a_display_rendering_as_decided() -> None:
 
 
 def test_receipt_keeps_a_refusal_with_a_nonstring_display_uncertain() -> None:
-    # A `display` value that is not the provider's string rendering is not the
-    # observed contract and stays unknown.
+    # A `display` value that is not a string rendering is outside the contract and
+    # stays unknown.
     stream = _sendmessage_refusal_stream(
         json.dumps({"success": False, "message": "gone", "display": 7})
     )
@@ -2261,9 +2218,8 @@ def test_receipt_keeps_a_refusal_with_a_nonstring_display_uncertain() -> None:
     ],
 )
 def test_receipt_keeps_an_ambiguous_outcome_uncertain(result_text: str) -> None:
-    # Only the exact refusal contract is decided. Anything else -- including a
-    # failure that still carries a message id, meaning something was created --
-    # must stay uncertain rather than be promoted to a definite non-delivery.
+    # Only the exact refusal contract counts. Anything else, including a failure that
+    # still carries a message id, stays uncertain.
     stream = _sendmessage_refusal_stream(result_text)
 
     with pytest.raises(ChatError) as caught:
@@ -2284,11 +2240,8 @@ def test_pretool_gate_denies_a_proposal_carrying_a_key_it_does_not_supply(
 ) -> None:
     """The supplied arguments are expected to replace the proposal wholesale.
 
-    Nothing here can observe whether a provider replaces or merges: every key the
-    gate supplies wins either way, so only an UNSUPPLIED key would reveal the
-    difference -- and under merge it would ride along onto a real delivery.
-    Constraining the proposal's key set makes that question irrelevant instead of
-    assumed, and it keeps holding across provider upgrades.
+    A merge would only show through an unsupplied key riding onto a real delivery,
+    so constraining the proposal's key set keeps the gate safe either way.
     """
     expected = _expected_gate("API work [ABC123]", "one exact body", SEND_SUMMARY)
     tool_input: dict[str, object] = {
@@ -2305,8 +2258,8 @@ def test_pretool_gate_denies_a_proposal_carrying_a_key_it_does_not_supply(
 
 
 def test_pretool_gate_denies_an_expectation_over_the_product_message_bound() -> None:
-    # The gate is the authority on delivered content, so it re-applies the
-    # product's own bound rather than trusting whoever wrote the expectation.
+    # The gate decides delivered content, so it re-applies the product's own size
+    # bound rather than trusting whoever wrote the expectation.
     expected = _expected_gate("API work [ABC123]", "x" * (16 * 1024 + 1), SEND_SUMMARY)
 
     phase, arguments = _pretool_resolution(expected, _gate_payload())
@@ -2334,12 +2287,8 @@ def _run_target_discovery(monkeypatch: pytest.MonkeyPatch, listing: str) -> None
 
 
 def test_listing_target_refs_pins_the_exact_row_shape() -> None:
-    # Measured on Claude Code 2.1.274 and re-confirmed from the listing
-    # builder embedded in the installed 2.1.278 binary: two leading spaces,
-    # the printable `name [ref]` address, then `  ·  ` columns led by the
-    # kind. This text form is the only documented SendMessage address for a
-    # cross-session peer ("the name IS the address; there is no separate
-    # address syntax" -- the provider's own tool description).
+    # Two leading spaces, the `name [ref]` address, then `  ·  ` columns led by the
+    # kind. This is the only SendMessage address for a cross-session peer.
     assert _listing_target_refs("  API work [a1b2c3]  ·  interactive  ·  idle", "API work") == [
         "API work [a1b2c3]"
     ]
@@ -2385,17 +2334,15 @@ def test_listing_target_refs_reports_every_live_namesake_row() -> None:
     ],
 )
 def test_listing_target_refs_skips_nonconforming_namesakes(neighbor: str) -> None:
-    # A namesake row outside the measured shape never competes with the exact
-    # live row, and never fails the targeted lookup: it is skipped, not
-    # approximated.
+    # A namesake row outside the expected shape never competes with the exact live
+    # row and never fails the lookup: it is skipped.
     listing = f"  API work [a1b2c3]  ·  interactive  ·  idle\n{neighbor}"
     assert _listing_target_refs(listing, "API work") == ["API work [a1b2c3]"]
 
 
 def test_listing_target_refs_counts_a_trailing_space_namesake_as_ambiguous() -> None:
-    # A trailing space still fits the measured row shape, so the row counts as
-    # a live namesake and discovery fails as ambiguous rather than risk the
-    # wrong target.
+    # A trailing space still fits the row shape, so the row is a live namesake and
+    # discovery fails as ambiguous rather than risk the wrong target.
     listing = (
         "  API work [a1b2c3]  ·  interactive  ·  idle\n"
         "  API work [d4e5f6]  ·  interactive  ·  idle "
@@ -2546,9 +2493,8 @@ def test_targeted_claude_agents_ignores_unknown_fields_on_the_selected_row(
 
 
 def test_targeted_claude_agents_rejects_a_malformed_selected_row(tmp_path: Path) -> None:
-    # A row matching the requested session id but missing a required field is
-    # not skipped like a neighbor: the selected identity itself is unusable,
-    # so the lookup fails rather than guess.
+    # A row matching the requested session but missing a required field makes the
+    # selected identity unusable, so the lookup fails rather than guess.
     session_id = str(uuid4())
     payload = json.dumps([{"sessionId": session_id, "kind": "interactive", "cwd": str(tmp_path)}])
     with pytest.raises(ChatError, match="invalid"):
@@ -2616,10 +2562,8 @@ def _sendmessage_result_stream(result: object) -> str:
     ],
 )
 def test_sendmessage_receipt_rejects_any_extra_key(extra_key: str) -> None:
-    # The receipt is the only evidence of delivery and the parser has no
-    # expected recipient to check an extra field against, so ANY key beside
-    # the success triple -- authoritative-looking or not -- is uncertain,
-    # never success. Fails on the rejected additive-tolerance extension.
+    # The receipt is the only delivery evidence and there is nothing to check an
+    # extra field against, so any key beside the success triple is uncertain.
     message_id = str(uuid4())
     receipt = {
         "success": True,
@@ -2673,9 +2617,8 @@ def test_sendmessage_receipt_rejects_incomplete_or_mistyped_contracts(
 def test_sendmessage_receipt_keeps_a_noncanonical_refusal_unknown(
     receipt: dict[str, object],
 ) -> None:
-    # The decided refusal contract is exactly {success, message} -- the shape
-    # observed on Claude Code 2.1.274 and still emitted by 2.1.278. A refusal
-    # carrying anything else is not that contract and stays unknown.
+    # The refusal contract is exactly {success, message} plus optional `display`; a
+    # refusal carrying anything else stays unknown.
     with pytest.raises(ChatError) as caught:
         parse_sendmessage_receipt(_sendmessage_result_stream(receipt))
 

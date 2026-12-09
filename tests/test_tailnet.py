@@ -2276,8 +2276,7 @@ def test_exact_token_send_never_waits_on_a_silent_unrelated_peer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A scoped token asks only its pinned node; a silent neighbor is never
-    contacted, so it cannot hold the send hostage the way the 19 Sep roster
-    collector did."""
+    contacted, so it cannot hold the send hostage."""
     owner = "100.64.0.11"
     silent = "100.64.0.12"
     handle = session_key("claude", str(uuid4()))
@@ -2945,9 +2944,8 @@ def test_remote_receive_probes_only_the_addressed_generation(
 ) -> None:
     """An unrelated courier's health must not stand between receive and match.
 
-    The full-roster scan a receive used to run could spend the discovery
-    budget on routes the envelope could never select; the pinned target
-    generation scopes the probe to the one session that could carry it.
+    The pinned target generation scopes the probe to the one session that could
+    carry the envelope.
     """
     target = Route.create(
         provider="codex",
@@ -3732,10 +3730,8 @@ def _loaded_broker(
 ) -> tuple[Path, Route, Route, str, str, list[dict[str, object]]]:
     """A broker with many routes whose non-target couriers answer slowly.
 
-    The requester keeps a shrunken per-node budget the way the incident's real
-    budget expired: the broker's full-roster answer outlives the requester's
-    socket timeout, so the answer is computed but lost. A requester-side
-    timeout or a broker-side invalid-request close both surface as
+    The requester's per-node budget is shorter than the full-roster answer, so the
+    answer is computed but lost; either side's failure surfaces as
     UnknownDeliveryError, matching request_tailnet's wire semantics.
     """
     broker_root = tmp_path / "broker"
@@ -3822,11 +3818,8 @@ def test_send_to_an_exact_handle_does_not_wait_for_a_full_loaded_roster(
 ) -> None:
     """An exact-handle send must not need a loaded node's complete roster.
 
-    Reproduces the 19 Sep incident: ~30 routes with slow couriers made the
-    broker's full-roster answer outlive the requester's per-node budget, so an
-    exact-handle send failed pre-effect with "remote peer discovery is
-    incomplete" while the target's own courier was healthy. The handle-bound
-    variant lets the broker answer after validating only the owning route.
+    With ~30 slow couriers the full-roster answer outlives the requester's per-node
+    budget; the handle-bound variant lets the broker validate only the owning route.
     """
     root, source, _target, handle, token, calls = _loaded_broker(tmp_path, monkeypatch)
 

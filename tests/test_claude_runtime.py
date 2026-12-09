@@ -1,14 +1,4 @@
-"""Claude courier outcome classification: decided pre-effect proof requirements.
-
-The unconsumed-gate path may only conclude a decided non-delivery when the
-helper stream is semantically complete: it ends with the provider's terminal
-``result`` record, and the tool graph before it is closed and ordered -- every
-tool_result names one earlier SendMessage use, every use is SendMessage (the
-courier's only tool), and nothing contradicts the evidence. An absent or
-partial terminal, records after the terminal, orphan or duplicate records, a
-receipt still carrying an effect marker, or an uncheckable payload all keep
-the outcome unknown.
-"""
+"""Claude courier outcome classification: what proves a pre-effect refusal."""
 
 from __future__ import annotations
 
@@ -55,7 +45,7 @@ def _write_private_marker(path: Path, value: bytes) -> None:
 
 
 def _terminal_record(**overrides: object) -> dict[str, object]:
-    """The provider's final stream record, measured on Claude Code 2.1.278."""
+    """The provider's final stream record."""
     record: dict[str, object] = {
         "type": "result",
         "subtype": "success",
@@ -138,10 +128,8 @@ def _outcome(
 ) -> ChatError | None:
     """Run one courier send against a synthetic stream and capture its outcome.
 
-    ``denied`` writes the gate's private denied marker and ``consumed`` the
-    consumed marker inside the fake run, exactly where the real hook would
-    have written them. Returns the raised classification error, or None when
-    the send was accepted.
+    ``denied``/``consumed`` write the gate's markers inside the fake run, where the
+    real hook would. Returns the raised classification error, or None if accepted.
     """
 
     def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
@@ -180,7 +168,7 @@ def _assert_refused(error: ChatError | None, reason_part: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Terminal record: no decided refusal without the provider's final result.
+# Terminal record: no known refusal without the provider's final result.
 
 
 @pytest.mark.parametrize(
@@ -510,9 +498,8 @@ def test_denied_marker_with_correlated_success_is_unknown(
 def test_denied_marker_with_msg_id_result_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A correlated result that reports failure yet still carries a message id
-    # is contradictory: msg_id is the only effect marker in this protocol, so
-    # something may have been created despite the deny.
+    # A failed result that still carries a message id is contradictory: msg_id is the
+    # only effect marker, so something may have been created despite the deny.
     stream = _stream(
         _record(_sendmessage_use()),
         _record(
@@ -545,9 +532,8 @@ def test_denied_marker_with_msg_id_result_is_unknown(
 def test_denied_marker_with_unknown_result_shape_is_unknown(
     monkeypatch: pytest.MonkeyPatch, payload: object
 ) -> None:
-    # A result that is not the measured canonical refusal cannot be proven to
-    # carry no effect; only the exact {success,message[,display]} contract is
-    # decided denial evidence.
+    # Only the exact {success,message[,display]} refusal proves no effect; any other
+    # result cannot.
     stream = _stream(
         _record(_sendmessage_use()),
         _record(_result("tool-1", payload), record_type="user"),
@@ -590,9 +576,8 @@ def test_denied_marker_with_uncheckable_result_is_unknown(
 def test_denied_marker_with_arbitrary_error_result_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # An is_error tool_result carrying arbitrary text is not non-effect
-    # evidence: its payload cannot be scanned for a receipt, so the denial
-    # cannot be proven.
+    # An is_error tool_result with arbitrary text cannot be scanned for a receipt, so
+    # the denial cannot be proven.
     stream = _stream(
         _record(_sendmessage_use()),
         _record(
@@ -610,9 +595,8 @@ def test_denied_marker_with_arbitrary_error_result_is_unknown(
 def test_denied_marker_with_bare_use_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The marker proves the gate was told to deny; it does not prove the
-    # provider's denial completed. A use with no result is an incomplete call,
-    # not a measured denial.
+    # The marker shows the gate was told to deny, not that the denial completed; a use
+    # with no result is an incomplete call.
     stream = _stream(
         _record(_sendmessage_use()),
         _terminal_record(),
@@ -712,9 +696,8 @@ def test_is_error_result_is_unknown_on_both_paths(
 def test_consumed_gate_with_null_is_error_receipt_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # An explicit JSON null is_error is a present non-boolean flag, not an
-    # absent one: it may conceal an errored result the payload cannot check,
-    # so an otherwise exact success receipt stays uncheckable.
+    # An explicit null is_error is a present non-boolean flag, so an otherwise exact
+    # success receipt stays uncheckable.
     result = _success_receipt("tool-1")
     result["is_error"] = None
     stream = _stream(
@@ -731,8 +714,8 @@ def test_consumed_gate_with_null_is_error_receipt_is_unknown(
 def test_denied_marker_with_null_is_error_refusal_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The same present null flag on the canonical refusal payload: the denial
-    # cannot be decided from a result block whose error flag cannot be checked.
+    # The same null flag on the canonical refusal: the denial cannot be known from a
+    # block whose error flag cannot be checked.
     reason = "No agent named 'API work [ABC123]' is reachable."
     result = _result("tool-1", {"success": False, "message": reason})
     result["is_error"] = None
@@ -805,9 +788,8 @@ def test_denied_marker_with_null_is_error_refusal_is_unknown(
 def test_unclosed_result_block_is_unknown_on_both_paths(
     monkeypatch: pytest.MonkeyPatch, result: dict[str, object]
 ) -> None:
-    # The measured result block is exactly {type, tool_use_id, content} plus an
-    # optional boolean is_error, and its content is exactly one {type, text}
-    # block. Sibling blocks or unlisted keys are never filtered away.
+    # The result block is exactly {type, tool_use_id, content} plus optional boolean
+    # is_error, with content exactly one {type, text} block. Nothing is filtered away.
     stream = _stream(
         _record(_sendmessage_use()),
         _record(result, record_type="user"),
@@ -912,14 +894,13 @@ def test_unclosed_result_block_is_unknown_on_both_paths(
 def test_wrong_role_or_unknown_shape_is_unknown_on_both_paths(
     monkeypatch: pytest.MonkeyPatch, records: list[dict[str, object]]
 ) -> None:
-    # Tool evidence belongs to its measured role: uses in assistant records,
-    # results alone in user records, nothing tool-bearing elsewhere. Unknown
+    # Tool uses belong in assistant records and results alone in user records. Unknown
     # record or block types are uncheckable even without a recognized tool.
     _assert_unknown_on_both_paths(monkeypatch, _stream(*records))
 
 
 # ---------------------------------------------------------------------------
-# Decided controls: complete measured evidence stays decided or accepted.
+# Controls: complete, valid evidence stays a known refusal or acceptance.
 
 
 @pytest.mark.parametrize(
@@ -954,8 +935,8 @@ def test_denied_marker_with_complete_stream_and_no_uses_is_decided(
 def test_denied_marker_with_canonical_refusal_is_decided(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The measured provider denial: gate marker plus the complete stream's
-    # canonical {success,message} refusal for the observed call.
+    # The provider denial: gate marker plus the complete stream's canonical
+    # {success,message} refusal for the observed call.
     reason = "No agent named 'API work [ABC123]' is reachable."
     stream = _stream(
         _record(_sendmessage_use()),
@@ -1082,9 +1063,8 @@ def test_consumed_gate_with_canonical_refusal_is_decided(
 def test_consumed_gate_with_measured_metadata_is_accepted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Harmless variation inside the measured contract stays accepted: a
-    # rate_limit_event record, volatile outer metadata keys, agreeing message
-    # roles, inert text/reasoning blocks and an explicit is_error:false.
+    # Harmless variation stays accepted: a rate_limit_event record, volatile outer
+    # metadata keys, agreeing roles, text/reasoning blocks, and is_error:false.
     stream = _stream(
         _init_record(),
         {"type": "rate_limit_event", "rate_limit": {"resets_at": 1758.0}},
@@ -1140,9 +1120,8 @@ def test_denied_marker_with_measured_metadata_is_decided(
 
 
 # ---------------------------------------------------------------------------
-# Claude Code 2.1.292 provider normalization: the gate admits the measured
-# `recipient_kind` discriminator, constrains it to the `name [ref]` kind, and
-# still fails closed on every uncheckable shape.
+# Provider normalization: the gate admits the `recipient_kind` discriminator,
+# limits it to the `name [ref]` kind, and still fails closed on uncheckable shapes.
 
 
 def _expected() -> dict[str, object]:
@@ -1170,18 +1149,17 @@ def _gate_payload(tool_input: dict[str, object] | None = None) -> dict[str, obje
 
 
 def _measured_2_1_292_tool_input() -> dict[str, object]:
-    """The normalized proposal Claude Code 2.1.292 presents to PreToolUse.
+    """The normalized proposal Claude Code presents to PreToolUse.
 
-    Measured on the installed 2.1.292 binary: the provider expands `to` into
-    `recipient` plus the `recipient_kind` discriminator and `message` into
-    `content` before the hook observes the call.
+    The provider expands `to` into `recipient` plus `recipient_kind`, and `message`
+    into `content`, before the hook sees the call.
     """
     return {**_placeholder_tool_input(), "recipient_kind": "name"}
 
 
 def test_pretool_gate_accepts_measured_recipient_kind_normalization() -> None:
-    # The provider's own 2.1.292 normalization adds `recipient_kind` to the
-    # observed tool_input; the gate must not deny the provider's own shape.
+    # The provider's normalization adds `recipient_kind` to the observed tool_input;
+    # the gate must not deny the provider's own shape.
     phase, arguments = _pretool_resolution(
         _expected(), _gate_payload(_measured_2_1_292_tool_input())
     )
@@ -1196,9 +1174,8 @@ def test_pretool_gate_accepts_measured_recipient_kind_normalization() -> None:
     ids=["uuid", "session_id", "session", "empty", "null", "int", "bool"],
 )
 def test_pretool_gate_denies_a_recipient_kind_that_is_not_name(kind: object) -> None:
-    # `recipient_kind` is routing metadata: an unchecked value could resolve
-    # the authoritative `name [ref]` address differently under a merging
-    # provider, so only the measured "name" kind may ride along unsupplied.
+    # An unchecked `recipient_kind` could resolve the `name [ref]` address differently
+    # under a merging provider, so only "name" may ride along unsupplied.
     tool_input = {**_placeholder_tool_input(), "recipient_kind": kind}
 
     phase, arguments = _pretool_resolution(_expected(), _gate_payload(tool_input))
@@ -1227,12 +1204,9 @@ def test_pretool_gate_allows_a_2_1_292_normalized_payload(
 def test_denied_marker_with_2_1_292_hook_denial_stream_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Measured on Claude Code 2.1.292: a hook-denied SendMessage produces a
-    # tool_result whose content is the denial text as a bare string flagged
-    # is_error. That payload cannot be scanned for an effect marker, so the
-    # outcome stays fail-closed unknown -- the field-observed
-    # claude_helper_stream_invalid surface -- even though the gate's own
-    # marker records exactly why it denied.
+    # A hook-denied SendMessage yields an is_error tool_result whose content is the
+    # bare denial text. It cannot be scanned for an effect marker, so the outcome stays
+    # unknown (claude_helper_stream_invalid) even though the gate recorded why it denied.
     use: dict[str, object] = {
         "type": "tool_use",
         "id": "tool-1",
@@ -1274,9 +1248,8 @@ def test_denied_marker_with_2_1_292_hook_denial_stream_is_unknown(
 def test_consumed_gate_with_2_1_292_measured_stream_is_decided(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The executed-path stream measured on Claude Code 2.1.292 still fits the
-    # contract: caller/recipient_kind extras on the use record, volatile outer
-    # metadata, and the canonical {success, message} refusal payload.
+    # The executed-path stream still fits the contract: caller/recipient_kind extras on
+    # the use record, volatile outer metadata, and the canonical refusal payload.
     reason = "No agent named 'cross-agent-chat-courier [000000]' is reachable."
     use: dict[str, object] = {
         "type": "tool_use",

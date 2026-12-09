@@ -1161,8 +1161,7 @@ def run(arguments: argparse.Namespace) -> int:
             print("Delivery intent records remain available for owner inspection.")
     elif command == "peers":
         if arguments.json:
-            # The JSON contract stays exactly as it was: no extra request
-            # metadata, no extra fields.
+            # The JSON contract has no extra request metadata or fields.
             print(
                 json.dumps(
                     peers(state_root(), include_remote=not arguments.local_only),
@@ -1177,11 +1176,9 @@ def run(arguments: argparse.Namespace) -> int:
                 include_delivery_mechanism=True,
             )
             for peer_item in cast(list[dict[str, str]], peer_result["peers"]):
-                # One alias can name several live Devin sessions, so the title
-                # (or the session's synthetic label), the observed receiving
-                # mode, and the negotiated current restriction keep every row
-                # distinguishable. All three stay display-only hints; selection
-                # still uses the exact JSON handle, never a label.
+                # One alias can name several live Devin sessions, so the title (or synthetic
+                # label), receiving mode, and current restriction keep rows distinguishable. All
+                # are display hints; selection uses the exact JSON handle.
                 print(
                     "\t".join(
                         [

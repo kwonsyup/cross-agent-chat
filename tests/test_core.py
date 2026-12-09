@@ -92,11 +92,7 @@ def route(
 
 
 def wait_for_courier_socket(path: Path, timeout: float = 10.0) -> None:
-    """Wait until a courier socket is usable, not merely present.
-
-    The path exists between bind() and the 0600 chmod; require_socket rightly
-    rejects that transient state, so existence alone is not a readiness signal.
-    """
+    """Wait until a courier socket is usable, not merely present (bind precedes chmod)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -202,8 +198,8 @@ def test_devin_registry_is_separate_from_legacy_route_file(tmp_path: Path) -> No
     stored = json.loads(registry.devin_path.read_text())
     assert stored[0]["provider"] == "devin"
 
-    # A v0.2.1/v0.2.0 reader loads routes.json directly and retains its
-    # Claude/Codex-only schema when Devin is present in the new sidecar.
+    # An older reader loads routes.json directly and keeps its Claude/Codex-only
+    # schema when Devin is present in the sidecar.
     legacy_routes = json.loads(registry.path.read_text())
     assert all(item["provider"] in {"claude", "codex"} for item in legacy_routes)
 
@@ -842,11 +838,10 @@ def test_pre_effect_rejection_does_not_block_fresh_intent(tmp_path: Path) -> Non
 def test_another_sessions_in_flight_send_does_not_block_a_distinct_event(
     tmp_path: Path,
 ) -> None:
-    """2 Oct 2026 dogfood: one lane's PENDING send blocked every other session.
+    """One session's PENDING send must not block other sessions.
 
-    The unresolved gate is per (source, target): a different session's event is
-    a different task, and the recipient courier already serializes effects, so
-    admitting it cannot produce a duplicate delivery of either event.
+    The gate is per (source, target), and the recipient courier serializes effects,
+    so admitting another session's event cannot duplicate either delivery.
     """
     first_source = route(tmp_path, project="lane-c")
     second_source = route(tmp_path, project="lane-w")
@@ -880,7 +875,7 @@ def test_another_sessions_in_flight_send_does_not_block_a_distinct_event(
 def test_same_sender_second_send_to_same_target_is_refused_with_event_guidance(
     tmp_path: Path, status: IntentStatus
 ) -> None:
-    """The gate that remains: one sender must not double-send while undecided."""
+    """One sender must not double-send while its earlier event is unresolved."""
     source = route(tmp_path, project="source")
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
@@ -905,9 +900,8 @@ def test_restarted_generation_of_one_session_is_still_the_same_sender(
 ) -> None:
     """The gate binds the session identity, not one route generation.
 
-    A session that re-registered (new generation, same session id) must still
-    not open a second send toward a recipient its earlier generation left
-    undecided; resolve is the escape for the orphaned row.
+    A re-registered session still cannot open a second send toward a recipient its
+    earlier generation left unresolved; resolve is the escape for that row.
     """
     previous = route(tmp_path, project="source")
     restarted = route(tmp_path, project="source", session_id=previous.session_id)
@@ -926,10 +920,8 @@ def test_restarted_generation_of_one_session_is_still_the_same_sender(
 def test_aged_unresolved_intent_refusal_points_at_owner_resolve(tmp_path: Path) -> None:
     """An aged row is probably orphaned: identify it, then name the disposition.
 
-    Plausible failure: the refusal treats elapsed time as proof the earlier
-    send is gone, or presents `resolve` as cancellation or as a safe-replay
-    instruction. Age is a heuristic; resolve only records the owner's
-    disposition of an outcome that stays uncertain.
+    Age is a heuristic, so the refusal must not treat it as proof or present
+    `resolve` as cancellation or permission to replay.
     """
     source = route(tmp_path, project="source")
     target = route(tmp_path)
@@ -985,7 +977,7 @@ def test_remote_authorization_claims_exactly_one_row_among_same_target_sends(
         first_event: "REMOTE_AUTHORIZED",
         second_event: "PENDING",
     }
-    # A claimed row is decided for the callback: a replayed claim is refused.
+    # A claimed row is no longer pending for the callback: a replayed claim is refused.
     assert not store.claim_remote_authorization(**first_claim)
     # The first sender's credentials cannot reach the second event's row.
     assert not store.claim_remote_authorization(**{**first_claim, "event_id": second_event})
@@ -1005,14 +997,9 @@ def test_an_exact_frame_replay_dedupes_but_a_new_send_is_a_new_attempt(
 ) -> None:
     """Internal busy retries replay the identical frame; chat_send does not.
 
-    Plausible failure: the store folds a second chat_send into the prior
-    event as if it were a retry (hiding a distinct attempt), or a replayed
-    exact frame mints a second intent or re-claims an already claimed row.
-    The two paths must stay separate: an exact-frame replay dedupes on the
-    recorded event, while a fresh send is a new attempt the pair gate
-    adjudicates on its own. That is wire/event dedup only -- minting a new
-    event id never makes equivalent work independent, so semantic no-replay
-    stays the caller's duty, not something the store confers.
+    An exact-frame replay dedupes on the recorded event, while a fresh send is a new
+    attempt the pair gate judges on its own. A new event id never makes equivalent
+    work independent, so avoiding semantic replay stays the caller's duty.
     """
     source = route(tmp_path, project="source")
     target = route(tmp_path)
@@ -1027,9 +1014,8 @@ def test_an_exact_frame_replay_dedupes_but_a_new_send_is_a_new_attempt(
         "payload_digest": "a" * 64,
     }
 
-    # The courier's internal retry of one exact authorize frame claims the
-    # recorded event once; the identical replay cannot claim it again, and a
-    # retry arriving at admission with the same event id mints no new intent.
+    # The courier's retry of one exact authorize frame claims the event once; an
+    # identical replay cannot claim it again or mint a new intent.
     assert store.claim_remote_authorization(**claim)
     assert not store.claim_remote_authorization(**claim)
     with pytest.raises(ChatError, match="event id is unavailable"):
@@ -1042,17 +1028,13 @@ def test_an_exact_frame_replay_dedupes_but_a_new_send_is_a_new_attempt(
         )
     assert [item.event_id for item in store.intents()] == [event_id]
 
-    # A model issuing chat_send again gets no such dedup: even the identical
-    # body is a new attempt, refused by the pair gate while the first is
-    # undecided -- never folded into the first event.
+    # A repeated chat_send gets no such dedup: even the identical body is a new
+    # attempt, refused by the pair gate while the first is unresolved.
     with pytest.raises(ChatError, match="unresolved delivery intent"):
         store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
 
-    # Once the first event's outcome is recorded uncertain, the primitive can
-    # mint a second event for the identical body. That is wire/event dedup
-    # only: a fresh event id does not make equivalent work independent, and
-    # this admission is exactly why the caller must not re-send an uncertain
-    # task -- the store records a new attempt, it does not authorize one.
+    # Once the first outcome is recorded uncertain, a second event for the same body
+    # can be minted. The store records a new attempt; it does not authorize one.
     store.mark(event_id, "UNKNOWN_DELIVERY")
     second = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
     assert second != event_id
@@ -1107,7 +1089,7 @@ def test_concurrent_begins_hold_one_pending_row_per_source_target_pair(
 
 
 def test_pre_change_intents_file_still_loads(tmp_path: Path) -> None:
-    """An intents.json written by v0.4.7 must parse unchanged; the schema is fixed."""
+    """An intents.json in the older v0.4.7 layout must parse unchanged."""
     store = IntentStore(tmp_path / "state")
     recorded = "2026-10-02T12:00:00+00:00"
     fixture = [
@@ -2938,9 +2920,8 @@ def test_claude_courier_health_reports_unavailable(
 def test_claude_courier_health_keeps_a_deliverability_uncertain_row_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # `claude agents --json` exposes no capability field -- only identity and
-    # liveness fields -- so a listed row whose SendMessage reachability is
-    # unproven stays READY and listed; only the send itself can decide.
+    # `claude agents --json` exposes no capability field, so a listed row with unproven
+    # SendMessage reachability stays READY; only the send itself can tell.
     item = route(tmp_path, provider="claude", pid=os.getpid())
     agent = {
         "session_id": item.session_id,
@@ -3374,11 +3355,8 @@ def test_resolve_refuses_an_intent_that_may_still_be_in_flight(
 ) -> None:
     """Resolving a live send would open a duplicate-delivery window.
 
-    Unblocking the target while its send is still running lets the owner start
-    the same work again and have both arrive. Every send is bounded, so a young
-    row may still belong to a running operation; only an aged one is treated as
-    a probable orphan. Age is a heuristic, not proof, which is why a result
-    recorded later still replaces the owner disposition.
+    A young row may still belong to a running send, and unblocking its target would
+    let the owner start the same work again; only an aged row is a probable orphan.
     """
     home = tmp_path / "home"
     home.mkdir()
@@ -3415,9 +3393,8 @@ def test_resolve_does_not_overwrite_a_result_recorded_after_its_check(
 ) -> None:
     """The eligibility check and the owner disposition must be one transition.
 
-    A send that finishes between resolve's read and its write records a decided
-    result. Writing RESOLVED_BY_OWNER from the stale read would erase that
-    result, which is exactly what the "already decided" refusal exists to stop.
+    Writing RESOLVED_BY_OWNER from a stale read would erase a result recorded in
+    between, which the "already decided" refusal exists to stop.
     """
     import fcntl
 
@@ -3429,9 +3406,8 @@ def test_resolve_does_not_overwrite_a_result_recorded_after_its_check(
     finishing: list[threading.Thread] = []
 
     def intents_then_finish_the_send(self: IntentStore) -> list[Intent]:
-        # The running send records its result at resolve's first read. If that
-        # read is unlocked the writer gets in before resolve writes; if it is
-        # locked the writer waits for the lock, as a real concurrent send does.
+        # The running send records its result at resolve's first read: unlocked, the
+        # writer gets in first; locked, it waits like a real concurrent send.
         observed = original(self)
         monkeypatch.setattr(IntentStore, "intents", original)
         with open(root / ".intents.lock", "w", encoding="utf-8") as probe:
@@ -3471,12 +3447,10 @@ def test_resolve_does_not_overwrite_a_result_recorded_after_its_check(
 def test_a_late_result_replaces_the_owner_disposition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decided: IntentStatus
 ) -> None:
-    """Policy: RESOLVED_BY_OWNER labels an undecided record; it is not a result.
+    """Policy: RESOLVED_BY_OWNER labels an unresolved record; it is not a result.
 
-    Elapsed age does not prove a send is dead -- a suspended host can resume and
-    record its outcome after the owner resolved it. That late evidence is kept
-    rather than discarded to preserve a final-looking label, and it still lands
-    on the original event even after the disposition reopened the pair gate.
+    A suspended host can record its outcome after the owner resolved it; that late
+    result is kept and lands on the original event even after the gate reopened.
     """
     home = tmp_path / "home"
     home.mkdir()
@@ -3505,9 +3479,8 @@ def test_a_late_result_replaces_the_owner_disposition(
     [
         ("claude", None, None, "unknown"),
         ("devin", None, None, "next_turn"),
-        # Mechanism names do not qualify the current host or helper-to-original
-        # boundary. In particular, an alpha Native host must not inherit an
-        # older Intel build's qualification from its generic helper label.
+        # Mechanism names do not qualify the current host or helper-to-original boundary;
+        # a Native host must not inherit another build's qualification from its label.
         ("codex", "codex_experimental_queue", "native_helper", "unknown"),
         ("codex", "codex_experimental_queue", "direct_queue", "unknown"),
         ("codex", "codex_experimental_queue", None, "unknown"),
