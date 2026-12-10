@@ -151,7 +151,7 @@ def test_register_failure_does_not_import_install() -> None:
             "cli.register = _raise\n"
             "code = cli.main(['_register', '--provider', 'claude', '--device',"
             " 'studio', '--pid', '123', '--state-root', '/tmp/cac-state'])\n"
-            "assert code == 2, code\n"
+            "assert code == 1, code\n"
             "assert 'cross_agent_chat.install' not in sys.modules\n",
         ],
         capture_output=True,
