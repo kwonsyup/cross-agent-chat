@@ -1,9 +1,4 @@
-"""Exact original input through an already running, owning Codex CLI daemon.
-
-No daemon is started, thread resumed, permission changed, or failed effect retried.
-The private owner socket is checked for queue/add and steer support before use.
-Idle input targets the original queue and active input targets the exact turn.
-"""
+"""Deliver input to the original thread through an already running, owning Codex CLI daemon."""
 
 from __future__ import annotations
 

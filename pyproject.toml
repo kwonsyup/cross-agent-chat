@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cross-agent-chat"
-version = "0.6.1"
+dynamic = ["version"]
 description = "Local-first cross-session chat for Claude Code, Codex, Antigravity, and local Devin."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,8 +17,11 @@ classifiers = [
   "Operating System :: MacOS",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
 ]
-dependencies = ["tomlkit>=0.13,<0.14"]
+dependencies = ["tomlkit>=0.13"]
 
 [project.urls]
 Source = "https://github.com/kwonsyup/cross-agent-chat"
@@ -36,6 +39,9 @@ dev = [
 
 [project.scripts]
 cross-agent-chat = "cross_agent_chat.cli:main"
+
+[tool.hatch.version]
+path = "src/cross_agent_chat/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cross_agent_chat"]

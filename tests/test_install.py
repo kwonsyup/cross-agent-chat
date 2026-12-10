@@ -46,8 +46,6 @@ from cross_agent_chat.install import (
     _hook_group,
     _hook_timeout,
     _hook_trust_hash,
-    _native_helper_create_hook_group,
-    _native_helper_dispatch_hook_group,
     _owned_hook,
     _owned_hook_native_queue,
     _package_tree_digest,
@@ -59,7 +57,6 @@ from cross_agent_chat.install import (
 )
 from cross_agent_chat.native_helper import (
     native_helper_create_hook_group,
-    native_helper_dispatch_hook_group,
 )
 
 
@@ -179,7 +176,7 @@ def test_settings_error_from_setup_prints_cleanly(
 
 
 def test_native_helper_create_hook_reads_private_mcp_metadata() -> None:
-    hook = _native_helper_create_hook_group()
+    hook = native_helper_create_hook_group()
     hooks = cast(list[object], hook["hooks"])
     input_value = cast(dict[str, object], cast(dict[str, object], hooks[0])["input"])
 
@@ -189,22 +186,6 @@ def test_native_helper_create_hook_reads_private_mcp_metadata() -> None:
         "thinking": "${tool_response._meta.create_thread.thinking}",
         "title": "${tool_response._meta.create_thread.title}",
     }
-
-
-def test_setup_and_runtime_share_one_native_hook_recipe() -> None:
-    def canonical(value: object) -> str:
-        return json.dumps(value, sort_keys=True, separators=(",", ":"))
-
-    assert (
-        canonical(_native_helper_create_hook_group())
-        == canonical(runtime._native_create_hook_group())
-        == canonical(native_helper_create_hook_group())
-    )
-    assert (
-        canonical(_native_helper_dispatch_hook_group())
-        == canonical(runtime._native_dispatch_hook_group())
-        == canonical(native_helper_dispatch_hook_group())
-    )
 
 
 def _seed_durable_intents(installer: Installer) -> bytes:
@@ -277,29 +258,21 @@ def test_install_script_stages_before_runtime_transition() -> None:
     assert "your shell resolves" in script
 
 
-def test_published_install_references_match_package_version() -> None:
+def test_version_has_one_source_and_docs_do_not_pin_a_release() -> None:
     root = Path(__file__).resolve().parents[1]
-    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
-
-    assert isinstance(version, str)
-    assert f'__version__ = "{version}"' in (root / "src/cross_agent_chat/__init__.py").read_text()
-    changelog = (root / "CHANGELOG.md").read_text()
-    published = re.findall(r"^## (\d+\.\d+\.\d+) - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)[0]
-    if re.fullmatch(r"\d+\.\d+\.\d+rc\d+", version):
-        assert f"## {version} - Unreleased" in changelog
-    else:
-        assert version == published
-    install_script = (root / "install.sh").read_text()
-    assert f"git+https://github.com/kwonsyup/cross-agent-chat.git@v{published}" in install_script
-    readme = (root / "README.md").read_text()
-    install_url = (
-        f"https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v{published}/install.sh"
-    )
-    assert install_url in readme
-    assert f"released `v{published}` tag" in readme
+    from cross_agent_chat import __version__
     from cross_agent_chat.codex import _client_info
 
-    assert _client_info() == {"name": "cross-agent-chat", "version": version}
+    assert tomllib.loads((root / "pyproject.toml").read_text())["project"]["dynamic"] == ["version"]
+    changelog = (root / "CHANGELOG.md").read_text()
+    latest = re.findall(r"^## (\d+\.\d+\.\d+) - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)[0]
+    assert latest == __version__
+    install_url = "https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh"
+    for document in ("README.md", "docs/guide.md", "install.sh"):
+        text = (root / document).read_text()
+        assert __version__ not in text
+    assert install_url in (root / "README.md").read_text()
+    assert _client_info() == {"name": "cross-agent-chat", "version": __version__}
 
 
 def test_staged_install_parser_accepts_explicit_device(tmp_path: Path) -> None:
@@ -1167,6 +1140,79 @@ def test_install_script_falls_back_from_runtime_internal_entrypoint(tmp_path: Pa
     )
 
 
+def _captured_stable_entrypoint(tmp_path: Path, home: Path, path_dir: Path) -> str:
+    fake_bin = tmp_path / "fake-bin"
+    fake_cross_agent = tmp_path / "fake-cross-agent"
+    fake_bin.mkdir()
+    fake_cross_agent.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then exit 0; fi\n'
+        'printf "%s" "$5" > "$HOME/stable-captured"\n'
+        'printf "cross-agent-chat-runtime-v1:committed\\n" > "$3/.cross-agent-chat-release"\n'
+        "exit 0\n"
+    )
+    fake_cross_agent.chmod(0o700)
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = venv ]; then\n'
+        '  stage="$4"\n'
+        '  mkdir -p "$stage/bin"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$stage/bin/python"\n'
+        '  cp "$FAKE_CROSS_AGENT" "$stage/bin/cross-agent-chat"\n'
+        '  chmod +x "$stage/bin/python" "$stage/bin/cross-agent-chat"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    fake_uv.chmod(0o755)
+    completed = subprocess.run(
+        ["sh", str(Path(__file__).resolve().parents[1] / "install.sh")],
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:{path_dir}:/usr/bin:/bin",
+            "FAKE_CROSS_AGENT": str(fake_cross_agent),
+            "CROSS_AGENT_CHAT_SOURCE": "candidate-wheel",
+            "CROSS_AGENT_CHAT_APPROVE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return (home / "stable-captured").read_text()
+
+
+def test_install_script_never_adopts_a_foreign_entrypoint(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    dev_bin = home / "src/cac/.venv/bin"
+    dev_bin.mkdir(parents=True)
+    (dev_bin / "cross-agent-chat").write_text("#!/bin/sh\nexit 0\n")
+    (dev_bin / "cross-agent-chat").chmod(0o755)
+
+    stable = _captured_stable_entrypoint(tmp_path, home, dev_bin)
+
+    assert stable == str(home.resolve() / ".local/bin/cross-agent-chat")
+    assert (dev_bin / "cross-agent-chat").read_text() == "#!/bin/sh\nexit 0\n"
+
+
+def test_install_script_reuses_an_entrypoint_an_earlier_install_created(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    runtime_bin = home / ".local/share/cross-agent-chat-runtime/current/bin"
+    runtime_bin.mkdir(parents=True)
+    (runtime_bin / "cross-agent-chat").write_text("#!/bin/sh\nexit 0\n")
+    (runtime_bin / "cross-agent-chat").chmod(0o755)
+    custom_bin = home / "bin"
+    custom_bin.mkdir()
+    (custom_bin / "cross-agent-chat").symlink_to(runtime_bin / "cross-agent-chat")
+
+    stable = _captured_stable_entrypoint(tmp_path, home, custom_bin)
+
+    assert stable == str(home.resolve() / "bin/cross-agent-chat")
+
+
 def test_install_script_signal_handlers_terminate_after_cleanup() -> None:
     script = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
 
@@ -1177,6 +1223,17 @@ def test_install_script_signal_handlers_terminate_after_cleanup() -> None:
     assert "trap 'exit 130' INT" in script
     assert "trap 'exit 143' TERM" in script
     assert "trap cleanup EXIT HUP INT TERM" not in script
+
+
+def test_setup_keeps_the_key_order_of_provider_files(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    claude_settings = home / ".claude" / "settings.json"
+    claude_settings.parent.mkdir(parents=True)
+    claude_settings.write_text(json.dumps({"zeta": 1, "alpha": 2, "hooks": {}}))
+
+    Installer(home=home, executable=Path("/opt/cross-agent-chat"), device="studio").setup()
+
+    assert list(json.loads(claude_settings.read_text()))[:2] == ["zeta", "alpha"]
 
 
 def test_setup_preserves_unrelated_provider_configuration(tmp_path: Path) -> None:

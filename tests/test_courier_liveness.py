@@ -211,15 +211,10 @@ def _assert_each_caller_body_delivered_once(
 ) -> None:
     """Each caller's own text reaches the provider exactly once, digest-bound.
 
-    ``routed`` is the list of bodies actually observed at the sendmessage
-    boundary and ``caller_texts`` maps each source's session key to the exact
-    message its caller passed in. The wrapped envelope puts the caller text
-    last, so an exact suffix match identifies authorship; the stored intent's
-    payload digest then binds that source's event to the bytes that were
-    really delivered, and the event id appearing inside the same body rules
-    out a body delivered under a different event's identity. A producer that
-    duplicated one caller's body, dropped the other's, or wrapped content
-    under the wrong event fails one of these three observations.
+    ``routed`` holds bodies seen at the sendmessage boundary; ``caller_texts`` maps
+    each source key to its caller's text. A suffix match identifies authorship, the
+    intent digest binds the event to the delivered bytes, and the embedded event id
+    rules out a body delivered under another event's identity.
     """
     for source_key, text in caller_texts.items():
         rows = [row for row in intents if row.source_key == source_key]
@@ -438,7 +433,7 @@ def test_local_send_retries_busy_courier_until_the_held_delivery_finishes(
         def send() -> None:
             try:
                 results.append(
-                    runtime.send_local(
+                    runtime.send(
                         root,
                         source,
                         local_token(
@@ -498,7 +493,7 @@ def test_local_send_busy_until_the_deadline_fails_pre_effect(
         assert accept_entered.wait(10.0)
         monkeypatch.setattr(runtime, "OPERATION_TIMEOUT_SECONDS", 4.0)
         with pytest.raises(ChatError) as caught:
-            runtime.send_local(
+            runtime.send(
                 root,
                 source,
                 local_token(root, session_key(item.provider, item.session_id), item.generation),
@@ -547,7 +542,7 @@ def test_local_send_does_not_retry_a_decided_non_busy_rejection(
     try:
         _bootstrap(root, item)
         with pytest.raises(ChatError, match="Claude Code executable is unavailable"):
-            runtime.send_local(
+            runtime.send(
                 root,
                 source,
                 local_token(root, session_key(item.provider, item.session_id), item.generation),
@@ -690,14 +685,9 @@ def test_two_senders_to_one_busy_target_each_complete_once(
 ) -> None:
     """Different sessions may send to one target; effects stay serialized.
 
-    The per-(source, target) intent gate admits both sends as distinct events;
-    the busy retries -- not the admission gate -- absorb the contention while
-    the held delivery finishes. The failure a ref-only ledger could not name:
-    a producer that delivered source A's wrapped body twice while losing B's,
-    or that wrapped B's content under A's event, still satisfies three
-    ref-equal sends and two stored rows. The provider-boundary bodies
-    themselves -- each ending in exactly one caller's own text and
-    digest-bound to that source's stored event -- are the evidence.
+    The per-(source, target) gate admits both as distinct events and busy retries
+    absorb the contention. The evidence is the provider-boundary bodies: each ends in
+    exactly one caller's text and is digest-bound to that source's stored event.
     """
     item = _route(tmp_path)
     root = tmp_path / "state"
@@ -1261,13 +1251,8 @@ def test_a_frame_completed_while_stopped_is_being_emitted_stays_pre_effect(
 ) -> None:
     """Observed STOPPED must never coexist with a still-admitting courier.
 
-    The emitter is wrapped so that after the real STOPPED bytes are written
-    it parks on a barrier before returning. On the old ordering the stop
-    flag was published only after that emit returned, so a caller holding a
-    STOPPED response while the emitter was held could race a held accept
-    frame into ``sendmessage`` -- a new effect after acknowledgement, not
-    admitted-before-stop drain. Publishing the flag first makes the decided
-    refusal below unconditional; zero provider calls is the repair evidence.
+    The emitter parks after writing STOPPED; because the stop flag is published
+    first, a held accept frame is refused and the provider is never called.
     """
     item = _route(tmp_path)
     root = tmp_path / "state"
@@ -1369,12 +1354,8 @@ def test_a_guarded_dispatch_handoff_makes_a_late_notice_refusal_unknown(
 ) -> None:
     """A claimed body makes a definitive notice failure UNKNOWN, never replayable.
 
-    The real ``runtime.native_dispatch`` producer -- hook, binding, owner,
-    account, and durable-claim guards all live -- hands the staged body to the
-    trusted helper path while the queue notice RPC is still held. When that
-    notice then fails definitively, the body may already have reached the
-    bound original thread, so the accept cannot claim no effect: a reported
-    PRE_EFFECT_REJECTED here is the misclassification this test names.
+    The body may already have reached the original thread via the helper path while
+    the notice RPC was held, so reporting PRE_EFFECT_REJECTED would be wrong.
     """
     root, original, item = _registered_helper_courier(tmp_path, monkeypatch)
     monkeypatch.setenv(NATIVE_QUEUE_ENV_VAR, NATIVE_QUEUE_ENV_VALUE)

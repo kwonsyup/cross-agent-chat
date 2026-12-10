@@ -67,12 +67,9 @@ def _peer_tailnet_address(peer: dict[object, object]) -> str | None:
 class TailnetIdentity:
     """The local node's trusted read of its Tailnet world.
 
-    ``self_node_id`` is this node's stable identity from ``tailscale status
-    --json`` (``Self.ID``). ``peers`` maps each online peer's stable node
-    identity (``Peer.*.ID``) to its current Tailnet IPv4. The map is the only
-    authority a recipient token resolves against: a stable id that moved to a
-    new address still resolves, while an address reassigned to a different
-    node can never be claimed by the original token.
+    ``self_node_id`` is ``Self.ID`` from ``tailscale status --json``; ``peers`` maps
+    each online peer's stable id to its current IPv4. Tokens resolve only against
+    this map, so a moved node still resolves and a reassigned address never does.
     """
 
     self_node_id: str | None
@@ -101,8 +98,8 @@ def parse_tailnet_identity(text: str) -> TailnetIdentity:
         if not isinstance(online, bool):
             raise ChatError("Tailscale status is invalid")
         address = _peer_tailnet_address(peer)
-        # CAC runs only on macOS; a phone or tablet on the tailnet can never answer
-        # discovery and would otherwise leave every listing incomplete. An unknown OS stays.
+        # CAC runs only on macOS; a phone or tablet can never answer discovery and would
+        # leave every listing incomplete. An unknown OS stays.
         if not online or address is None or peer.get("OS") not in (None, "", "macOS"):
             continue
         node_id = _checked_node_id(peer.get("ID"))
@@ -156,26 +153,6 @@ def parse_known_tailnet_address(text: str) -> str | None:
     return _self_tailnet_address(_parse_status(text))
 
 
-def parse_ifconfig_tailnet_address(text: str) -> str | None:
-    """Return one Tailnet IPv4 assigned to a macOS tunnel interface."""
-    interface = ""
-    addresses: set[str] = set()
-    for line in text.splitlines():
-        if line and not line[0].isspace() and ":" in line:
-            interface = line.split(":", maxsplit=1)[0]
-            continue
-        if not interface.startswith("utun"):
-            continue
-        fields = line.split()
-        if len(fields) < 2 or fields[0] != "inet":
-            continue
-        try:
-            addresses.add(valid_tailnet_address(fields[1]))
-        except ChatError:
-            continue
-    return next(iter(addresses)) if len(addresses) == 1 else None
-
-
 def tailscale_binary() -> Path | None:
     """Find an executable Tailscale CLI without modifying the user's PATH."""
     candidate = shutil.which("tailscale")
@@ -212,11 +189,6 @@ def _status_output() -> str | None:
         return completed.stdout
     except (OSError, subprocess.SubprocessError):
         return None
-
-
-def _ifconfig_tailnet_address() -> str | None:
-    output = _ifconfig_output()
-    return None if output is None else parse_ifconfig_tailnet_address(output)
 
 
 def _ifconfig_output() -> str | None:
@@ -269,9 +241,9 @@ def local_tailnet_address() -> str | None:
     output = _status_output()
     address: str | None
     if output is None:
-        # Setup captured this exact address from Tailscale's own Self identity.
-        # Its continued presence is sufficient when the status CLI is unavailable;
-        # an arbitrary CGNAT tunnel must never replace the captured identity.
+        # Setup captured this address from Tailscale's own Self identity, so its presence
+        # suffices when the status CLI is unavailable; another CGNAT tunnel must never
+        # replace it.
         configured = os.environ.get("CROSS_AGENT_CHAT_TAILNET_ADDRESS")
         if configured is None:
             return None

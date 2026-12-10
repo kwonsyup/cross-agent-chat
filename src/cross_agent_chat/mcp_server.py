@@ -1,4 +1,4 @@
-"""Bounded stdio MCP surface implementing the 2025-03-26 JSON-RPC contract."""
+"""Bounded stdio MCP server: initialize, ping, and the caller's tools/list and tools/call."""
 
 from __future__ import annotations
 
@@ -14,6 +14,10 @@ TARGET_FIELDS = ("to", "recipient", "destination")
 REPLY_HINTS = ("wait_for_reply", "request_reply")
 
 MAX_FRAME_BYTES: Final = 65536
+
+# Newest first. The tools-only surface is the same in each; an unknown client
+# version gets the newest, as the MCP lifecycle specifies.
+PROTOCOL_VERSIONS: Final = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 PARSE_ERROR: Final = -32700
 INVALID_REQUEST: Final = -32600
@@ -47,12 +51,8 @@ def read_frames(
 ) -> Iterator[bytes | DroppedFrame]:
     """Yield newline-delimited frames without ever allocating a whole oversized line.
 
-    Each read is capped at ``limit + 1`` characters or bytes. A frame whose
-    encoded length exceeds ``limit`` is dropped and its remainder consumed up to
-    the next newline, so the following frame starts at a real boundary and can
-    never dispatch leftover bytes. On a binary stream each yielded frame is
-    decoded by the caller, so undecodable input costs exactly one frame; on a
-    text stream an undecodable frame is dropped the same way.
+    A frame longer than ``limit`` is dropped through its newline, so the next frame
+    starts at a real boundary; undecodable input likewise costs exactly one frame.
     """
     while True:
         try:
@@ -146,12 +146,9 @@ class _Session:
         if not isinstance(element, dict) or element.get("jsonrpc") != "2.0":
             return _error(None, INVALID_REQUEST, "invalid request")
         if "id" not in element:
-            # A notification never gets a response. notifications/initialized
-            # completes the handshake only after a valid initialize; before that,
-            # and for notifications/cancelled and unknown notifications, it is
-            # accepted silently. A cancellation can never undo or authorize
-            # replaying an effect that may already have happened, and an
-            # effect-carrying call with no id would leave no receipt to reconcile.
+            # A notification never gets a response. notifications/initialized completes the
+            # handshake only after a valid initialize; other notifications are accepted
+            # silently, and a cancellation never undoes or authorizes replaying an effect.
             if (
                 element.get("method") == "notifications/initialized"
                 and self._phase is _Phase.AWAIT_INITIALIZED
@@ -179,7 +176,14 @@ class _Session:
             if params_error is not None:
                 return _error(identifier, INVALID_PARAMS, params_error)
             self._phase = _Phase.AWAIT_INITIALIZED
-            return _success(identifier, self._initialize_result())
+            requested = params["protocolVersion"]
+            result = {
+                **self._initialize_result(),
+                "protocolVersion": requested
+                if requested in PROTOCOL_VERSIONS
+                else PROTOCOL_VERSIONS[0],
+            }
+            return _success(identifier, result)
         if method == "ping":
             return _success(identifier, {})
         if self._phase is not _Phase.OPERATIONAL:
@@ -203,15 +207,13 @@ def serve(
 ) -> None:
     """Run one stdio JSON-RPC session until the input stream ends.
 
-    ``emit`` receives one response object, or one array for a batch, per output
-    line. The lifecycle is strict: a valid standalone ``initialize`` request
-    followed by ``notifications/initialized`` opens the operational phase;
-    anything but ``initialize`` and ``ping`` is refused with a protocol error
-    before then and never reaches ``dispatch``, so no effect can occur.
+    ``emit`` receives one response object, or one array for a batch, per line. Until
+    ``initialize`` and ``notifications/initialized`` complete, anything but
+    ``initialize`` and ``ping`` is refused before reaching ``dispatch``.
     """
     session = _Session(emit=emit, initialize_result=initialize_result, dispatch=dispatch)
-    # Reading the byte buffer keeps each malformed UTF-8 frame to exactly one
-    # dropped line; a text stream that already decoded its input is supported too.
+    # Reading bytes keeps each malformed UTF-8 frame to one dropped line; already
+    # decoded text streams work too.
     source: IO[str] | IO[bytes] = stream.buffer if isinstance(stream, io.TextIOWrapper) else stream
     for frame in read_frames(source):
         if isinstance(frame, DroppedFrame):

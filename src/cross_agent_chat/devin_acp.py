@@ -1,19 +1,4 @@
-"""ACP mediator that lets a hosted native Devin session receive while idle.
-
-An ACP host (for example Devin Desktop, through its local agent registry)
-launches ``cross-agent-chat devin-acp``; this process launches the installed
-native ``devin acp`` engine as its child and relays JSON-RPC between them.
-The engine keeps its own sessions, model selection, permissions, hooks and
-transcript. CAC's existing hooks register the engine's root session exactly as
-for any Devin conversation.
-
-The only thing this mediator adds: when one of its sessions has no prompt in
-flight and that exact session's CAC inbox holds a message, it acknowledges one
-message and submits it as a native ``session/prompt`` for that root session,
-echoing it to the host as a user message. Host prompts that arrive meanwhile
-wait for that turn's real completion. Nothing is retried, and no message body
-is stored.
-"""
+"""ACP mediator that relays to a native Devin engine and submits CAC messages while it idles."""
 
 from __future__ import annotations
 
@@ -53,7 +38,7 @@ ENGINE_EXIT_GRACE_SECONDS: Final = 5.0
 # writer's broken-pipe wakeup so no shutdown path can wait without a bound.
 ENGINE_KILL_GRACE_SECONDS: Final = 2.0
 # Well inside the ACP_HOST_TTL_SECONDS lease the reader enforces, so an idle
-# adapter's attestation stays fresh without model or host activity.
+# adapter's record stays fresh without model or host activity.
 ACP_HOST_RENEW_SECONDS: Final = 10.0
 # The writer polls pipe readiness in bounded slices so shutdown can always end
 # it even when a stalled write can never complete.
@@ -115,15 +100,10 @@ def _cancelled(request_id: object) -> Frame:
 class Mediator:
     """Relay one host connection to one native engine and own CAC prompt effects.
 
-    Host request ids are remapped into one adapter-owned id space toward the
-    engine, so adapter-originated prompts never collide with them and every
-    engine response returns to its real requester. Engine-originated requests
-    such as permission prompts pass through unchanged; their replies come back
-    from the host with the engine's own id.
-
-    Prompts, cancels and closes are decided and enqueued under one lock, and
-    one writer thread writes every engine-bound frame in queue order, so the
-    engine receives them in exactly the order they were decided.
+    Host request ids are remapped into an adapter-owned id space so adapter prompts
+    never collide with them; engine-originated requests pass through unchanged.
+    Prompts, cancels and closes are enqueued under one lock and written by one
+    thread, so the engine receives them in the order they were decided.
     """
 
     def __init__(
@@ -198,9 +178,8 @@ class Mediator:
     def invalidate_sessions(self, action: Callable[[], None], timeout: float) -> bool:
         """Run ``action`` serialized with every session publication.
 
-        A publication can hold this lock while it writes to the filesystem, so
-        waiting must be bounded: False means the caller should fall back to an
-        unsynchronized invalidation, which the record's own lease still bounds.
+        Returns False if the lock is not acquired in time; the caller then invalidates
+        without it, and the record's own lease bounds the result.
         """
 
         if not self._lock.acquire(timeout=timeout):
@@ -217,11 +196,7 @@ class Mediator:
         self._stop()
 
     def abort_writes(self) -> None:
-        """End a writer stalled on a pipe that can never drain.
-
-        Accepted frames still drain during the shutdown grace window; this is
-        only raised once teardown has decided the engine cannot receive more.
-        """
+        """End a writer stalled on a pipe that can never drain."""
 
         self._abort_writes.set()
 
@@ -278,10 +253,8 @@ class Mediator:
     def _write_engine(self, descriptor: int, data: bytes) -> None:
         """Write one accepted frame fully on the non-blocking descriptor.
 
-        A stalled write keeps retrying in bounded polls, so accepted frames
-        still drain during the shutdown grace window; once abort_writes is
-        raised the writer ends instead of hanging on a read end that may be
-        held by a surviving descendant.
+        Retries in bounded polls until abort_writes is raised, so a read end held by a
+        surviving descendant cannot hang the writer.
         """
 
         view = memoryview(data)
@@ -300,9 +273,8 @@ class Mediator:
     def writer_loop(self) -> None:
         try:
             descriptor = self._engine_in.fileno()
-            # Only this loop writes to the engine, so raw writes on the
-            # descriptor keep exactly the queue's order; a wedged pipe must
-            # never be allowed to block past a bounded poll.
+            # Only this loop writes to the engine, so raw writes keep the queue's order; a
+            # wedged pipe must never block past a bounded poll.
             os.set_blocking(descriptor, False)
             while (data := self._engine_queue.get()) is not None:
                 self._write_engine(descriptor, data)
@@ -337,8 +309,7 @@ class Mediator:
     def _publish_sessions(self) -> None:
         """Publish current nonclosing membership; callers hold ``self._lock``.
 
-        Once the mediator stopped, no publish may run: a heartbeat that fires
-        after the final invalidation would otherwise resurrect the record.
+        No-op once the mediator stopped, so a late heartbeat cannot resurrect the record.
         """
 
         if self._on_sessions is None or self._stopped.is_set():
@@ -351,9 +322,8 @@ class Mediator:
     def renewal_loop(self) -> None:
         """Refresh the freshness lease until shutdown, independent of activity.
 
-        The snapshot and publication happen under ``self._lock``, the same
-        lock every membership change uses, so a renewal is always serialized
-        with a session closing and can never resurrect one.
+        Runs under ``self._lock`` like every membership change, so a renewal cannot
+        resurrect a closing session.
         """
 
         interval = self._renew_seconds
@@ -756,11 +726,9 @@ class CourierInbox:
         selected = messages[0]
         if not still_open():
             return None
-        # Acknowledging first makes this the only consumer: the courier
-        # removes the event exactly once, so a racing Stop, prompt or tool
-        # hook that loses the acknowledgement delivers nothing. The prompt goes
-        # to the ACP root session itself, never to a subagent sharing its
-        # hook identity, so the hooks' subagent custody hold does not apply.
+        # Acknowledging first makes this the only consumer, so a racing Stop, prompt, or
+        # tool hook delivers nothing. The prompt goes to the ACP root session itself, so
+        # the hooks' subagent hold does not apply.
         acknowledged = request_socket(
             socket_path(self.root, route),
             {
@@ -821,10 +789,9 @@ def _stop_owned_engine(
 ) -> int:
     """Drain, terminate, then kill and reap the owned engine, all bounded.
 
-    Accepted frames keep their order while they drain; once admission stopped,
-    a full pipe means the engine no longer reads, so ending it is what lets the
-    writer finish or fail. The buffered stdin is closed only after the writer
-    is confirmed gone, so close can never wait on the writer's stream lock.
+    Once admission stopped, a full pipe means the engine no longer reads, so ending
+    it lets the writer finish. Buffered stdin is closed only after the writer is
+    gone, so close cannot wait on the writer's stream lock.
     """
 
     if mediator is not None:
@@ -833,17 +800,15 @@ def _stop_owned_engine(
             # The engine stopped reading; ending it unblocks the writer.
             engine.terminate()
             if not mediator.drain(ENGINE_EXIT_GRACE_SECONDS):
-                # A surviving descendant can keep the pipe's read end open
-                # past the child's SIGKILL, so the writer is aborted directly
-                # rather than relying on the write to fail.
+                # A surviving descendant can keep the pipe's read end open past SIGKILL, so the
+                # writer is aborted directly.
                 mediator.abort_writes()
                 engine.kill()
                 mediator.drain(ENGINE_KILL_GRACE_SECONDS)
     if engine.stdin is not None:
         if mediator is not None and not mediator.writer_done():
-            # The writer exits on a bounded poll even when a live descendant
-            # still holds the pipe's read end, so this is defensive only: never
-            # close the descriptor out from under an active writer.
+            # Defensive: the writer exits on a bounded poll anyway, but never close the
+            # descriptor under an active writer.
             diagnostic("the engine writer never exited; leaving engine stdin open")
         else:
             with suppress(OSError):
@@ -949,10 +914,9 @@ def run_engine(
             try:
                 if mediator is not None:
                     mediator.close()
-                    # Stop publication first so no renewal can fire afterwards, then
-                    # remove the record serialized with any publish already in flight.
-                    # A wedged publisher cannot stall teardown: the lease bounds what
-                    # an unsynchronized removal can leave behind.
+                    # Stop publication first so no renewal fires afterwards, then remove the record
+                    # serialized with any in-flight publish. A wedged publisher cannot stall
+                    # teardown; the lease bounds what an unsynchronized removal leaves behind.
                     if not mediator.invalidate_sessions(
                         remove_attestation, ENGINE_EXIT_GRACE_SECONDS
                     ):

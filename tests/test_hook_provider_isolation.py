@@ -1,12 +1,4 @@
-"""Claude-provider hooks invoked by a Devin harness are silent no-ops.
-
-Devin CLI imports the installed Claude hooks through ``read_config_from`` and
-fires them for its own lifecycle events; Devin documents no ``cwd`` field for
-hook stdin.  The hook decides from its own invocation -- the invoker's
-executable, or the envelope's own missing fields when the invoker is already
-gone -- never from an inherited environment variable, so a real Claude
-session nested under Devin still registers as itself.
-"""
+"""Claude-provider hooks invoked by a Devin harness are silent no-ops."""
 
 from __future__ import annotations
 

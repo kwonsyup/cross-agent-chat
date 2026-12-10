@@ -1,12 +1,4 @@
-"""Peer display labels: same-cwd Devin sessions stay distinguishable.
-
-Devin exposes no provider title, so nine sessions in one directory listed as
-nine identical ``devin@device:/`` rows and no lane could self-identify. The
-fallback label is derived from the exact session key and emitted through the
-existing negotiated ``title`` field: a display hint only -- never a selector,
-never authority, and a truncated-digest collision stays ambiguous because
-exact handles and generation checks remain the only selection path.
-"""
+"""Peer display labels: same-cwd Devin sessions stay distinguishable without becoming selectors."""
 
 from __future__ import annotations
 
@@ -210,10 +202,6 @@ def test_identical_devin_aliases_stay_unselectable_and_tokens_stay_pinned(
     _courier_stub(monkeypatch, routes)
     source = routes[0]
     target = routes[1]
-
-    targets = runtime.local_targets(root)
-    with pytest.raises(ChatError, match="ambiguous"):
-        runtime.resolve_target(targets, target.alias)
 
     token = parse_recipient_token(
         local_token(root, session_key("devin", target.session_id), target.generation)

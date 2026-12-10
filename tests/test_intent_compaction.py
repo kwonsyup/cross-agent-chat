@@ -191,34 +191,6 @@ def test_compaction_is_atomic_safe_against_partial_archive(
     assert store.lookup(another) is not None
 
 
-def test_receipt_pruning_ages_out_only_old_receipts(tmp_path: Path, small_compaction: None) -> None:
-    root = tmp_path / "state"
-    store = IntentStore(root)
-    receipts = DeliveryReceiptStore(root)
-    source = route(tmp_path, project="source")
-    target = route(tmp_path, project="decided")
-    old_receipt, new_receipt = str(uuid4()), str(uuid4())
-    identity = [
-        {
-            "target_key": session_key(target.provider, target.session_id),
-            "target_generation": target.generation,
-            "provider": "codex",
-        }
-    ]
-    receipts.record(event_id=old_receipt, targets=identity)
-    receipts.record(event_id=new_receipt, targets=identity)
-    old = datetime.now(UTC).timestamp() - (91 * 86400)
-    os.utime(receipts.dir / f"{old_receipt}.json", (old, old))
-
-    for _ in range(4):
-        _begin(store, source, target, "TRANSPORT_ACCEPTED")
-    _backdate(store, 7200)
-    _begin(store, source, target, "TRANSPORT_ACCEPTED")
-
-    assert not (receipts.dir / f"{old_receipt}.json").exists()
-    assert (receipts.dir / f"{new_receipt}.json").exists()
-
-
 def test_undecided_writes_never_compact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Compaction never runs in the pre-send or in-flight window.
 
@@ -576,6 +548,21 @@ def test_a_receipt_with_extra_keys_is_rejected(tmp_path: Path) -> None:
     )
     assert receipt is not None
     assert receipt["confirmed"]["from_status"] == "PENDING"
+
+
+def test_recording_a_receipt_prunes_expired_ones(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    receipts = DeliveryReceiptStore(root)
+    target = {"target_key": "a" * 64, "target_generation": str(uuid4()), "provider": "codex"}
+    expired, fresh = str(uuid4()), str(uuid4())
+    receipts.record(event_id=expired, targets=[target])
+    old = datetime.now(UTC).timestamp() - (91 * 86400)
+    os.utime(receipts.dir / f"{expired}.json", (old, old))
+
+    receipts.record(event_id=fresh, targets=[target])
+
+    assert not (receipts.dir / f"{expired}.json").exists()
+    assert (receipts.dir / f"{fresh}.json").exists()
 
 
 def test_prune_never_follows_a_symlinked_receipt_dir(tmp_path: Path) -> None:

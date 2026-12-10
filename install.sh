@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# The default release tag is usable after that tag is published. Before publication, set
-# CROSS_AGENT_CHAT_SOURCE to an available release or local candidate explicitly.
-source_ref=${CROSS_AGENT_CHAT_SOURCE:-git+https://github.com/kwonsyup/cross-agent-chat.git@v0.6.1}
+# Installs the latest release by default. CROSS_AGENT_CHAT_VERSION pins a release;
+# CROSS_AGENT_CHAT_SOURCE installs any pip requirement (for example a local checkout).
+repository=https://github.com/kwonsyup/cross-agent-chat.git
 
 fail() {
     printf '%s\n' "$1" >&2
@@ -13,12 +13,9 @@ fail() {
 # Prerequisite checks run before any mkdir, staging, or download.
 [ "$(uname -s)" = "Darwin" ] || fail 'Cross Agent Chat supports macOS only.'
 command -v launchctl >/dev/null 2>&1 || fail 'Cross Agent Chat requires launchctl.'
-case "$source_ref" in
-    git+*)
-        command -v git >/dev/null 2>&1 ||
-            fail 'git is required to install Cross Agent Chat from a git source.'
-        ;;
-esac
+if [ -z "${CROSS_AGENT_CHAT_SOURCE:-}" ]; then
+    command -v git >/dev/null 2>&1 || fail 'Cross Agent Chat requires git.'
+fi
 if ! command -v uv >/dev/null 2>&1; then
     if ! {
         command -v python3 >/dev/null 2>&1 &&
@@ -70,12 +67,23 @@ Cross Agent Chat setup will:
   ~/.cache/cross-agent-chat/backups (backup files may contain secrets)
 - install a runtime under ~/.local/share/cross-agent-chat-runtime, repoint the
   cross-agent-chat entrypoint, and restart the launchd broker (runs now and at login)
-Approve and re-run, for example:
-  curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/v0.6.1/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
-or from a local copy:
-  CROSS_AGENT_CHAT_APPROVE=1 sh install.sh
+To approve, run the same command with CROSS_AGENT_CHAT_APPROVE=1, for example:
+  curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
 EOF
     exit 2
+fi
+
+if [ -z "${CROSS_AGENT_CHAT_SOURCE:-}" ]; then
+    version=${CROSS_AGENT_CHAT_VERSION:-}
+    if [ -z "$version" ]; then
+        version=$(git ls-remote --tags --refs "$repository" 'v*' |
+            sed -n 's|.*refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' |
+            sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+        [ -n "$version" ] || fail 'Could not find a Cross Agent Chat release.'
+    fi
+    source_ref=git+$repository@v${version#v}
+else
+    source_ref=$CROSS_AGENT_CHAT_SOURCE
 fi
 
 home_root=$(cd "$HOME" && pwd -P)
@@ -167,14 +175,19 @@ else
     "$staged_runtime/bin/python" -m pip install "$@"
 fi
 
+# Reuse an entrypoint only if an earlier install created it (a symlink into
+# the runtime); never replace someone else's cross-agent-chat, such as a dev venv.
 stable_entrypoint=$home_root/.local/bin/cross-agent-chat
 previous_executable=$(command -v cross-agent-chat 2>/dev/null || true)
-if [ -n "$previous_executable" ]; then
-    previous_parent=$(cd "$(dirname "$previous_executable")" 2>/dev/null && pwd -P || true)
-    previous_canonical=$previous_parent/cross-agent-chat
-    case "$previous_canonical" in
-        "$product_root"/*) ;;
-        "$home_root"/*) stable_entrypoint=$previous_canonical ;;
+if [ -n "$previous_executable" ] && [ -L "$previous_executable" ]; then
+    case "$(readlink "$previous_executable")" in
+        */.local/share/cross-agent-chat-runtime/*)
+            previous_parent=$(cd "$(dirname "$previous_executable")" 2>/dev/null && pwd -P || true)
+            case "$previous_parent" in
+                "$product_root"/*) ;;
+                "$home_root"/*) stable_entrypoint=$previous_parent/cross-agent-chat ;;
+            esac
+            ;;
     esac
 fi
 

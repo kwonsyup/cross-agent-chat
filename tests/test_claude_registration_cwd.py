@@ -1,15 +1,4 @@
-"""A repeated Claude SessionStart hook reporting a drifted cwd keeps live custody.
-
-Claude Code can fire SessionStart again for the same live session -- same
-session id, process, owner, and profile -- while reporting a different cwd than
-the registered route. Registry matching requires cwd equality, so an unguarded
-re-registration replaces the live generation and spawns a second courier,
-orphaning reply selectors and delivery intents bound to the first generation.
-
-These tests exercise the actual registration and registry boundary. Claude's
-courier has no Python-side body queue to peek at, so custody is represented by
-the registry record, spawn count, intent bytes, and reply-selector resolution.
-"""
+"""A repeated Claude SessionStart reporting a drifted cwd keeps the live route generation."""
 
 from __future__ import annotations
 

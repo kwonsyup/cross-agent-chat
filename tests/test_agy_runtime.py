@@ -69,7 +69,7 @@ def test_lazy_hook_registration_receive_and_send(
     )
     Registry(root).upsert(peer)
     token = local_token(root, session_key("agy", sid), agent.generation)
-    received = runtime.send_local(root, peer, token, "first question")
+    received = runtime.send(root, peer, token, "first question")
     assert received["status"] == "TRANSPORT_ACCEPTED"
     assert hook("drain", "PostToolUse") == {}
     assert hook("stop", "Stop", fullyIdle=False) == {}
@@ -83,7 +83,7 @@ def test_lazy_hook_registration_receive_and_send(
     assert hook("drain", "PreInvocation") == {}
     assert Registry(root).bound_alias("terminal") == agent
     token = local_token(root, session_key(peer.provider, peer.session_id), peer.generation)
-    reply = runtime.send_local(root, agent, token, "reply")
+    reply = runtime.send(root, agent, token, "reply")
     assert Inbox(root, peer).peek()[0]["event_id"] == reply["event_id"]
 
     request = {"schema_version": 1, "operation": "peers"}

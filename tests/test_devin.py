@@ -36,7 +36,6 @@ from cross_agent_chat.devin import (
     build_pretool_callback,
     build_stop_callback_payload,
     capability_arguments_digest,
-    inject_stop_callback_once,
     parse_hook_input,
     parse_pretool_input,
 )
@@ -180,8 +179,8 @@ def test_rejected_devin_session_end_keeps_custom_child_hold_at_boundaries(
     with pytest.raises(ChatError, match="exact Devin session route is unavailable"):
         _session_end(monkeypatch, session_id)(457, str(state))
 
-    # The mutate-then-raise ordering would have released this queued body to a
-    # boundary that can belong to the still-running custom child.
+    # Mutating before refusing would release this queued body to a boundary that can
+    # belong to the still-running custom child.
     message = {"event_id": str(uuid4()), "message": "root only"}
     monkeypatch.setattr(runtime, "_devin_route", lambda *_args, **_kwargs: route)
     monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
@@ -520,53 +519,6 @@ def test_stop_callback_budget_handles_json_escaping_at_valid_core_limit(characte
     assert payload["reason"].endswith(source)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     assert len(encoded) <= DEVIN_STOP_CALLBACK_MAX_BYTES
-
-
-def test_injected_consumer_is_called_once_and_active_stop_is_quiet() -> None:
-    event = parse_hook_input(_hook("Stop"))
-    consumed: list[dict[str, str]] = []
-    consumer: Callable[[dict[str, str]], None] = consumed.append
-
-    assert (
-        inject_stop_callback_once(
-            event, event_id=str(uuid4()), source_text="exact source", consume=consumer
-        )
-        is True
-    )
-    assert len(consumed) == 1
-
-    active = DevinHookEvent("Stop", event.session_id, event.prompt_id, True)
-    assert (
-        inject_stop_callback_once(
-            active, event_id=str(uuid4()), source_text="must not inject", consume=consumer
-        )
-        is False
-    )
-    assert len(consumed) == 1
-
-
-def test_injected_consumer_failure_is_not_retried() -> None:
-    event = parse_hook_input(_hook("Stop"))
-    calls = 0
-
-    def fail_once(_payload: dict[str, str]) -> None:
-        nonlocal calls
-        calls += 1
-        raise OSError("consumer unavailable")
-
-    with pytest.raises(OSError, match="consumer unavailable"):
-        inject_stop_callback_once(
-            event, event_id=str(uuid4()), source_text="one attempt", consume=fail_once
-        )
-    assert calls == 1
-
-
-def test_injected_consumer_rejects_non_stop_event() -> None:
-    event = parse_hook_input(_hook("SessionStart"))
-    with pytest.raises(ChatError, match="requires a Stop"):
-        inject_stop_callback_once(
-            event, event_id=str(uuid4()), source_text="source", consume=lambda _payload: None
-        )
 
 
 def test_devin_stop_hook_emits_one_bounded_callback_and_acknowledges_once(
@@ -1218,6 +1170,7 @@ def test_devin_originates_local_send_with_exact_source_alias(
         pid=target.pid,
     )
     monkeypatch.setattr(runtime, "_local_discovery", lambda _root: ([target_view], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
     monkeypatch.setattr(
         runtime,
         "request_socket",
@@ -1230,7 +1183,7 @@ def test_devin_originates_local_send_with_exact_source_alias(
         },
     )
 
-    result = runtime.send_local(root, source, target.alias, "bounded local fact")
+    result = runtime.send(root, source, target.alias, "bounded local fact")
 
     assert result["to"] == target.alias
     intent = IntentStore(root).intents()[0]
@@ -1474,7 +1427,7 @@ def test_devin_post_tool_rejects_other_events(
 def test_built_in_background_subagent_holds_ordinary_boundaries_until_it_finishes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Working control: the tested default-profile path still delivers to the root."""
+    """Control: the default-profile path still delivers to the root."""
     session_id = str(uuid4())
     queue: list[dict[str, str]] = []
     acknowledged = _queued_devin_route(monkeypatch, tmp_path, queue, session_id)
@@ -1510,7 +1463,7 @@ def test_built_in_background_subagent_holds_ordinary_boundaries_until_it_finishe
 def test_nesting_capable_profile_keeps_messages_in_custody_until_the_next_prompt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Review 2A: a max-nesting child calls run_subagent/read_subagent with the root's ids."""
+    """A max-nesting child calls run_subagent/read_subagent with the root's ids."""
     session_id = str(uuid4())
     message = {"event_id": str(uuid4()), "message": "root only"}
     acknowledged = _queued_devin_route(monkeypatch, tmp_path, [message], session_id)
@@ -1555,7 +1508,7 @@ def test_finished_custom_profile_leaves_only_its_built_in_descendant_restricted(
 def test_one_finished_child_and_a_send_now_prompt_do_not_release_a_running_sibling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Review 2B: a Stop is not evidence that every child finished."""
+    """A Stop is not evidence that every child finished."""
     session_id = str(uuid4())
     acknowledged = _queued_devin_route(monkeypatch, tmp_path, [], session_id)
     hooks = _DevinHooks(monkeypatch, tmp_path, capsys, session_id)

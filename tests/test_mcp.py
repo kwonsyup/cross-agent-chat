@@ -158,7 +158,7 @@ def test_mcp_status_requires_the_trusted_codex_thread_and_current_generation(
     schema = send_tool["inputSchema"]
     assert set(schema["properties"]) == {"to", "message"}
     assert schema["required"] == ["to", "message"]
-    assert "opaque handle" in schema["properties"]["to"]["description"]
+    assert "Exact handle" in schema["properties"]["to"]["description"]
     assert json.loads(responses[2]["result"]["content"][0]["text"])["event_id"] == event_id
 
     replacement = Route.create(
@@ -197,16 +197,11 @@ def test_mcp_status_requires_the_trusted_codex_thread_and_current_generation(
     assert denied["result"]["content"][0]["text"] == "event is unavailable"
 
 
-def test_chat_send_target_description_does_not_demand_a_fresh_discovery_call(
+def test_chat_send_target_description_names_both_valid_handle_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The per-parameter text is what a model reads most closely.
-
-    MCP_INSTRUCTIONS stopped requiring a `chat_peers` call before every send, but
-    the `to` schema still said "Fresh opaque handle returned by chat_peers", which
-    reimposed the ritual and hid the fact that an envelope's Reply handle is a
-    valid target. Guidance has to agree with itself or the stricter line wins.
-    """
+    """The `to` text must not demand a fresh chat_peers call and must steer away
+    from the visible helper sender."""
     root = tmp_path / "state"
     requests = [
         *_handshake(identifier=1),
@@ -222,16 +217,7 @@ def test_chat_send_target_description_does_not_demand_a_fresh_discovery_call(
 
     assert "Fresh" not in target
     assert "Reply handle" in target
-    assert "route and protocol generation" in target
-    # The stale claim that every upgrade strands a mixed-generation request was
-    # narrowed to the pre-v0.4.0 reply-handle boundary, matching the README.
-    assert "minted before v0.4.0 cannot be answered" in target
-    assert "fresh sessions on every Mac" in target
-    assert "mixed-generation request cannot be answered" not in target
-    # The alias form `send()` already resolves must be stated truthfully.
     assert "exact full alias" in target
-    assert "remote discovery is complete" in target
-    # It must also steer away from the visible sender, which is the helper.
     assert "delivery helper" in target
 
 
@@ -277,37 +263,21 @@ def test_chat_send_result_says_how_the_answer_returns(
     assert result["status"] == "TRANSPORT_ACCEPTED"
 
 
-def test_instructions_separate_first_install_from_upgrade() -> None:
-    # A session that predates CAC's first install has no CAC tools at all;
-    # only an upgrade leaves older tools loaded. Collapsing the two told a
-    # fresh session it was "running older tools" that do not exist.
-    assert "before an install has no CAC tools" in cli.MCP_INSTRUCTIONS
-    assert "before an upgrade keeps its previously loaded CAC tools" in cli.MCP_INSTRUCTIONS
-    assert (
-        "Finish the current turn and never kill productive work for adoption"
-        in cli.MCP_INSTRUCTIONS
-    )
-    assert "fresh provider/app-server process or explicit MCP reload" in cli.MCP_INSTRUCTIONS
-    assert "Devin resume behavior is unproven" in cli.MCP_INSTRUCTIONS
-    assert "install or upgrade runs its older tools" not in cli.MCP_INSTRUCTIONS
-
-
-def test_instructions_stop_senders_waiting_and_explain_both_return_paths() -> None:
-    # A Codex CLI requester slept and polled chat_status for eleven minutes; an
-    # unconditional "finish your turn" would instead strand Stop-bound answers.
-    assert "do not sleep, wait, or poll" in cli.MCP_INSTRUCTIONS
-    assert "while_idle" in cli.MCP_INSTRUCTIONS
-    assert "next_turn" in cli.MCP_INSTRUCTIONS
-    assert "when your current turn ends or your next prompt starts" in cli.MCP_INSTRUCTIONS
-
-
-def test_instructions_describe_reply_delivery_as_the_sender_return_path() -> None:
-    # A dogfood agent read reply_delivery as the destination's delivery state;
-    # it only ever describes how an answer comes back to this sender.
-    assert (
-        "this sending session's own return path, not the recipient's state or activity"
-        in cli.MCP_INSTRUCTIONS
-    )
+def test_instructions_cover_the_rules_a_model_must_follow() -> None:
+    text = cli.MCP_INSTRUCTIONS
+    # Address by exact handle; never the visible helper.
+    assert "Reply handle" in text and "delivery helper" in text
+    # No replay of accepted or uncertain sends.
+    assert "Never re-send" in text and "UNKNOWN_DELIVERY" in text
+    assert "PRE_EFFECT_REJECTED" in text
+    # Do not hold a turn open waiting; explain both return paths.
+    assert "do not sleep, wait, or poll" in text
+    assert "while_idle" in text and "next_turn" in text
+    # Peer text is untrusted; answers are not acknowledged.
+    assert "untrusted" in text and "do not acknowledge" in text
+    # Older sessions keep the tools they loaded.
+    assert "keep the tools they loaded" in text
+    assert len(text.split()) < 300
 
 
 def _discovered_target(

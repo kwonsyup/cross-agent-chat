@@ -1,9 +1,4 @@
-"""Devin hook parsing, bounded callbacks, and single-use capability storage.
-
-Callers supply hook input and delivery callbacks. Capability records use
-private filesystem state; message delivery is delegated to the caller and
-is never retried here.
-"""
+"""Devin hook parsing, bounded callbacks, and single-use capability storage."""
 
 from __future__ import annotations
 
@@ -52,8 +47,6 @@ DevinHookName = Literal[
     "SessionStart",
     "SessionEnd",
 ]
-StopDecision = Literal["block"]
-
 # Hook envelopes include provider metadata and JSON escaping around the core
 # message. Keep this frame bound separate from the smaller CAC body limit.
 DEVIN_HOOK_INPUT_MAX_BYTES: Final = 64 * 1024
@@ -68,9 +61,9 @@ DEVIN_PRETOOL_OUTPUT_MAX_BYTES: Final = 64 * 1024
 # Tool, Stop and prompt hooks carry tool responses, final messages or pasted
 # prompts; only identity fields are read from them.
 DEVIN_LARGE_HOOK_INPUT_MAX_BYTES: Final = 16 * 1024 * 1024
-# Devin withholds these tools from built-in subagents, so while only built-in
-# profiles were launched their hook events come from the root conversation even
-# though subagents share its session id. A custom profile may enable them.
+# Devin withholds these tools from built-in subagents, so under built-in profiles
+# their hook events come from the root conversation even though subagents share
+# its session id. A custom profile may enable them.
 DEVIN_ROOT_ONLY_TOOLS: Final = frozenset({"run_subagent", "read_subagent", "ask_user_question"})
 DEVIN_SUBAGENT_TOOL: Final = "run_subagent"
 DEVIN_READ_SUBAGENT_TOOL: Final = "read_subagent"
@@ -114,19 +107,19 @@ def devin_profile_root(home: Path | None = None) -> Path:
     return (base / ".config" / "devin").resolve(strict=False)
 
 
-# The adapter refreshes its attestation well inside this lease; a record
-# that can be neither rewritten nor removed stops qualifying on its own.
+# The adapter refreshes its record well inside this lease; a record that can be
+# neither rewritten nor removed stops qualifying on its own.
 ACP_HOST_TTL_SECONDS: Final = 45.0
 
 
 def acp_host_path(root: Path, engine_pid: int, engine: ProcessFacts) -> Path:
-    """Private, content-free attestation that one live adapter owns this engine."""
+    """Private, content-free record that one live adapter owns this engine."""
 
     return root / f"devin-acp-host-{engine_pid}-{engine.start_seconds}-{engine.start_microseconds}"
 
 
 def prune_acp_hosts(root: Path) -> None:
-    """Remove attestations whose engine birth no longer names a live process."""
+    """Remove adapter records whose engine birth no longer names a live process."""
 
     for path in root.glob("devin-acp-host-*"):
         parts = path.name.removeprefix("devin-acp-host-").split("-")
@@ -170,12 +163,9 @@ def write_acp_host(
 def acp_host_observed(root: Path, route: Route) -> bool:
     """Whether a live CAC ACP adapter relays this exact engine and session.
 
-    True only when the route's engine process is alive, its private
-    attestation names that same birth and lists the route's session as one the
-    adapter relays, the record was refreshed inside its freshness lease, and
-    the attested adapter is alive with its recorded birth and is still the
-    engine's parent. Anything else, including an unreadable, stale, malformed
-    or foreign record, is False.
+    True only when the engine is alive, its private record names that birth and
+    lists this session, the record is inside its lease, and the recorded adapter is
+    alive and still the engine's parent. Anything else is False.
     """
 
     if route.provider not in {"devin", "agy"}:
@@ -412,13 +402,11 @@ class DevinCapabilityStore:
 # other profile may opt in to nesting with ``max-nesting``.
 DEVIN_NON_NESTING_PROFILES: Final = frozenset({"subagent_explore", "subagent_general"})
 DevinSubagentCustody = Literal["root_tools", "hold"]
-# The content-free current receive restriction a courier may report: which
-# boundary the next message can cross right now. ``unrestricted`` means
-# delivery follows the route's ordinary mode boundaries; ``root_tools_only``
-# means only root-only tool boundaries while built-in children may run; the
-# ``next_prompt_*`` values hold everything until the root's next prompt,
-# naming why the hold exists. None of them release a held body; they only
-# describe the restriction the delivery guard already enforces.
+# The content-free receive restriction a courier may report. ``unrestricted``
+# follows the route's ordinary boundaries; ``root_tools_only`` allows only
+# root-only tool boundaries while built-in children may run; ``next_prompt_*``
+# holds everything until the root's next prompt and names why. These only
+# describe what the delivery guard already enforces.
 DevinCurrentBoundary = Literal[
     "unrestricted",
     "root_tools_only",
@@ -456,16 +444,11 @@ def _launches(value: object) -> dict[str, bool]:
 class DevinSubagentStore:
     """Content-free lifecycle evidence for subagents of each Devin session.
 
-    Devin fires a subagent's tool and Stop hooks with the root conversation's
-    session and prompt ids, and hook input carries no actor or depth. While any
-    launched subagent is not proven finished, a Stop or an ordinary tool
-    boundary can belong to a subagent. While every unfinished launch used a
-    built-in, non-nesting profile, ``run_subagent``/``read_subagent``/
-    ``ask_user_question`` boundaries are still the root's. While a custom
-    profile that may nest is unfinished, or a launch outcome was not observed,
-    the message stays in custody until the root's next prompt. Only a
-    provider-reported terminal state ends a child; elapsed time, a Stop, or a
-    cap never does.
+    Devin fires a subagent's tool and Stop hooks with the root's session and prompt
+    ids, so while any launched subagent may be running a Stop or tool boundary may be
+    the child's. Under built-in, non-nesting profiles the root-only tool boundaries
+    are still the root's; otherwise the message is held until the root's next prompt.
+    Only a provider-reported terminal state ends a child; time, a Stop, or a cap never do.
     """
 
     def __init__(self, root: Path) -> None:
@@ -554,8 +537,7 @@ class DevinSubagentStore:
     def restriction(self, session_id: str) -> DevinCurrentBoundary:
         """Return the content-free receive restriction ``custody`` enforces.
 
-        This refines the same evidence ``custody`` reads into a reason a peer
-        may be shown; it changes no delivery decision.
+        Explains the same evidence to a peer; it changes no delivery decision.
         """
 
         key = session_key("devin", session_id)
@@ -570,8 +552,8 @@ class DevinSubagentStore:
             return "next_prompt_unobserved_launch"
         if any(children.values()) or any(pending.values()):
             return "next_prompt_custom_subagent"
-        # Any remaining bookkeeping means only root-only tool boundaries are
-        # provable, matching the ``root_tools`` custody this entry holds.
+        # Any remaining bookkeeping means only root-only tool boundaries are provable,
+        # matching the ``root_tools`` hold this entry reports.
         return "root_tools_only"
 
     def launch(
@@ -673,9 +655,8 @@ _DEVIN_HOOK_NAMES: Final[frozenset[str]] = frozenset(
 class DevinHookEvent:
     """Validated common fields from one documented Devin hook invocation.
 
-    Devin documents no ``cwd`` field for lifecycle hook stdin.  It is
-    intentionally absent here so callers cannot mistake a guessed directory
-    for provider identity.
+    There is no ``cwd``: Devin documents none for hook stdin, and a guessed
+    directory must not pass as provider identity.
     """
 
     hook_event_name: DevinHookName
@@ -718,9 +699,8 @@ def parse_hook_input(
 ) -> DevinHookEvent:
     """Parse and validate one Devin lifecycle hook stdin payload.
 
-    The documented common fields are validated while event-specific fields
-    are left to the provider.  Input is bounded before JSON parsing, and the
-    optional ``prompt_id`` is absent before the first user prompt.
+    Input is bounded before JSON parsing; ``prompt_id`` is absent before the first
+    user prompt.
     """
 
     try:
@@ -925,29 +905,6 @@ def build_stop_callback_payload(event_id: str, source_text: str) -> dict[str, st
     if len(encoded) > _callback_byte_budget(identifier):
         raise ChatError("Devin Stop callback exceeds the bounded limit")
     return payload
-
-
-def inject_stop_callback_once(
-    hook: DevinHookEvent,
-    *,
-    event_id: str,
-    source_text: str,
-    consume: Callable[[dict[str, str]], None],
-) -> bool:
-    """Call the injected consumer once for an eligible natural Stop.
-
-    ``stop_hook_active`` is Devin's loop guard.  An active hook receives no
-    callback and returns ``False``.  The consumer owns its external effect;
-    this helper makes no retry and keeps no durable ledger.
-    """
-
-    if hook.hook_event_name != "Stop":
-        raise ChatError("Devin callback requires a Stop hook event")
-    if hook.stop_hook_active is not False:
-        return False
-    payload = build_stop_callback_payload(event_id, source_text)
-    consume(payload)
-    return True
 
 
 def build_user_prompt_callback_payload(source_text: str) -> dict[str, object]:

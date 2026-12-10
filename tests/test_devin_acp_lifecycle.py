@@ -1,12 +1,4 @@
-"""Contained lifecycle regressions for the ACP-hosted Devin adapter.
-
-The adapter owns a real engine child: every exit path must drain accepted
-input, boundedly terminate, then kill and reap it, and no path may close the
-buffered engine stdin while the writer can still own its lock. The private
-attestation carries a freshness lease that is renewed from the current
-nonclosing membership and must expire when renewal can neither rewrite nor
-remove it.
-"""
+"""Lifecycle regressions for the ACP-hosted Devin adapter: bounded teardown and lease expiry."""
 
 from __future__ import annotations
 
@@ -74,10 +66,19 @@ def _adapter_process(
     env = dict(os.environ)
     env["PYTHONPATH"] = str(SOURCE)
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+    # The real command, with its shutdown grace periods shortened so tests that
+    # exercise a stuck engine do not wait out the production timeouts.
+    launcher = (
+        "import sys\n"
+        "from cross_agent_chat import cli, devin_acp\n"
+        "devin_acp.ENGINE_EXIT_GRACE_SECONDS = 0.5\n"
+        "devin_acp.ENGINE_KILL_GRACE_SECONDS = 0.5\n"
+        "raise SystemExit(cli.main(sys.argv[1:]))\n"
+    )
     command = [
         sys.executable,
-        "-m",
-        "cross_agent_chat.cli",
+        "-c",
+        launcher,
         "devin-acp",
         "--devin",
         str(bindir / "devin"),
@@ -184,10 +185,14 @@ def test_drained_writer_engine_ignoring_sigterm_is_killed_and_reaped(tmp_path: P
         _finish(proc, pid)
 
 
-def test_inherited_read_end_cannot_keep_the_engine_writer_alive(tmp_path: Path) -> None:
+def test_inherited_read_end_cannot_keep_the_engine_writer_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Counterexample for the writer contract: a fixture grandchild inherits
     the pipe's read end and survives the engine's SIGKILL, so the wedged write
     can never fail with EPIPE. The writer must still end boundedly."""
+    monkeypatch.setattr(devin_acp, "ENGINE_EXIT_GRACE_SECONDS", 0.5)
+    monkeypatch.setattr(devin_acp, "ENGINE_KILL_GRACE_SECONDS", 0.5)
     grandchild_file = tmp_path / "grandchild.pid"
     engine = subprocess.Popen(
         [
@@ -697,6 +702,8 @@ def test_sigterm_during_initialization_still_reaps_the_owned_engine(tmp_path: Pa
         f"    pathlib.Path({str(marker)!r}).touch()\n"
         "    time.sleep(3600)\n"
         "runtime.state_root=hold_setup\n"
+        "devin_acp.ENGINE_EXIT_GRACE_SECONDS=0.5\n"
+        "devin_acp.ENGINE_KILL_GRACE_SECONDS=0.5\n"
         "devin_acp.run(state_root_value=None,"
         f"devin=pathlib.Path({str(bindir / 'devin')!r}),engine_args=[])\n"
     )

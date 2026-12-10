@@ -147,3 +147,24 @@ def test_config_migration_conflict_leaves_both_files_untouched(
     with pytest.raises(SettingsError, match="would overwrite"):
         _installer(tmp_path).setup()
     assert legacy.read_bytes() == b'{"first":{}}' and shared.read_bytes() == b'{"second":{}}'
+
+
+def test_uninstall_from_another_entrypoint_removes_the_agy_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (home / ".gemini/antigravity-cli").mkdir(parents=True)
+    installer = _installer(home)
+    installer.setup()
+    other = Installer(
+        home=home,
+        executable=home / ".local/share/cross-agent-chat-runtime/current/bin/cross-agent-chat",
+        device="studio",
+        providers=("agy",),
+    )
+    monkeypatch.setattr(other, "broker_is_loaded", lambda: False)
+    monkeypatch.setattr(other, "_stop_broker", lambda: None)
+
+    other.uninstall()
+
+    assert "cross-agent-chat" not in json.loads(installer.agy_hooks.read_bytes())

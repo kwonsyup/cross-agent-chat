@@ -1,58 +1,5 @@
-"""Exact-recipient selection contract regressions.
-
-These tests replace the removed ``recipients.json`` binding-store coverage.
-The store was deleted because discovery is observational only: it can never
-own or mutate a selection. The stronger contract now pinned here is that the
-versioned opaque token carries the selected endpoint (stable Tailnet node id,
-raw session key, route generation), and every send re-attests that selection
-against a fresh local identity read before any intent or provider effect.
-
-Replaced cache tests, mapped:
-
-- bound-recipient send never queries an unrelated slow node -> the token send
-  probes exactly the token's node, so an unrelated node is never contacted at
-  all (``test_a_token_send_asks_only_the_selected_node``).
-- bound send ignores duplicate/late claimants -> a clone claimant on another
-  node cannot influence a token send
-  (``test_a_clone_claimant_cannot_retarget_a_token_send``).
-- ambiguous two-owner listing -> a complete listing showing one handle on two
-  nodes still refuses (``test_a_complete_listing_with_two_claimants_refuses``).
-- ambiguous binding refuses until a listing shows one owner / stale endpoint
-  rebinds on a single-owner listing -> a stale token always refuses; explicit
-  re-selection is a fresh ``peers()`` listing minting a fresh token
-  (``test_a_stale_token_is_replaced_only_by_a_fresh_listing``).
-- namesakes keep independent bindings -> namesakes on different nodes keep
-  independent token selections
-  (``test_namesakes_on_different_nodes_keep_independent_selections``).
-- new generation on the bound endpoint rebinds -> a stale-generation token
-  refuses pre-effect and a fresh token sends
-  (``test_a_stale_token_is_replaced_only_by_a_fresh_listing``).
-- bound owner stops claiming / reappears -> the selected node not claiming
-  refuses with zero effects; the same node reclaiming the handle sends
-  (``test_the_selected_node_not_claiming_refuses_before_any_effect`` and
-  ``test_the_selected_node_may_reclaim_its_handle``).
-- bound owner on a different address / reused bound address -> the token's
-  node serving other keys refuses
-  (``test_the_selected_node_serving_other_keys_refuses``).
-- bound query on an old broker -> the handle-filtered probe still falls back
-  to the legacy roster variant
-  (``test_the_handle_probe_falls_back_to_the_legacy_roster``).
-- corrupt binding file -> a crafted or corrupt ``recipients.json`` has zero
-  routing influence and is never read
-  (``test_a_seeded_recipients_file_has_no_routing_influence``).
-- binding records private/written/pruned -> no ``recipients.json`` is ever
-  created (``test_no_recipients_file_is_ever_created``).
-- inbound delivery binds the reply handle -> the v2 reply token is verified
-  against the authenticated transport source
-  (``test_inbound_v2_reply_token_binds_the_verified_sender``).
-- inbound free-text handle line -> free text stays content
-  (``test_an_inbound_free_text_handle_line_is_content_only``).
-- listing records each remote handle once -> a listing mints one opaque token
-  per remote row and writes nothing
-  (``test_a_listing_mints_one_opaque_token_per_remote_row``).
-- wire request/response key sets -> unchanged
-  (``test_wire_request_and_response_key_sets_are_unchanged``).
-"""
+"""Exact-recipient selection: the opaque token pins node, session key, and generation,
+and every send re-checks it against a fresh local identity read before any effect."""
 
 from __future__ import annotations
 
@@ -407,14 +354,14 @@ def test_the_selected_node_not_claiming_refuses_before_any_effect(
         )
 
     assert not (tmp_path / "intents.json").exists()
-    # Only the selected node was asked; there is no unrelated-node fallback.
+    # Only the selected node was asked; there is no fallback to another node.
     assert peers_calls == [OWNER]
 
 
 def test_the_selected_node_serving_other_keys_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The token's node now serves unrelated keys; the handle lives elsewhere."""
+    """The token's node serves unrelated keys; the handle lives elsewhere."""
     handle = session_key("claude", str(uuid4()))
     generation = str(uuid4())
     deliveries: list[str] = []
@@ -1003,9 +950,8 @@ def test_wire_request_and_response_key_sets_are_unchanged(
 ) -> None:
     """The token lives inside existing fields: the envelope gains no key.
 
-    ``peers`` probes may additionally carry the negotiated optional include
-    flags (delivery mode, mechanism, owning daemon); the envelope and the
-    authorize contract keep their pinned key sets.
+    ``peers`` probes may carry the negotiated optional include flags; the envelope
+    and authorize contract keep their pinned key sets.
     """
     handle = session_key("claude", str(uuid4()))
     generation = str(uuid4())
@@ -1081,8 +1027,8 @@ def test_wire_request_and_response_key_sets_are_unchanged(
         {"schema_version", "operation", "envelope"}
     ]
 
-    # The receiver side asks exactly the same authorize fields and accepts the
-    # same decided refusal keys an old sender validates.
+    # The receiver asks exactly the authorize fields and accepts the same refusal keys
+    # an old sender validates.
     target = _target(tmp_path)
     event_id = str(uuid4())
     authorize_payloads: list[dict[str, object]] = []

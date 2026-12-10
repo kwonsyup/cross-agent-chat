@@ -17,10 +17,9 @@ from typing import Concatenate, ParamSpec, TypeVar, cast
 
 import pytest
 
-from cross_agent_chat import claude_runtime, runtime
-from cross_agent_chat.core import Route
+from cross_agent_chat import claude_runtime
 
-_SOCKET_ROOT_ENV = "CROSS_AGENT_CHAT_TEST_SOCKET_ROOT"
+_SOCKET_ROOT_ENV = "CROSS_AGENT_CHAT_SOCKET_DIR"
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 _BLOCKED_COMMANDS = {"claude", "codex", "launchctl", "lsof", "tailscale"}
 CommandPart = str | bytes | PathLike[str] | PathLike[bytes]
@@ -180,15 +179,6 @@ def _isolate_live_surfaces(
 
     socket_root = _fixture_socket_root(request)
     monkeypatch.setenv(_SOCKET_ROOT_ENV, str(socket_root))
-
-    def socket_path(root: Path, route: Route) -> Path:
-        identity = f"{root.resolve()}:{route.provider}:{route.session_id}:{route.generation}"
-        return socket_root / f"{hashlib.sha256(identity.encode()).hexdigest()[:32]}.sock"
-
-    monkeypatch.setattr(runtime, "socket_path", socket_path)
-    core_tests = sys.modules.get("test_core")
-    if core_tests is not None:
-        monkeypatch.setattr(core_tests, "socket_path", socket_path)
 
     original_temporary_directory = tempfile.TemporaryDirectory
 

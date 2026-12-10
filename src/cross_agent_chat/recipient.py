@@ -1,14 +1,4 @@
-"""Versioned opaque recipient endpoint tokens.
-
-A token is the only handle ``chat_peers`` returns and the only exact handle
-``chat_send`` accepts. It is self-contained: the requester needs no binding
-store to resolve it. A remote token pins the recipient's raw session key and
-route generation to the stable Tailnet node identity that presented them; a
-local token pins them to the issuing state root. Neither form can silently
-retarget: send-time resolution re-reads the local Tailscale authority for the
-node's current address and requires the exact handle and generation to be
-re-attested by that one endpoint before any effect.
-"""
+"""Versioned, self-contained opaque recipient endpoint tokens."""
 
 from __future__ import annotations
 
@@ -103,8 +93,8 @@ def remote_token(node_id: str, handle: str, generation: str) -> str:
 def parse_recipient_token(value: str) -> RecipientToken | None:
     """Decode one endpoint token, or return ``None`` when the value is not one.
 
-    Anything carrying the token prefix is a token: malformed payloads are
-    rejected rather than silently reinterpreted as a name query.
+    Anything with the token prefix is a token: a malformed one is rejected, never
+    reinterpreted as a name query.
     """
     if not value.startswith(RECIPIENT_TOKEN_PREFIX):
         return None

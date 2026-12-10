@@ -67,16 +67,12 @@ CLAUDE_CONTEXT_ENV_KEYS: Final = (
 )
 BOUND_CLAUDE_BINARY_ENV: Final = "CROSS_AGENT_CHAT_CLAUDE_BINARY"
 TARGET_REF_RE: Final = re.compile(r"(?P<name>.+) \[(?P<token>[A-Za-z0-9]{6})\]\Z")
-# One ListAgents row: two leading spaces, the printable `name [ref]` address,
-# then an optional measured rename-history column, followed by the kind
-# (`interactive` or `bg`) and free-form status/detail columns the provider may
-# extend. The rename-history text never supplies the current target name.
-# The `name [ref]` text is the only documented cross-session SendMessage
-# address -- the embedded tool description in Claude Code 2.1.278 says "the
-# name IS the address; there is no separate address syntax", and `claude
-# agents --json` carries sessionId for preflight identity but documents no way
-# to pass it as `to`. The ref itself is the provider's deterministic
-# hash(kind, session id) token, so it stays bound to exact session identity.
+# One ListAgents row: two leading spaces, the `name [ref]` address, an optional
+# rename-history column (never the current name), then the kind (`interactive` or
+# `bg`) and free-form status columns the provider may extend.
+# `name [ref]` is the only cross-session SendMessage address the provider accepts
+# ("the name IS the address"); the ref hashes (kind, session id), so it stays bound
+# to one exact session.
 LISTING_ROW_RE: Final = re.compile(
     r"^  (?P<name>.+?) \[(?P<token>[A-Za-z0-9]{6})\]  ·  "
     r"(?:says it was [^\r\n]+ until \d+[smhd] ago  ·  )?"
@@ -91,26 +87,20 @@ MAX_GATE_EXPECTATION_BYTES: Final = 128 * 1024
 # The provider derives the courier session's visible sender name from its working
 # directory, so it runs in an empty directory named for the product.
 COURIER_SESSION_DIRECTORY: Final = "cross-agent-chat"
-# The courier model is never shown the real target or body. It makes one
-# schema-valid placeholder call, and the PreToolUse gate replaces the whole
-# input with the authoritative arguments. The placeholder target is
-# deliberately unresolvable, so a send that escapes the gate fails instead of
-# delivering unverified content to a real session.
+# The courier model never sees the real target or body: it makes one placeholder
+# call and the PreToolUse gate replaces the whole input. The placeholder target is
+# unresolvable, so a send that escapes the gate fails instead of delivering.
 COURIER_PLACEHOLDER_TARGET: Final = "cross-agent-chat-courier [000000]"
 COURIER_PLACEHOLDER_MESSAGE: Final = "placeholder"
-# The exact normalized key set the provider presents for SendMessage. Claude
-# Code 2.1.274 measured to/recipient/message/content/type/summary; 2.1.292 adds
-# `recipient_kind`, the discriminator for how `recipient` resolves. Both the
-# supplied arguments and any accepted proposal stay inside the set.
+# The exact normalized key set the provider presents for SendMessage, including
+# `recipient_kind`, which tells it how `recipient` resolves. Both the supplied
+# arguments and any accepted proposal must stay inside this set.
 SENDMESSAGE_TOOL_INPUT_KEYS: Final = frozenset(
     {"to", "recipient", "message", "content", "type", "summary", "recipient_kind"}
 )
-# `recipient_kind` is routing metadata, not inert prose: if a provider ever
-# merged the supplied arguments instead of replacing the proposal wholesale,
-# an unchecked kind would survive onto the authoritative `name [ref]` address
-# and could alter how it resolves. "name" is the only kind measured for that
-# address form (provider-normalized from `to` on Claude Code 2.1.292); any
-# other value is denied rather than carried.
+# `recipient_kind` affects routing: if a provider merged the supplied arguments
+# instead of replacing the proposal, an unchecked kind could change how the
+# `name [ref]` address resolves. Only "name" is valid for that form.
 RECIPIENT_KIND_NAME: Final = "name"
 SUMMARY_REJECT_RE: Final = re.compile(r"[\x00-\x08\x0a-\x0d\x0e-\x1f\x7f-\x9f\u2028\u2029]")
 ClaudeUnknownPhase = Literal[
@@ -140,9 +130,8 @@ class ClaudeSendMessageRefused(ChatError):
 class ClaudeAgentsPreflightTimeout(ChatError):
     """The read-only `claude agents --json` inventory exceeded its bound.
 
-    The type itself carries the classification: senders may retry this one
-    bounded, pre-intent, pre-effect stage once inside the original operation
-    deadline. Every other preflight failure stays a plain decided ChatError.
+    Senders may retry this pre-effect stage once within the original deadline; every
+    other preflight failure stays a plain ChatError.
     """
 
 
@@ -183,9 +172,8 @@ def _environment() -> dict[str, str]:
 
 def claude_binary() -> Path:
     configured = os.environ.get(BOUND_CLAUDE_BINARY_ENV)
-    # A courier pins its registration-time binary through this variable; an
-    # in-place provider update can delete that path while a discovered
-    # replacement exists, so a vanished pin falls back to fresh discovery.
+    # The pinned registration-time binary can vanish after an in-place provider
+    # update, so a missing pin falls back to fresh discovery.
     candidate = (
         configured
         if configured is not None and Path(configured).exists()
@@ -258,9 +246,8 @@ def _parse_targeted_claude_agents(text: str, session_id: str) -> list[ClaudeAgen
             continue
         parsed = parse_claude_agents(json.dumps([item]))
         if not parsed:
-            # The row exists but its cwd cannot resolve; it is still a listed
-            # row for this session and must not look absent to the presence
-            # check. Its unusable cwd can never equal a canonical target cwd.
+            # The row exists but its cwd cannot resolve: it must not look absent to the
+            # presence check, and its cwd can never equal a canonical target cwd.
             agents.append(
                 {
                     "session_id": candidate,
@@ -277,8 +264,7 @@ def _parse_targeted_claude_agents(text: str, session_id: str) -> list[ClaudeAgen
 def _spawn_failure_category(error: OSError) -> str:
     """Reduce a spawn failure to its errno name or bare exception category.
 
-    The provider's stderr, resolved binary path and environment never enter
-    the message; an errno name or exception class is the whole diagnostic.
+    Provider stderr, the binary path, and the environment never enter the message.
     """
     if error.errno is not None:
         return errno.errorcode.get(error.errno, str(error.errno))
@@ -320,12 +306,9 @@ ADDRESSABLE_AGENT_KINDS: Final = frozenset({"interactive", "background"})
 class ClaudeAgentUnlisted(ChatError):
     """The provider inventory answered but lists no row at all for the session.
 
-    ``claude agents --json`` omits hidden child sessions entirely; a live
-    session absent from that inventory is decidedly unaddressable, unlike a
-    preflight failure which proves nothing. A listed row that cannot be the
-    exact target -- a different kind, a drifted or unusable cwd -- is a plain
-    failure instead, so an unstable presence signal never masquerades as
-    decided unaddressability.
+    ``claude agents --json`` omits hidden child sessions, so a live session missing
+    from it is known to be unaddressable. A listed row that cannot be the target
+    (wrong kind, drifted or unusable cwd) raises a plain failure instead.
     """
 
 
@@ -358,8 +341,7 @@ def claude_alias(device: str, project: str, agent: ClaudeAgent) -> str:
 def _listing_target_refs(listing: str, session_name: str) -> list[str]:
     """The exact ``name [ref]`` rows one name owns in a ListAgents listing.
 
-    Rows that do not match the measured shape -- a namesake under another kind,
-    a stale record, or a malformed line -- are skipped, never approximated.
+    Rows that do not match the expected shape are skipped, never approximated.
     """
     return [
         f"{match.group('name')} [{match.group('token')}]"
@@ -436,13 +418,9 @@ def authoritative_tool_input(recipient: str, message: str, summary: str) -> dict
     """Build the exact SendMessage argument object Cross Agent Chat intends to send.
 
     The provider normalizes ``to``/``message`` into ``recipient``/``content`` and
-    adds ``type`` before PreToolUse observes the call, so the gate supplies that
-    same normalized shape. Every value here comes from the original sender; no
-    model contributes to it.
-
-    Claude Code 2.1.292 also derives ``recipient_kind`` from ``to`` during its
-    own normalization. It is deliberately not supplied: older providers keep
-    accepting this exact object, and a newer one re-derives the kind itself.
+    adds ``type`` before PreToolUse sees the call, so the gate supplies that shape.
+    ``recipient_kind`` is left out: providers that derive it from ``to`` do so
+    themselves, and providers that do not still accept this object.
     """
     return {
         "to": recipient,
@@ -459,10 +437,9 @@ def _pretool_resolution(
 ) -> tuple[ClaudeUnknownPhase | None, dict[str, str] | None]:
     """Resolve one PreToolUse call into the exact arguments to execute.
 
-    Returns ``(None, arguments)`` when the observed call is the courier's single
-    SendMessage invocation, and ``(phase, None)`` for a deterministic pre-effect
-    denial. The helper model's own argument transcription is never inspected and
-    never reaches the provider: it is replaced wholesale by ``updatedInput``.
+    Returns ``(None, arguments)`` for the courier's single SendMessage call, and
+    ``(phase, None)`` for a pre-effect denial. The model's own arguments are never
+    inspected; ``updatedInput`` replaces them wholesale.
     """
     if set(expected) != {"recipient", "message", "summary"}:
         return "sendmessage_payload_mismatch", None
@@ -481,22 +458,18 @@ def _pretool_resolution(
         or not isinstance(payload.get("tool_input"), dict)
     ):
         return "sendmessage_payload_mismatch", None
-    # The supplied arguments are expected to REPLACE the proposal wholesale. If a
-    # provider ever merged them instead, any proposed key this object does not
-    # also supply would survive onto a real delivery. Constraining the proposal's
-    # key set makes that question irrelevant rather than assumed -- it depends on
-    # no model-authored content, and it keeps holding across provider upgrades,
-    # which a measurement of today's behaviour would not.
+    # The supplied arguments should replace the proposal wholesale. Constraining the
+    # proposal's key set keeps this safe even if a provider merged them instead, so
+    # no proposed key can survive onto a real delivery.
     tool_input = cast(dict[str, object], payload["tool_input"])
     if not set(tool_input) <= SENDMESSAGE_TOOL_INPUT_KEYS:
         return "sendmessage_payload_mismatch", None
-    # A proposal `recipient_kind` absent from the supplied arguments must be
-    # the measured kind for the `name [ref]` form; anything else could resolve
-    # the authoritative address differently under a merging provider.
+    # A proposed `recipient_kind` not in the supplied arguments must be the kind for
+    # the `name [ref]` form; anything else could resolve the address differently.
     if tool_input.get("recipient_kind", RECIPIENT_KIND_NAME) != RECIPIENT_KIND_NAME:
         return "sendmessage_payload_mismatch", None
-    # The gate is the authority on delivered content, so it re-applies the
-    # product's own bound rather than trusting whoever wrote the expectation.
+    # The gate decides delivered content, so it re-applies the product's own size
+    # bound rather than trusting whoever wrote the expectation.
     try:
         bounded_message(message)
     except ChatError:
@@ -504,25 +477,13 @@ def _pretool_resolution(
     return None, authoritative_tool_input(recipient, message, summary)
 
 
-def _pretool_denial(expected: dict[str, object], payload: object) -> ClaudeUnknownPhase | None:
-    return _pretool_resolution(expected, payload)[0]
-
-
-def pretool_decision(expected: dict[str, object], payload: object) -> bool:
-    return _pretool_denial(expected, payload) is None
-
-
 def _read_gate_expectation(path: Path) -> str:
     """Read the gate expectation through an fstat-validated descriptor.
 
-    This file now names both the recipient and the exact body, so it is the
-    highest-authority input the gate has. It gets the same regular-file, owner
-    and 0600 predicate the outcome markers already get, checked on the open
-    descriptor rather than on the path, so the symlink test above cannot be
-    raced between the check and the read. O_NOFOLLOW rejects a symlink but not a
-    FIFO, so O_NONBLOCK matches the markers here too: a same-uid process that won
-    the race to place a FIFO at this path would otherwise stall the hook until
-    its timeout.
+    The file names the recipient and the exact body, so it gets the same
+    regular-file, owner, and 0600 checks as the markers, on the open descriptor to
+    avoid a check-then-read race. O_NONBLOCK keeps a planted FIFO from stalling the
+    hook, since O_NOFOLLOW rejects only symlinks.
     """
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     try:
@@ -616,41 +577,16 @@ def run_pretool_gate(expected_path: str) -> bool:
     return allowed
 
 
-def _tool_records(text: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    uses: list[dict[str, object]] = []
-    results: list[dict[str, object]] = []
-    for line in text.splitlines():
-        if not line:
-            continue
-        record = json.loads(line)
-        message = record.get("message") if isinstance(record, dict) else None
-        blocks = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(blocks, list):
-            continue
-        for block in blocks:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                uses.append(cast(dict[str, object], block))
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                results.append(cast(dict[str, object], block))
-    return uses, results
-
-
-# The provider's decided SendMessage refusal carries `success`, `message` and
-# optionally `display`, the refusal text rendered for a UI surface. `display`
-# is the only extra key measured on a refusal in Claude Code 2.1.278 (the
-# plain-text `to` path emits {success, message, display}); none of the three
-# can mark an effect -- the only effect marker in this protocol is `msg_id`.
+# A SendMessage refusal carries only these keys; only `msg_id` marks an effect.
 REFUSAL_RESULT_KEYS: Final = frozenset({"success", "message", "display"})
 
 
 def _result_text_payload(result: dict[str, object]) -> dict[str, object] | None:
     """Parse a tool_result's one exact text block, or None for anything else.
 
-    The content list must be exactly one dictionary whose keys are exactly
-    ``{type, text}`` -- a measured ``type: "text"`` block carrying a JSON
-    object. Sibling blocks, extra block keys and non-text content are not
-    filtered away: any of them could conceal evidence this contract cannot
-    check, so the payload is unparseable instead.
+    The content must be exactly one ``{type: "text", text}`` block holding a JSON
+    object. Sibling blocks, extra keys, or non-text content make it unparseable,
+    since any of them could hide evidence this check cannot read.
     """
     content = result.get("content")
     if not isinstance(content, list) or len(content) != 1:
@@ -671,7 +607,7 @@ def _result_text_payload(result: dict[str, object]) -> dict[str, object] | None:
 
 
 def _refusal_reason_payload(payload: dict[str, object] | None) -> str | None:
-    """The reason of a decided provider refusal payload, or None for anything else."""
+    """The reason of a provider refusal payload, or None for anything else."""
     if (
         payload is None
         or not {"success", "message"} <= set(payload) <= REFUSAL_RESULT_KEYS
@@ -686,14 +622,10 @@ def _refusal_reason_payload(payload: dict[str, object] | None) -> str | None:
 def parse_sendmessage_receipt(text: str) -> str:
     """Validate one exact successful native SendMessage tool receipt.
 
-    The stream records the courier model's *proposed* ``tool_use`` input, which
-    the PreToolUse gate replaces before execution, so the logged input is not
-    the delivered payload and is deliberately not compared here. Exact target
-    and content are guaranteed upstream by ``authoritative_tool_input``; what
-    remains to establish is that exactly one SendMessage ran and the provider
-    accepted it. The receipt is the only evidence of delivery, and an unknown
-    field may contradict it, so the accepted key set is exact rather than
-    additive.
+    The stream logs the model's proposed ``tool_use`` input, which the gate replaced,
+    so it is not compared here. This only establishes that exactly one SendMessage
+    ran and the provider accepted it. The key set is exact, because an unknown field
+    could contradict the receipt.
     """
     try:
         uses, results, _terminal = _stream_tool_records(text)
@@ -710,15 +642,9 @@ def parse_sendmessage_receipt(text: str) -> str:
         raise ChatError("Claude SendMessage receipt is invalid")
     reason = _refusal_reason_payload(result)
     if reason is not None:
-        # The provider answered that it did not deliver, and it carries no
-        # message id, so nothing was created. Exactly one SendMessage ran and
-        # the gate was consumed exactly once, both established above. That is
-        # a decided refusal before any effect, and reporting it as uncertain
-        # would freeze an event that provably delivered nothing. The narrow
-        # refusal contract -- {success, message} plus the provider's optional
-        # `display` rendering -- is the shape observed live on Claude Code
-        # 2.1.274 and still emitted by 2.1.278; a refusal carrying any other
-        # key is not this contract and stays unknown.
+        # The provider says it did not deliver and returned no message id, and exactly
+        # one SendMessage ran with the gate consumed once, so this is a pre-effect refusal.
+        # Only {success, message} plus optional `display` is that shape; other keys stay unknown.
         raise ClaudeSendMessageRefused(reason)
     if (
         not isinstance(result, dict)
@@ -799,32 +725,27 @@ DENIAL_REASONS: Final[dict[ClaudeUnknownPhase, str]] = {
 }
 
 
-# The provider ends every completed run with one `result` record as the final
-# stream line (the headless docs guarantee it is last). Its shape, measured on
-# Claude Code 2.1.278, carries these semantic fields; the measurement proves
-# the shape, not every refusal subtype or value, so names and types are
-# required but values are not enumerated.
+# Every completed run ends with one `result` record as the final stream line.
+# These fields are required by name and type; values are not enumerated, since
+# refusal subtypes may vary.
 _TERMINAL_INT_FIELDS: Final = ("num_turns", "result_index", "queued_turn_count")
-# The measured semantic record types: `system` metadata, the `assistant` and
-# `user` message records that can carry tool evidence, and `rate_limit_event`
-# (present in the controlled 2.1.278 probe). The terminal `result` record is
-# checked separately. Any other type -- even one carrying no recognized tool
-# block -- could conceal effect evidence in a shape this analyzer cannot
-# check, so it stays unknown. Volatile outer metadata keys are permitted.
+# Record types that may appear before the terminal `result`: `system` metadata,
+# `assistant`/`user` records that can carry tool evidence, and `rate_limit_event`.
+# Any other type could hide effect evidence, so it stays unknown. Volatile outer
+# metadata keys are permitted.
 _STREAM_RECORD_TYPES: Final = frozenset({"system", "assistant", "user", "rate_limit_event"})
-# Content block types that cannot carry a SendMessage effect: plain text and
-# the provider's reasoning blocks. Tool blocks are valid only in their
-# measured roles (use in assistant, result in user); any other block type in
-# any record is uncheckable evidence, not inert prose.
+# Content block types that cannot carry a SendMessage effect: text and reasoning.
+# Tool blocks are valid only as use in assistant and result in user; any other
+# block type is uncheckable evidence.
 _INERT_BLOCK_TYPES: Final = frozenset({"text", "thinking", "redacted_thinking"})
-# The measured tool_result block: required type/tool_use_id/content plus the
-# provider's optional boolean `is_error` flag. Any other key is uncheckable.
+# A tool_result block: required type/tool_use_id/content plus an optional boolean
+# `is_error`. Any other key is uncheckable.
 _TOOL_RESULT_REQUIRED: Final = frozenset({"type", "tool_use_id", "content"})
 _TOOL_RESULT_KEYS: Final = frozenset({"type", "tool_use_id", "content", "is_error"})
 
 
 def _terminal_shape(record: dict[str, object]) -> bool:
-    """Whether one record carries the provider's measured terminal shape."""
+    """Whether one record has the provider's terminal `result` shape."""
     return (
         record.get("type") == "result"
         and isinstance(record.get("subtype"), str)
@@ -845,13 +766,9 @@ def _stream_tool_records(
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[str, object]]:
     """The tool records and terminal of a semantically complete stream.
 
-    Completeness is ordered, not just well-typed: the stream must end in
-    exactly one terminal provider result record -- nothing may follow it --
-    and the tool graph must close, with every tool_result naming exactly one
-    earlier SendMessage use and no use or result repeated. Anything else --
-    an absent, partial or nonfinal terminal, an orphan or duplicate record,
-    a foreign tool -- cannot prove a pre-effect conclusion and is reported
-    as an invalid stream.
+    The stream must end in exactly one terminal result record, and every tool_result
+    must answer exactly one earlier SendMessage use with no repeats. Anything else
+    cannot prove a pre-effect conclusion and is reported as an invalid stream.
     """
     try:
         if len(text.encode()) > 64 * 1024:
@@ -885,9 +802,8 @@ def _stream_tool_records(
         message = record.get("message")
         blocks: list[object] | None
         if kind in ("assistant", "user"):
-            # These are the only records that may carry tool evidence, so one
-            # without a checkable message/content shape is uncheckable rather
-            # than inert. A supplied message role must agree with the record.
+            # Only these records may carry tool evidence, so one without a checkable
+            # message/content shape is uncheckable. A supplied role must match the record.
             if (
                 not isinstance(message, dict)
                 or ("role" in message and message.get("role") != kind)
@@ -896,8 +812,8 @@ def _stream_tool_records(
                 _unknown("helper_stream_invalid")
             blocks = cast(list[object], message["content"])
         else:
-            # Metadata records carry no message in the measured shape; one
-            # that does must still expose only checkable inert content.
+            # Metadata records normally carry no message; one that does must still expose
+            # only inert content.
             if isinstance(message, dict) and "content" in message:
                 if not isinstance(message["content"], list):
                     _unknown("helper_stream_invalid")
@@ -924,11 +840,9 @@ def _stream_tool_records(
                 use_ids.add(use_id)
                 uses.append(block)
             elif block_type == "tool_result" and kind == "user" and len(blocks) == 1:
-                # The measured result block is closed: exactly its required
-                # keys plus an optional boolean is_error, one exact text block
-                # of content, and no sibling. An errored result may hide
-                # arbitrary provider output, so it is uncheckable evidence on
-                # both the consumed and denied paths.
+                # A result block is closed: its required keys plus optional boolean is_error, one
+                # text block, no sibling. An errored result may hide arbitrary provider output,
+                # so it is uncheckable on both the consumed and denied paths.
                 if not _TOOL_RESULT_REQUIRED <= set(block) <= _TOOL_RESULT_KEYS:
                     _unknown("helper_stream_invalid")
                 if "is_error" in block and not isinstance(block["is_error"], bool):
@@ -956,13 +870,9 @@ def _unconsumed_gate_outcome(gate: Path, text: str) -> NoReturn:
     uses, results, _terminal = _stream_tool_records(text)
     if denied is not None:
         phase = next(phase for phase, value in DENIAL_MARKERS.items() if value == denied)
-        # The marker proves the provider was told to deny a call, not that the
-        # denial completed: the stream itself must show that. It is already
-        # closed, ordered and terminal-verified, so every result here answers
-        # the courier's one permitted SendMessage call. A result still carrying
-        # an effect -- success or a message id -- contradicts the deny; a
-        # payload that is not the measured canonical refusal cannot be checked
-        # for one; a use left unanswered is an incomplete call, not a denial.
+        # The marker shows the provider was told to deny, not that the denial completed;
+        # the stream must show it. A result with success or a message id contradicts the
+        # deny, a non-canonical refusal cannot be checked, and an unanswered use is incomplete.
         if len(uses) > 1:
             _unknown("multiple_sendmessage_tool_use")
         reasons: list[str] = []
@@ -1020,9 +930,8 @@ def sendmessage(target_ref: str, message: str, executable: Path) -> None:
         f"{placeholder}. Do not use any other tool. Stop immediately after it returns."
     )
     try:
-        # No explicit dir: tempfile honors TMPDIR, which on macOS is the
-        # per-user 0700 directory. The gate file holds the plaintext body, so it
-        # must not sit under a world-writable ancestor like /tmp.
+        # tempfile honors TMPDIR, which on macOS is the per-user 0700 directory. The gate
+        # file holds the plaintext body, so it must not sit under a world-writable /tmp.
         temporary_context = tempfile.TemporaryDirectory(
             prefix="cross-agent-chat-gate.", ignore_cleanup_errors=True
         )
@@ -1032,11 +941,9 @@ def sendmessage(target_ref: str, message: str, executable: Path) -> None:
     except OSError as error:
         raise ChatError("Claude SendMessage courier setup failed") from error
     with temporary_context as temporary, courier_context as courier_parent:
-        # The provider derives the courier session's visible sender name from its
-        # working directory, so an empty directory named for the product makes an
-        # incoming CAC message legible as one instead of an opaque `empty-NN`. The
-        # name is lowercased and truncated by the provider, so it carries no peer
-        # identity: the exact source and reply handle stay in the envelope.
+        # The provider names the courier's sender after its working directory, so an
+        # empty directory named for the product makes the message legible as CAC. The
+        # name carries no peer identity; source and reply handle stay in the envelope.
         courier_cwd = Path(courier_parent) / COURIER_SESSION_DIRECTORY
         try:
             gate = Path(temporary)
@@ -1070,14 +977,9 @@ def sendmessage(target_ref: str, message: str, executable: Path) -> None:
                     ]
                 }
             }
-            # The tool restriction below is load-bearing for privacy, not just
-            # for determinism: the gate file in this courier's own process tree
-            # holds the plaintext message body. The courier has no Read, no Bash,
-            # no MCP and no slash commands, so the MODEL inside it cannot open
-            # that file. Adding a file-reading tool here would expose every
-            # message body CAC delivers. This bounds the model, not the host: any
-            # same-uid process can still read the file, which is why its
-            # directory is 0700 and its lifetime is one send.
+            # The tool restriction protects privacy: the gate file holds the plaintext body,
+            # and without Read, Bash, MCP, or slash commands the courier model cannot open it.
+            # Other same-uid processes still can, hence the 0700 directory and one-send lifetime.
             command = [
                 str(claude_binary()),
                 "-p",
@@ -1104,12 +1006,8 @@ def sendmessage(target_ref: str, message: str, executable: Path) -> None:
                 "--no-session-persistence",
                 "--output-format",
                 "stream-json",
-                # Deliberately NOT --include-hook-events. The gate's decision is
-                # read from its own marker files, nothing here parses hook events,
-                # and including them puts the gate's supplied arguments -- the
-                # plaintext message body -- into this subprocess's stdout, which
-                # the parent captures. Leaving them out keeps the body out of the
-                # stream entirely.
+                # Deliberately not --include-hook-events: it would put the gate's supplied
+                # arguments, including the plaintext body, into the stdout this process captures.
                 "--verbose",
             ]
         except OSError as error:

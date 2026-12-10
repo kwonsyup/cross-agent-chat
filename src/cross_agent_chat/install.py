@@ -75,9 +75,6 @@ STAGED_RELEASE_MARKER_RE: Final = re.compile(
 TRANSACTION_RELEASE_MARKER_RE: Final = re.compile(
     r"cross-agent-chat-runtime-v1:transaction:(?P<transaction>[0-9a-f]{32})\n"
 )
-OWNED_TOML_RE: Final = re.compile(
-    rf"\n?{re.escape(OWNED_TOML_START)}.*?{re.escape(OWNED_TOML_END)}\n?", re.DOTALL
-)
 SUPPORTED_PROVIDERS: Final = ("claude", "codex", "devin", "agy")
 DEVIN_HOOK_EVENTS: Final = (
     "SessionStart",
@@ -92,10 +89,9 @@ DEVIN_PRETOOL_MATCHER: Final = (
     "^(mcp__cross-agent-chat__(chat_peers|chat_send|chat_status)|run_subagent)$"
 )
 REGISTRATION_HOOK_TIMEOUT_SECONDS: Final = 30
-# Pre-0.5.12 local workaround: operators guarded an owned Claude hook command
-# with an early exit so Devin's imported invocation stayed silent. The runtime
-# now detects that foreign invocation itself, so the guarded command remains
-# owned and is replaced like any other managed entry.
+# Operators once guarded an owned Claude hook command with an early exit so Devin's
+# imported invocation stayed silent. The runtime detects that invocation itself,
+# so the guarded command is still owned and replaced like any managed entry.
 _DEVIN_ENV_GUARD_PREFIX: Final = re.compile(
     r"^\[\s+-n\s+\"?\$\{?DEVIN_PROJECT_DIR\}?\"?\s+\]\s*&&\s*exit\s+0\s*;?\s*"
 )
@@ -265,10 +261,8 @@ def installed_device(
 ) -> str | None:
     """Read one unambiguous installed device identity for the active profiles.
 
-    ``providers`` narrows discovery to the selected roots: an unselected
-    provider's configuration is never read, so invalid or foreign content
-    there cannot break a subset command. Errors inside a selected provider
-    are still surfaced.
+    ``providers`` narrows discovery to the selected roots, so invalid content in an
+    unselected provider cannot break a subset command.
     """
     selected = set(SUPPORTED_PROVIDERS) if providers is None else set(providers)
     if claude_config_dir is not None:
@@ -355,11 +349,9 @@ def resolve_providers(
 ) -> tuple[str, ...]:
     """Resolve the one selected-provider set for the public setup surface.
 
-    A fresh default install selects only provider roots that already exist.
-    An existing installation retains the provider set recorded in its install
-    state, so a compatible update never silently drops an old integration.
-    Explicit requests must name supported providers whose roots exist or are
-    already recorded, and cannot drop a recorded provider.
+    A fresh install selects existing provider roots; an existing one keeps its
+    recorded set, so an update never drops an integration. Explicit requests must
+    name supported providers whose roots exist or are recorded, and cannot drop one.
     """
     resolved_home = home.resolve()
     if claude_config_dir is None:
@@ -446,7 +438,7 @@ def _json_object(path: Path) -> dict[str, object]:
 
 
 def _json_bytes(value: dict[str, object]) -> bytes:
-    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+    return (json.dumps(value, indent=2) + "\n").encode()
 
 
 def _atomic_write(path: Path, payload: bytes, mode: int = 0o600) -> None:
@@ -732,7 +724,7 @@ def _owned_hook(value: object) -> bool:
 
 
 def _devin_env_guarded(value: object) -> bool:
-    """Whether a hook entry still carries the pre-0.5.12 DEVIN_PROJECT_DIR guard."""
+    """Whether a hook entry still carries the old DEVIN_PROJECT_DIR early-exit guard."""
 
     if not isinstance(value, dict):
         return False
@@ -803,18 +795,6 @@ def _hook_group(
     return group
 
 
-def _native_helper_create_hook_group() -> dict[str, object]:
-    """Invoke the real app create operation only after internal bootstrap success."""
-
-    return native_helper_create_hook_group()
-
-
-def _native_helper_dispatch_hook_group() -> dict[str, object]:
-    """Invoke Desktop's original-thread operation after one dispatch claim."""
-
-    return native_helper_dispatch_hook_group()
-
-
 def _native_helper_startup_hook_group(executable: Path, device: str) -> dict[str, object]:
     """Request one helper bootstrap on an ordinary Desktop prompt."""
 
@@ -846,8 +826,8 @@ def _merge_native_helper_hooks(config: dict[str, object], executable: Path, devi
         (
             "PostToolUse",
             [
-                _native_helper_create_hook_group(),
-                _native_helper_dispatch_hook_group(),
+                native_helper_create_hook_group(),
+                native_helper_dispatch_hook_group(),
                 _hook_group(executable, "codex", device, "PostToolUse"),
             ],
         ),
@@ -960,6 +940,32 @@ def _agy_hook_group(executable: Path, device: str) -> dict[str, object]:
     return group
 
 
+def _is_owned_agy_hook_group(group: object) -> bool:
+    """True when every handler runs some cross-agent-chat `_agy-*` command."""
+    if not isinstance(group, dict) or set(group) != set(AGY_HOOK_OPERATIONS):
+        return False
+    for event, entries in group.items():
+        if event == "PostToolUse":
+            if not (isinstance(entries, list) and len(entries) == 1):
+                return False
+            entries = entries[0].get("hooks") if isinstance(entries[0], dict) else None
+        if not isinstance(entries, list) or not entries:
+            return False
+        for handler in entries:
+            command = handler.get("command") if isinstance(handler, dict) else None
+            try:
+                argv = shlex.split(command) if isinstance(command, str) else []
+            except ValueError:
+                return False
+            if (
+                len(argv) < 2
+                or Path(argv[0]).name != SERVER_NAME
+                or not argv[1].startswith("_agy-")
+            ):
+                return False
+    return True
+
+
 def _remove_server(value: dict[str, object]) -> None:
     servers = value.get("mcpServers")
     if isinstance(servers, dict):
@@ -1034,32 +1040,6 @@ def _restore_hooks_feature(text: str, snapshot: dict[str, object]) -> str:
         if not features:
             document.pop("features", None)
     return tomlkit.dumps(document)
-
-
-def _toml_table_path(line: str) -> tuple[str, ...] | None:
-    stripped = line.strip()
-    if not stripped.startswith("[") or stripped.startswith("[["):
-        return None
-    marker = "__cross_agent_chat_table_path__"
-    try:
-        parsed = tomllib.loads(f"{line.rstrip()}\n{marker} = true\n")
-    except tomllib.TOMLDecodeError:
-        return None
-
-    def find(value: object, path: tuple[str, ...]) -> tuple[str, ...] | None:
-        if not isinstance(value, dict):
-            return None
-        if value.get(marker) is True:
-            return path
-        for key, child in value.items():
-            if key == marker:
-                continue
-            found = find(child, (*path, key))
-            if found is not None:
-                return found
-        return None
-
-    return find(parsed, ())
 
 
 def _toml_string(value: str) -> str:
@@ -1293,9 +1273,8 @@ class Installer:
             None if tailnet_address is None else valid_tailnet_address(tailnet_address)
         )
         if providers is None:
-            # Direct-fixture default: every provider root this profile manages
-            # today. The public surface resolves an explicit selected set
-            # through resolve_providers instead of relying on this default.
+            # Direct-fixture default: every provider root this profile manages. The public
+            # surface passes an explicit set from resolve_providers instead.
             selected = ("claude", "codex") + (("devin",) if devin_global else ())
         else:
             names = tuple(providers)
@@ -3079,8 +3058,8 @@ class Installer:
                     startup == [_native_helper_startup_hook_group(self.executable, self.device)]
                     and post
                     == [
-                        _native_helper_create_hook_group(),
-                        _native_helper_dispatch_hook_group(),
+                        native_helper_create_hook_group(),
+                        native_helper_dispatch_hook_group(),
                         _hook_group(self.executable, "codex", self.device, "PostToolUse"),
                     ]
                 ):
@@ -3544,9 +3523,6 @@ class Installer:
         shutil.rmtree(self.state)
         return False
 
-    def _other_profile_install_states(self) -> bool:
-        return bool(self._remaining_profile_metadata())
-
     def _provider_path_has_remaining_owner(
         self, provider_path: str, remaining: list[dict[str, object]]
     ) -> bool:
@@ -3701,15 +3677,12 @@ class Installer:
         recorded_metadata = _json_object(self.install_state)
         recorded_schema = recorded_metadata.get("schema_version")
         if recorded_schema in {4, 5}:
-            # Schema 4/5 records carry their own provider ownership, so the
-            # record is authoritative here. Re-deriving legacy metadata would
+            # Schema 4/5 records carry their own provider ownership, so re-deriving would
             # read an unselected provider's live configuration for nothing.
             metadata = recorded_metadata
         else:
-            # Schemas 1-3 predate recorded ownership and are re-derived through
-            # the legacy normalizer. Its settings argument is only consumed
-            # when no install record exists at all, so a recorded schema-1-3
-            # uninstall does not read Claude settings either.
+            # Schemas 1-3 have no recorded ownership and go through the legacy normalizer,
+            # which reads settings only when no install record exists at all.
             metadata = self._install_metadata(
                 {} if recorded_metadata else _json_object(self.claude_settings)
             )
@@ -3856,7 +3829,9 @@ class Installer:
             ):
 
                 def remove_agy_hooks(value: dict[str, object]) -> None:
-                    if value.get(SERVER_NAME) == _agy_hook_group(self.executable, self.device):
+                    # Match by shape, not by this executable's path: uninstall may run
+                    # from a different entrypoint than the one the hooks name.
+                    if _is_owned_agy_hook_group(value.get(SERVER_NAME)):
                         del value[SERVER_NAME]
 
                 self._update_json_for_uninstall(

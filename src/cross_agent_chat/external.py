@@ -339,12 +339,9 @@ class ExternalEndpointStore:
             ]
             if len(matches) != 1:
                 raise ChatError("external endpoint is unavailable")
-            # The new payload is published under an immutable generation-named
-            # file; one atomic record commit then switches destination and
-            # generation together. A crash before the commit leaves an
-            # unreachable copy and the still-live record keeps selecting the
-            # original file, so old handles can never be redirected to the new
-            # destination. A crash after the commit selects a complete file.
+            # Publish the payload under an immutable generation-named file, then switch
+            # destination and generation together with one atomic record commit, so a crash
+            # at any point can never redirect old handles to the new destination.
             generation = str(uuid4())
             endpoint = replace(
                 matches[0],
@@ -362,11 +359,8 @@ class ExternalEndpointStore:
                     ],
                 )
             except BaseException:
-                # The record write may already have committed: atomic_json can
-                # os.replace the record and only then fail the directory fsync.
-                # Drop the new file only when the on-disk record provably does
-                # not select it; an unreadable record leaves an unreachable
-                # orphan rather than deleting what could be the live binding.
+                # atomic_json can replace the record and then fail the directory fsync, so drop
+                # the new file only when the on-disk record provably does not select it.
                 orphan = False
                 with suppress(ChatError, OSError):
                     orphan = not any(

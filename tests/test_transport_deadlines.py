@@ -1,12 +1,4 @@
-"""Deterministic trials for absolute exchange deadlines.
-
-Each exchange -- a courier ``request_socket`` call, a Tailnet
-``request_tailnet`` call, and broker/courier frame intake -- runs on one
-monotonic deadline rather than a fresh inactivity bound per ``recv``.
-Scripted sockets replay fragments against a fake clock so a slow trickle
-can never reset the total elapsed budget, and contained real-socket
-journeys pin the same classification on the wire.
-"""
+"""Each exchange runs on one absolute deadline that a slow trickle cannot reset."""
 
 from __future__ import annotations
 
@@ -134,7 +126,7 @@ def _scheduling_gap_spy(
 
 def _socket_path(name: str) -> Path:
     """A courier socket path under the conftest's short /tmp socket root."""
-    return Path(os.environ["CROSS_AGENT_CHAT_TEST_SOCKET_ROOT"]) / name
+    return Path(os.environ["CROSS_AGENT_CHAT_SOCKET_DIR"]) / name
 
 
 def _unix_listener(path: Path) -> socket.socket:
@@ -605,11 +597,8 @@ def test_courier_scheduling_gap_cannot_extend_the_deadline(
 ) -> None:
     """A pause between arming and the read must not grow the frame budget.
 
-    The exchange used to arm the remaining socket timeout and then let
-    read_frame rebuild ``now + gettimeout()``; a scheduling delay between
-    those calls pushed the absolute deadline out. The deadline is carried
-    in explicitly, so a 0.4 s gap spends the original budget -- the 0.9 s
-    scripted fragment arrives too late and the exchange dies at t+1.0.
+    The deadline is passed in explicitly rather than rebuilt from ``gettimeout()``,
+    so a 0.4 s gap spends the original budget and the 0.9 s fragment arrives late.
     """
     clock = _FakeClock()
     monkeypatch.setattr(time, "monotonic", clock.monotonic)

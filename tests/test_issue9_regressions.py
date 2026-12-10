@@ -1,4 +1,4 @@
-"""Regression coverage for Issue #9 routing and shared profile ownership."""
+"""Regression coverage for exact-alias routing and shared profile ownership."""
 
 from __future__ import annotations
 
@@ -74,9 +74,8 @@ def test_non_exact_recipient_refuses_before_any_send(
         "recipient is not an exact handle, exact alias, or exact title of one discovered peer; "
         "call chat_peers and choose the recipient"
     )
-    # No intent row and no provider effect were created for the refused send.
-    # Title discovery may create the private state directory itself, so the
-    # no-effect assertion is on its contents, not its existence.
+    # No intent row or provider effect exists. Title discovery may create the state
+    # directory itself, so the check is on its contents, not its existence.
     state = tmp_path / "state"
     assert not state.exists() or not any(state.iterdir())
 

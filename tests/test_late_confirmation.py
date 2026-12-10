@@ -1,12 +1,4 @@
-"""Late transport confirmation: exact receipts settle undecided custody, never resend.
-
-Reproduces the 12 Nov incident: a claude-native courier enqueued the message at
-the provider boundary while the caller's answer was lost past a deadline, so
-the durable intent stayed PENDING/UNKNOWN_DELIVERY even though delivery had
-happened. A courier now records its own receipt before answering, and a status
-read settles the row only on that exact (event id, target key, generation)
-proof -- never on a guess, a text match, or an unrelated receipt.
-"""
+"""Late transport confirmation: an exact receipt settles an unknown result, never resends."""
 
 from __future__ import annotations
 
@@ -108,7 +100,7 @@ def _receipt(
 def test_owner_status_settles_undecided_custody_on_the_exact_transport_receipt(
     tmp_path: Path, status: IntentStatus
 ) -> None:
-    """The 12 Nov incident: delivered at transport, lost answer, stale custody."""
+    """Delivered at transport but the answer was lost: the receipt settles the row."""
     root = tmp_path / "state"
     store = IntentStore(root)
     source = route(tmp_path, project="source")
