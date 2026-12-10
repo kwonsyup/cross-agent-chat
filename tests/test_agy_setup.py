@@ -168,3 +168,18 @@ def test_uninstall_from_another_entrypoint_removes_the_agy_hooks(
     other.uninstall()
 
     assert "cross-agent-chat" not in json.loads(installer.agy_hooks.read_bytes())
+
+
+def test_setup_treats_an_empty_provider_config_file_as_empty(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".gemini/antigravity-cli").mkdir(parents=True)
+    config = home / ".gemini/config"
+    config.mkdir()
+    (config / "mcp_config.json").write_text("")
+    (config / "hooks.json").write_text("\n")
+    installer = _installer(home)
+
+    installer.setup()
+
+    assert "cross-agent-chat" in json.loads((config / "mcp_config.json").read_text())["mcpServers"]
+    assert installer.verify_configuration()

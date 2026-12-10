@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.3 - 2026-12-09
+
+- Setup treats an empty provider config file (for example an empty
+  Antigravity `mcp_config.json`) as having no settings instead of refusing.
+
 ## 0.6.2 - 2026-12-09
 
 - The installer installs the latest release from one stable URL;

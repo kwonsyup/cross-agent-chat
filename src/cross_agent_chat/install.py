@@ -429,7 +429,9 @@ def _json_object(path: Path) -> dict[str, object]:
     if not path.exists():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        # Providers can leave an empty config file behind; it holds no settings.
+        raw = json.loads(text) if text.strip() else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise SettingsError(f"invalid JSON: {path}") from error
     if not isinstance(raw, dict):
