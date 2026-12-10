@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 - 2026-12-09
 
 - The installer installs the latest release from one stable URL;
   `CROSS_AGENT_CHAT_VERSION` pins a release. Updating is re-running it.
