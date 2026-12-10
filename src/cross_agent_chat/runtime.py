@@ -1483,6 +1483,29 @@ def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> N
             return
 
 
+def _environment_alias(root: Path, pid: int) -> str | None:
+    """CAC_ALIAS, unless the process inherited it from a live ancestor that owns it.
+
+    A session's environment passes to anything it starts (a `codex exec` worker,
+    a delegated agent); such a child must not take its parent's address.
+    """
+    alias = os.environ.get("CAC_ALIAS") or None
+    if alias is None:
+        return None
+    owner = Registry(root).live_alias_owner(alias)
+    if owner is None or owner.pid == pid:
+        return alias
+    ancestor = pid
+    for _ in range(64):
+        facts = process_facts(ancestor)
+        if facts is None or facts.ppid <= 1:
+            return alias
+        ancestor = facts.ppid
+        if ancestor == owner.pid:
+            return None
+    return alias
+
+
 def register(
     provider: str, device: str, pid: int, state_root_value: str | None, *, alias: str | None = None
 ) -> Route | None:
@@ -1503,7 +1526,7 @@ def register(
         raw = hook_input("SessionStart")
     session_id = valid_session_id(provider, cast(str, raw["session_id"]))
     root = state_root(state_root_value)
-    alias = alias if alias is not None else (os.environ.get("CAC_ALIAS") or None)
+    alias = alias if alias is not None else _environment_alias(root, pid)
     if (provider == "codex" and _codex_child(raw)) or (
         provider == "claude" and raw.get("agent_id")
     ):
@@ -1909,7 +1932,7 @@ def _register_devin_prompt(
             pid=pid,
             owner_identity=owner_identity,
             profile_root=recipient_profile_root("devin"),
-            alias=alias if alias is not None else os.environ.get("CAC_ALIAS") or None,
+            alias=alias if alias is not None else _environment_alias(root, pid),
         )
         try:
             existing_session = [

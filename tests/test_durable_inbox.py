@@ -374,3 +374,26 @@ def test_registration_flag_overrides_environment_without_stealing_parent(
     monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
     run()
     assert Registry(root).bound_alias("shell") == parent
+
+
+def test_a_child_process_does_not_inherit_its_live_parents_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+
+    root = tmp_path / "state"
+    Registry(root).upsert(route(tmp_path, "claude", "reviewer", pid=os.getpid()))
+    monkeypatch.setenv("CAC_ALIAS", "reviewer")
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        # A worker this session started (e.g. `codex exec`) registers without the alias.
+        assert runtime._environment_alias(root, child.pid) is None
+        # The owner itself, and an unrelated process (a restart), keep it.
+        assert runtime._environment_alias(root, os.getpid()) == "reviewer"
+        assert runtime._environment_alias(root, os.getppid()) == "reviewer"
+    finally:
+        child.kill()
+        child.wait()
+    monkeypatch.delenv("CAC_ALIAS")
+    assert runtime._environment_alias(root, os.getpid()) is None
