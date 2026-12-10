@@ -159,6 +159,7 @@ from cross_agent_chat.tailnet import (
 from cross_agent_chat.transport import remote_envelope
 
 MAX_FRAME_BYTES: Final = 64 * 1024
+MAX_HOOK_INPUT_BYTES: Final = 32 * 1024 * 1024
 # A broker that refuses a connection does so before reading any request byte,
 # so the refusal proves no effect and cannot be mistaken for a response.
 BROKER_CAPACITY_REFUSAL: Final[dict[str, object]] = {
@@ -914,48 +915,31 @@ def request_tailnet(
 
 
 def _hook_json_record() -> str:
-    """Read one bounded JSON object without waiting for stdin to close.
+    """Read one JSON object from stdin without waiting for EOF.
 
-    Native app-server hooks can keep the pipe open until the hook exits, so the
-    object's own framing marks completion, not EOF.
+    Native app-server hooks can keep the pipe open until the hook exits, so a
+    complete object ends the read. Payloads carry whole prompts and tool output,
+    so the bound is generous; reading in chunks keeps large inputs fast.
     """
-    characters: list[str] = []
-    depth = 0
-    quoted = False
-    escaped = False
-    started = False
-    size = 0
+    binary = getattr(sys.stdin, "buffer", None)
+    data = b""
     while True:
-        character = sys.stdin.read(1)
-        if not character:
+        chunk = binary.read1(1 << 16) if binary is not None else sys.stdin.read(1 << 16).encode()
+        if not chunk:
             break
-        size += len(character.encode())
-        if size > MAX_FRAME_BYTES:
+        data += chunk
+        if len(data) > MAX_HOOK_INPUT_BYTES:
             raise ChatError("hook input exceeds the bounded limit")
-        characters.append(character)
-        if not started:
-            if character.isspace():
-                continue
-            if character != "{":
-                raise ChatError("hook input is not a JSON object")
-            started = True
-            depth = 1
-        elif quoted:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                quoted = False
-        elif character == '"':
-            quoted = True
-        elif character == "{":
-            depth += 1
-        elif character == "}":
-            depth -= 1
-            if depth == 0:
-                break
-    return "".join(characters)
+        start = data.lstrip()[:1]
+        if start and start != b"{":
+            raise ChatError("hook input is not a JSON object")
+        if data.rstrip().endswith(b"}"):
+            try:
+                json.loads(data)
+            except ValueError:
+                continue  # an inner object closed; keep reading
+            break
+    return data.decode("utf-8", "replace")
 
 
 class ForeignHookInput(ChatError):

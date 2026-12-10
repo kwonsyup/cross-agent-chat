@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -76,10 +77,43 @@ def test_framed_hook_preserves_event_and_identity_validation(
 def test_framed_hook_keeps_byte_bound_and_refuses_incomplete_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(runtime, "MAX_FRAME_BYTES", 32)
+    monkeypatch.setattr(runtime, "MAX_HOOK_INPUT_BYTES", 32)
     monkeypatch.setattr(sys, "stdin", io.StringIO('{"text":"' + "😃" * 8 + '"}'))
     with pytest.raises(ChatError, match="bounded limit"):
         runtime.hook_input("UserPromptSubmit")
     monkeypatch.setattr(sys, "stdin", io.StringIO('{"field":'))
     with pytest.raises(ChatError, match="not JSON"):
         runtime.hook_input("UserPromptSubmit")
+
+
+def test_hook_accepts_tool_output_larger_than_a_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {
+        "hook_event_name": "PostToolUse",
+        "session_id": str(uuid4()),
+        "cwd": str(tmp_path),
+        "tool_response": {"output": "x" * (5 * 1024 * 1024)},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    assert runtime.hook_input("PostToolUse")["session_id"] == payload["session_id"]
+
+
+def test_a_failing_provider_hook_never_blocks_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cross_agent_chat import cli
+
+    (commands,) = [
+        action for action in cli.parser()._actions if isinstance(action, argparse._SubParsersAction)
+    ]
+    hooks = [name for name in commands.choices if name.startswith("_")]
+    gate_and_services = {"_pretool", "_courier", "_broker", "_mcp", "_install-staged"}
+    assert set(hooks) - gate_and_services == set(cli.NON_BLOCKING_HOOK_COMMANDS)
+
+    def fail(_arguments: object) -> int:
+        raise ChatError("hook input exceeds the bounded limit")
+
+    monkeypatch.setattr(cli, "run", fail)
+    assert cli.main(["_drain", "--provider", "codex", "--event", "PostToolUse", "--pid", "1"]) == 1

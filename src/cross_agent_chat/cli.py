@@ -184,9 +184,24 @@ _PROVIDER_NAMES: Final = {
     "devin": "Devin",
     "agy": "Antigravity CLI",
 }
-# Devin treats hook exit code 2 as a block; these hooks must never deny the action.
+# Providers treat hook exit code 2 as "block this action". A failing CAC hook must
+# never block the user's work, so provider hooks exit 1 (a non-blocking error).
+# `_pretool` is the exception: it gates CAC's own delivery session and fails closed.
 NON_BLOCKING_HOOK_COMMANDS: Final = frozenset(
-    {"_devin-prompt", "_devin-posttool", "_devin-stop", "_agy-register", "_agy-drain", "_agy-stop"}
+    {
+        "_register",
+        "_unregister",
+        "_drain",
+        "_codex-stop",
+        "_native-startup",
+        "_devin-prompt",
+        "_devin-pretool",
+        "_devin-posttool",
+        "_devin-stop",
+        "_agy-register",
+        "_agy-drain",
+        "_agy-stop",
+    }
 )
 _SESSION_PROVIDERS: Final = frozenset({"claude", "codex", "agy"})
 

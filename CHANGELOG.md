@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.4 - 2026-12-09
+
+- A failing Cross Agent Chat hook no longer blocks the provider. Claude Code
+  and Codex treat hook exit code 2 as "block"; every provider hook now exits
+  1 (a non-blocking error) instead. Only the delivery gate inside CAC's own
+  Claude session still fails closed.
+- Hooks accept inputs up to 32 MiB instead of 64 KiB. Codex's PostToolUse
+  hook carries the whole tool output, so any command printing more than
+  64 KiB showed "Blocked by hook: hook input exceeds the bounded limit".
+
 ## 0.6.3 - 2026-12-09
 
 - Setup treats an empty provider config file (for example an empty
