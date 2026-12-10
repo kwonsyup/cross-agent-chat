@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.5 - 2026-12-09
+
+- A process that inherits `CAC_ALIAS` from a live session that owns the
+  alias (for example a `codex exec` worker or a delegated agent started from
+  that session) registers without it instead of taking the session's
+  address. A restarted session still reclaims its alias.
+
 ## 0.6.4 - 2026-12-09
 
 - A failing Cross Agent Chat hook no longer blocks the provider. Claude Code

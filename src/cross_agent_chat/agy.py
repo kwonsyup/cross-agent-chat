@@ -50,6 +50,7 @@ def owner_pid(pid: int) -> int | None:
 
 def hook(operation: str, device: str, pid: int, state_root_value: str | None) -> None:
     from cross_agent_chat.runtime import (
+        _environment_alias,
         _hook_json_record,
         _route_current,
         presence_is_enabled,
@@ -117,7 +118,7 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
             root,
             session_id,
             canonical_cwd(cwd),
-            os.environ.get("CAC_ALIAS") or None,
+            _environment_alias(root, owner),
             lazy=event != "SessionStart",
         )
     except AliasInUse:

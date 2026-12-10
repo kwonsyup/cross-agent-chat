@@ -701,6 +701,14 @@ class Registry:
             fail("invalid logical alias binding")
         return route, active
 
+    def live_alias_owner(self, name: str) -> Route | None:
+        """The route currently holding an alias, if it is active and its process lives."""
+        path = self.root / "aliases" / (logical_alias(name) + ".json")
+        if not path.exists():
+            return None
+        route, active = self._binding(path)
+        return route if active and route.process_is_live() else None
+
     def bound_alias(self, name: str) -> Route | None:
         path = self.root / "aliases" / (logical_alias(name) + ".json")
         return self._binding(path)[0] if path.exists() else None
