@@ -389,9 +389,9 @@ def test_a_child_process_does_not_inherit_its_live_parents_alias(
     try:
         # A worker this session started (e.g. `codex exec`) registers without the alias.
         assert runtime._environment_alias(root, child.pid) is None
-        # The owner itself, and an unrelated process (a restart), keep it.
+        # The owner itself keeps it; no other live process takes it, related or not.
         assert runtime._environment_alias(root, os.getpid()) == "reviewer"
-        assert runtime._environment_alias(root, os.getppid()) == "reviewer"
+        assert runtime._environment_alias(root, os.getppid()) is None
     finally:
         child.kill()
         child.wait()

@@ -73,6 +73,7 @@ from cross_agent_chat.core import (
     CODEX_ALIAS_DIGEST_LENGTH,
     MAX_MESSAGE_BYTES,
     SCHEMA_VERSION,
+    AliasInUse,
     ChatError,
     CodexClient,
     DeliveryReceiptStore,
@@ -1484,26 +1485,18 @@ def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> N
 
 
 def _environment_alias(root: Path, pid: int) -> str | None:
-    """CAC_ALIAS, unless the process inherited it from a live ancestor that owns it.
+    """CAC_ALIAS, unless another live process holds that alias.
 
     A session's environment passes to anything it starts (a `codex exec` worker,
-    a delegated agent); such a child must not take its parent's address.
+    a delegated agent), including detached or re-parented workers whose ancestry
+    no longer leads back to the session; none of them may take its address. A
+    restarted session reclaims the alias once the previous holder is gone.
     """
     alias = os.environ.get("CAC_ALIAS") or None
     if alias is None:
         return None
     owner = Registry(root).live_alias_owner(alias)
-    if owner is None or owner.pid == pid:
-        return alias
-    ancestor = pid
-    for _ in range(64):
-        facts = process_facts(ancestor)
-        if facts is None or facts.ppid <= 1:
-            return alias
-        ancestor = facts.ppid
-        if ancestor == owner.pid:
-            return None
-    return alias
+    return alias if owner is None or owner.pid == pid else None
 
 
 def register(
@@ -1554,17 +1547,33 @@ def register(
             except (ChatError, OSError):
                 # Registration can proceed without binding an ambient alias/pane.
                 shared_hook = True
+    alias = None if shared_hook else alias
     try:
-        route = register_route(
-            provider,
-            device,
-            pid,
-            root,
-            session_id,
-            cast(str, raw["cwd"]),
-            None if shared_hook else alias,
-            shared_hook=shared_hook,
-        )
+        try:
+            route = register_route(
+                provider,
+                device,
+                pid,
+                root,
+                session_id,
+                cast(str, raw["cwd"]),
+                alias,
+                shared_hook=shared_hook,
+            )
+        except AliasInUse:
+            if alias is None:
+                raise
+            # Another live process took the alias first; stay reachable without it.
+            route = register_route(
+                provider,
+                device,
+                pid,
+                root,
+                session_id,
+                cast(str, raw["cwd"]),
+                None,
+                shared_hook=shared_hook,
+            )
     except DetachedCodexClient:
         return None
     if not shared_hook and route.client is None:
@@ -1695,7 +1704,6 @@ def register_route(
     cwd: str,
     alias: str | None,
     *,
-    lazy: bool = False,
     client: CodexClient | None = None,
     expected_identity: str | None = None,
     shared_hook: bool = False,
@@ -1744,7 +1752,7 @@ def register_route(
             owner_identity=owner_identity,
             profile_root=recipient_profile_root(provider),
             alias=alias,
-        )
+        ).stamped()
         if client is not None:
             route = replace(route, client=client)
         if (
@@ -1774,7 +1782,7 @@ def register_route(
                 prior_route
                 if prior_route is not None
                 else registry.upsert_or_reuse_live_owner(
-                    route, anchor=_owner_anchor_document(root, route, owner_binary), lazy=lazy
+                    route, anchor=_owner_anchor_document(root, route, owner_binary)
                 )
             )
             if registered != route:
@@ -1933,7 +1941,7 @@ def _register_devin_prompt(
             owner_identity=owner_identity,
             profile_root=recipient_profile_root("devin"),
             alias=alias if alias is not None else _environment_alias(root, pid),
-        )
+        ).stamped()
         try:
             existing_session = [
                 item
@@ -1948,9 +1956,18 @@ def _register_devin_prompt(
                 for item in existing_session
             ):
                 raise ChatError("exact Devin session route is unavailable")
-            registered = registry.upsert_or_reuse_live_owner(
-                route, anchor=_owner_anchor_document(root, route, owner_binary)
-            )
+            try:
+                registered = registry.upsert_or_reuse_live_owner(
+                    route, anchor=_owner_anchor_document(root, route, owner_binary)
+                )
+            except AliasInUse:
+                if route.logical_alias is None:
+                    raise
+                # Another live process took the alias first; stay reachable without it.
+                route = replace(route, logical_alias=None)
+                registered = registry.upsert_or_reuse_live_owner(
+                    route, anchor=_owner_anchor_document(root, route, owner_binary)
+                )
             if registered != route:
                 try:
                     bootstrap = request_socket(

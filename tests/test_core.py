@@ -232,7 +232,11 @@ def test_route_liveness_compacts_only_definitively_missing_processes(
 ) -> None:
     item = route(tmp_path)
     monkeypatch.setattr("cross_agent_chat.core.os.kill", lambda *_args: None)
+    monkeypatch.setattr("cross_agent_chat.core.process_birth", lambda _pid: (1, 0))
     assert item.process_is_live()
+    # A zombie answers kill(pid, 0) but has exited.
+    monkeypatch.setattr("cross_agent_chat.core.process_birth", lambda _pid: None)
+    assert not item.process_is_live()
     monkeypatch.setattr(
         "cross_agent_chat.core.os.kill",
         lambda *_args: (_ for _ in ()).throw(PermissionError()),

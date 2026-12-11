@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.6 - 2026-12-10
+
+- No process takes an alias another live process holds, whatever its
+  provider or ancestry. 0.6.5 refused only a live ancestor's alias, so a
+  worker started in the background (re-parented away from the session that
+  launched it) could still take that session's address. Every route write
+  now checks this under the routes lock; a registration that loses the race
+  registers without the alias. A restarted session still reclaims its alias
+  once the previous holder is gone.
+- A holder is live only while its own process runs: a zombie, or a recycled
+  pid with a different start time, no longer keeps an alias reserved. Routes
+  registered before 0.6.6 have no start time; for them only the zombie check
+  is new.
+- "exact Claude sender is unavailable" now says the session has no route
+  and to restart it with `claude --resume`.
+
 ## 0.6.5 - 2026-12-09
 
 - A process that inherits `CAC_ALIAS` from a live session that owns the
