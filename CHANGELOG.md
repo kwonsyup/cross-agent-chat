@@ -5,17 +5,16 @@
 - No process takes an alias another live process holds, whatever its
   provider or ancestry. 0.6.5 refused only a live ancestor's alias, so a
   worker started in the background (re-parented away from the session that
-  launched it) could still take that session's address. The check now also
-  runs under the routes lock with the write; a registration that loses the
-  race registers without the alias. A restarted session still reclaims its
-  alias once the previous holder is gone.
-- A Claude session that has lost its route re-registers on its next tool
-  call, prompt or stop instead of staying unreachable until it restarts. It
-  follows the SessionStart rules (subagents and nested sessions stay
-  unregistered), tries at most once a minute per session, and never fails
-  the hook. Codex sessions are not re-registered this way.
+  launched it) could still take that session's address. Every route write
+  now checks this under the routes lock; a registration that loses the race
+  registers without the alias. A restarted session still reclaims its alias
+  once the previous holder is gone.
+- A holder is live only while its own process runs: a zombie, or a recycled
+  pid with a different start time, no longer keeps an alias reserved. Routes
+  registered before 0.6.6 have no start time; for them only the zombie check
+  is new.
 - "exact Claude sender is unavailable" now says the session has no route
-  and how it recovers.
+  and to restart it with `claude --resume`.
 
 ## 0.6.5 - 2026-12-09
 

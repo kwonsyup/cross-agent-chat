@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -16,6 +17,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, NoReturn, cast
@@ -248,6 +250,28 @@ def process_facts(pid: int) -> ProcessFacts | None:
     )
 
 
+def process_birth(pid: int) -> tuple[int, int] | None:
+    """The BSD birth time of a live process; None when it is gone or a zombie.
+
+    A zombie still answers ``kill(pid, 0)`` but has no BSD info (ESRCH). Raises
+    OSError when the system will not say, for example under a sandbox denial.
+    """
+    if isinstance(pid, bool) or pid <= 0:
+        return None
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = ctypes.create_string_buffer(_PROC_BSDINFO_SIZE)
+    ctypes.set_errno(0)
+    if libproc.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, info, len(info)) != _PROC_BSDINFO_SIZE:
+        error = ctypes.get_errno()
+        if error == errno.ESRCH:
+            return None
+        raise OSError(error, "process information is unavailable")
+    return (
+        int.from_bytes(info.raw[120:128], sys.byteorder),
+        int.from_bytes(info.raw[128:136], sys.byteorder),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CodexClient:
     """The per-terminal client of a shared daemon. A PID alone is reusable."""
@@ -331,10 +355,21 @@ class Route:
 
     logical_alias: str | None = None
     client: CodexClient | None = None
+    # The owner's birth time, so a recycled pid does not keep the route alive.
+    # Stored only in alias bindings; routes registered before 0.6.6 have none.
+    process_start: tuple[int, int] | None = dataclass_field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.client is not None and (self.provider != "codex" or not self.logical_alias):
             fail("a client binding requires a Codex logical alias")
+        if self.process_start is not None and (
+            not isinstance(self.process_start, tuple)
+            or len(self.process_start) != 2
+            or any(type(value) is not int for value in self.process_start)
+            or self.process_start[0] <= 0
+            or not 0 <= self.process_start[1] < 1_000_000
+        ):
+            fail("route process start is invalid")
         if (
             self.logical_alias is not None
             and logical_alias(self.logical_alias) != self.logical_alias
@@ -487,6 +522,14 @@ class Route:
             result["profile_root"] = self.profile_root
         return result
 
+    def stamped(self) -> Route:
+        """This route with its owner's current birth time, when the system reports one."""
+        try:
+            birth = process_birth(self.pid)
+        except OSError:
+            return self
+        return self if birth is None else replace(self, process_start=birth)
+
     def process_is_live(self) -> bool:
         try:
             if self.client is not None and not self.client.current(self.session_id):
@@ -496,7 +539,11 @@ class Route:
             return False
         except OSError:
             return True
-        return True
+        try:
+            birth = process_birth(self.pid)
+        except OSError:
+            return True
+        return birth is not None and self.process_start in (None, birth)
 
     def cwd_is_available(self) -> bool:
         try:
@@ -681,6 +728,8 @@ class Registry:
                 client.socket_path,
                 client.launcher_pid,
             ]
+        if route.process_start is not None:
+            binding["process_start"] = list(route.process_start)
         return binding
 
     @staticmethod
@@ -695,6 +744,11 @@ class Registry:
                 if not isinstance(client, list) or len(client) != 5:
                     fail("invalid Codex client identity")
                 route = replace(route, client=CodexClient(*client))
+            if "process_start" in obj:
+                start = obj["process_start"]
+                if not isinstance(start, list):
+                    fail("invalid route process start")
+                route = replace(route, process_start=tuple(start))
         except (ValueError, KeyError, TypeError) as error:
             raise ChatError("invalid logical alias binding") from error
         if route.logical_alias != path.stem or not isinstance(active, bool):
@@ -763,27 +817,34 @@ class Registry:
         self._publish_owner_anchor(route, anchor)
         self._write([*retained, route])
 
+    @staticmethod
+    def _refuse_live_alias_holder(existing: list[Route], route: Route) -> None:
+        """A route never takes an alias another live process holds.
+
+        Whatever the claimant's provider or ancestry; callers run this under the
+        routes lock, in the same step as the write.
+        """
+        if route.logical_alias and any(
+            item.logical_alias == route.logical_alias
+            and (item.pid, item.provider) != (route.pid, route.provider)
+            and item.process_is_live()
+            for item in existing
+        ):
+            raise AliasInUse("logical alias already belongs to a live process")
+
     def upsert(self, route: Route, *, anchor: dict[str, object] | None = None) -> None:
         with state_lock(self.root, "routes"):
-            self._publish(self.routes(), route, anchor)
+            existing = self.routes()
+            self._refuse_live_alias_holder(existing, route)
+            self._publish(existing, route, anchor)
 
     def upsert_or_reuse_live_owner(
         self, route: Route, *, anchor: dict[str, object] | None = None
     ) -> Route:
-        """Preserve a live generation when an identical provider hook repeats.
-
-        A route never takes an alias another live process holds, whatever its
-        provider or ancestry; the check shares the routes lock with the write.
-        """
+        """Preserve a live generation when an identical provider hook repeats."""
         with state_lock(self.root, "routes"):
             existing = self.routes()
-            if route.logical_alias and any(
-                item.logical_alias == route.logical_alias
-                and (item.pid, item.provider) != (route.pid, route.provider)
-                and item.process_is_live()
-                for item in existing
-            ):
-                raise AliasInUse("logical alias already belongs to a live process")
+            self._refuse_live_alias_holder(existing, route)
             matching = [
                 item
                 for item in existing
@@ -1681,8 +1742,7 @@ def authenticate_sender(
         matches = [item for item in routes if item.provider == provider and item.pid == parent_pid]
         if len(matches) != 1:
             hint = (
-                ": this session has no CAC route; it re-registers on its next tool call,"
-                " or restart it (claude --resume)"
+                ": this session has no CAC route; restart it with claude --resume"
                 if provider == "claude" and not matches
                 else ""
             )

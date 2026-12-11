@@ -1,14 +1,15 @@
-"""A live session keeps its alias; a session that lost its route re-registers."""
+"""A live session keeps its alias; only a gone holder gives it up."""
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,10 +19,10 @@ from cross_agent_chat import cli, runtime
 from cross_agent_chat.core import (
     AliasInUse,
     ChatError,
-    Inbox,
     Registry,
     Route,
     authenticate_sender,
+    process_birth,
     process_facts,
 )
 
@@ -146,101 +147,100 @@ def test_registration_racing_a_live_holder_registers_without_the_alias(
     assert len(registered) == 1 and registered[0].logical_alias is None
 
 
-def _drain_input(
-    monkeypatch: pytest.MonkeyPatch, session: str, cwd: Path, **fields: object
+def test_a_sender_without_a_route_is_told_how_to_recover() -> None:
+    with pytest.raises(
+        ChatError,
+        match=r"^exact Claude sender is unavailable: this session has no CAC route; "
+        r"restart it with claude --resume$",
+    ):
+        authenticate_sender([], "claude", os.getpid(), None)
+
+
+def test_a_zombie_holder_gives_up_its_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def hook_input(event: str) -> dict[str, object]:
-        return {"session_id": session, "cwd": str(cwd), "hook_event_name": event, **fields}
-
-    monkeypatch.setattr(runtime, "hook_input", hook_input)
-
-
-def test_a_session_that_lost_its_route_re_registers_on_its_next_hook(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    registration: Path,
-) -> None:
-    root = registration
-    registry = Registry(root)
-    # A worker took the session's alias, exited, and left the binding offline.
-    worker = route(tmp_path, "codex", dead_pid())
-    registry.upsert(worker)
-    registry.compact_dead()
-    Inbox(root, worker).put(str(uuid4()), "synthetic queued note", offline=True)
-    monkeypatch.setenv("CAC_ALIAS", ALIAS)
-    session = str(uuid4())
-    _drain_input(monkeypatch, session, tmp_path)
-    monkeypatch.setattr(runtime, "_installed_claude_device", lambda: "node")
-    monkeypatch.setattr(runtime, "_native_claude_cwd", lambda session_id: str(tmp_path))
-    with pytest.raises(ChatError, match="no CAC route; it re-registers on its next tool call"):
-        authenticate_sender(registry.routes(), "claude", os.getpid(), None)
-
-    runtime.drain_hook("claude", os.getpid(), str(root), "PostToolUse")
-
-    healed = registry.bound_alias(ALIAS)
-    assert healed is not None and (healed.provider, healed.session_id) == ("claude", session)
-    assert authenticate_sender(registry.routes(), "claude", os.getpid(), None) == healed
-    # Draining continued: the note queued while the session was unreachable arrives.
-    output = json.loads(capsys.readouterr().out)
-    assert "synthetic queued note" in output["hookSpecificOutput"]["additionalContext"]
-
-
-def test_re_registration_is_bounded_and_never_fails_the_hook(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registration: Path
-) -> None:
-    root = registration
-    session = str(uuid4())
-    _drain_input(monkeypatch, session, tmp_path)
-    monkeypatch.setattr(runtime, "_native_claude_cwd", lambda session_id: str(tmp_path))
-    attempts: list[int] = []
-
-    def unknown_device() -> str | None:
-        attempts.append(1)
-        return None
-
-    monkeypatch.setattr(runtime, "_installed_claude_device", unknown_device)
-    runtime.drain_hook("claude", os.getpid(), str(root), "PostToolUse")
-    runtime.drain_hook("claude", os.getpid(), str(root), "UserPromptSubmit")
-    assert attempts == [1]  # one attempt per interval, not one per tool call
-    assert Registry(root).routes() == []
-
-    def broken() -> str:
-        raise ChatError("synthetic failure")
-
-    monkeypatch.setattr(runtime, "_installed_claude_device", broken)
-    monkeypatch.setattr(runtime, "SELF_HEAL_INTERVAL_SECONDS", 0.0)
-    runtime.drain_hook("claude", os.getpid(), str(root), "PostToolUse")
-    assert Registry(root).routes() == []
-
-
-def test_re_registration_keeps_child_session_exclusions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registration: Path
-) -> None:
-    root = registration
-    monkeypatch.setattr(runtime, "_installed_claude_device", lambda: "node")
-    monkeypatch.setattr(runtime, "_native_claude_cwd", lambda session_id: str(tmp_path))
-    # A subagent's hook carries agent_id; a nested CLI sits under a registered parent.
-    _drain_input(monkeypatch, str(uuid4()), tmp_path, agent_id="synthetic-agent")
-    runtime.drain_hook("claude", os.getpid(), str(root), "PostToolUse")
-    assert Registry(root).routes() == []
-    parent = route(tmp_path, "claude", os.getpid(), alias=None)
-    Registry(root).upsert(parent)
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    root = tmp_path / "state"
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
     try:
-        _drain_input(monkeypatch, str(uuid4()), tmp_path)
-        runtime.drain_hook("claude", child.pid, str(root), "PostToolUse")
+        deadline = time.monotonic() + 10
+        while process_birth(exited.pid) is not None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.kill(exited.pid, 0)  # unreaped: kill(pid, 0) still answers
+        holder = route(tmp_path, "codex", exited.pid)
+        Registry(root).upsert(holder)
+        assert not holder.process_is_live()
+        monkeypatch.setenv("CAC_ALIAS", ALIAS)
+        assert runtime._environment_alias(root, os.getpid()) == ALIAS
+        assert Registry(root).compact_dead() == []
     finally:
-        child.kill()
-        child.wait()
-    assert Registry(root).routes() == [parent]
+        exited.wait()
 
 
-def test_codex_drain_does_not_re_register(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registration: Path
+def test_a_recycled_pid_does_not_keep_an_alias(tmp_path: Path) -> None:
+    registry = Registry(tmp_path)
+    birth = process_birth(os.getpid())
+    assert birth is not None
+    holder = route(tmp_path, "codex", os.getpid()).stamped()
+    assert holder.process_start == birth
+    registry.upsert(holder)
+    stored = registry.bound_alias(ALIAS)
+    assert stored is not None and stored.process_start == birth and stored.process_is_live()
+    # The same pid with another birth time is another process.
+    recycled = Route.create(
+        provider="codex", session_id=str(uuid4()), device="node", cwd=str(tmp_path), pid=os.getpid()
+    )
+    recycled = replace(recycled, process_start=(birth[0] - 1, birth[1]))
+    assert not recycled.process_is_live()
+    # A route registered before 0.6.6 has no birth time and keeps the old rule.
+    assert replace(recycled, process_start=None).process_is_live()
+
+
+def test_a_stale_binding_on_a_recycled_pid_is_reclaimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detached_pid: int
+) -> None:
+    root = tmp_path / "state"
+    birth = process_birth(detached_pid)
+    assert birth is not None
+    stale = replace(route(tmp_path, "codex", detached_pid), process_start=(birth[0] - 1, 0))
+    Registry(root).upsert(stale)
+    monkeypatch.setenv("CAC_ALIAS", ALIAS)
+    assert runtime._environment_alias(root, os.getpid()) == ALIAS
+    claimant = route(tmp_path, "claude", os.getpid())
+    assert Registry(root).upsert_or_reuse_live_owner(claimant) == claimant
+
+
+def test_a_plain_upsert_refuses_a_live_holders_alias(tmp_path: Path, detached_pid: int) -> None:
+    registry = Registry(tmp_path)
+    holder = route(tmp_path, "claude", os.getpid())
+    registry.upsert(holder)
+    with pytest.raises(AliasInUse):
+        registry.upsert(route(tmp_path, "codex", detached_pid))
+    assert registry.bound_alias(ALIAS) == holder
+
+
+def test_courier_recovery_does_not_take_an_alias_claimed_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registration: Path, detached_pid: int
 ) -> None:
     root = registration
-    _drain_input(monkeypatch, str(uuid4()), tmp_path)
-    monkeypatch.setattr(runtime, "_installed_claude_device", lambda: pytest.fail("re-registered"))
-    runtime.drain_hook("codex", os.getpid(), str(root), "PostToolUse")
-    assert Registry(root).routes() == []
+    session = str(uuid4())
+
+    def register() -> Route:
+        return runtime.register_route(
+            "codex", "node", os.getpid(), root, session, str(tmp_path), ALIAS
+        )
+
+    first = register()
+    holder = route(tmp_path, "codex", detached_pid)
+
+    def courier_gone(*args: object, **kwargs: object) -> dict[str, object]:
+        # While the old courier is probed, the session's route goes away and a
+        # live worker binds the now-free alias.
+        Registry(root).remove("codex", session, os.getpid())
+        Registry(root).upsert(holder)
+        raise ChatError("synthetic missing courier socket")
+
+    monkeypatch.setattr(runtime, "request_socket", courier_gone)
+    with pytest.raises(AliasInUse):
+        register()
+    assert Registry(root).bound_alias(ALIAS) == holder
+    assert first.logical_alias == ALIAS

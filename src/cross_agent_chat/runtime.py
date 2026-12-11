@@ -1465,16 +1465,12 @@ def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> N
     ):
         return
     root = state_root(root_value)
-    routes = [
-        route
-        for route in Registry(root).routes()
-        if (route.provider, route.session_id, route.pid) == (provider, raw["session_id"], pid)
-    ]
-    if not routes and provider == "claude":
-        healed = _reregister_lost_claude_session(pid, root, raw)
-        routes = [] if healed is None else [healed]
-    for route in routes:
-        if _route_current(root, route):
+    for route in Registry(root).routes():
+        if (route.provider, route.session_id, route.pid) == (
+            provider,
+            raw["session_id"],
+            pid,
+        ) and _route_current(root, route):
             if (
                 provider == "codex"
                 and route.client is None
@@ -1486,71 +1482,6 @@ def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> N
             if emit_inbox_hook(root, route, event) and event == "Stop":
                 iterm2_bridge.set_parked(root, route, False)
             return
-
-
-SELF_HEAL_INTERVAL_SECONDS: Final = 60.0
-SELF_HEAL_MARKER_TTL_SECONDS: Final = 86400.0
-
-
-def _self_heal_due(root: Path, provider: Provider, session_id: str, pid: int) -> bool:
-    """Allow one re-registration attempt per session and process per interval."""
-    directory = root / "self-heal"
-    ensure_private_dir(directory)
-    marker = directory / f"{session_key(provider, session_id)}-{pid}"
-    now = time.time()
-    try:
-        if now - marker.stat().st_mtime < SELF_HEAL_INTERVAL_SECONDS:
-            return False
-    except FileNotFoundError:
-        pass
-    for entry in directory.iterdir():
-        with suppress(OSError):
-            if now - entry.stat().st_mtime > SELF_HEAL_MARKER_TTL_SECONDS:
-                entry.unlink()
-    os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
-    os.utime(marker, (now, now))
-    return True
-
-
-def _installed_claude_device() -> str | None:
-    """The device name setup wrote into Claude's MCP server entry, if unambiguous."""
-    from cross_agent_chat.install import installed_device
-
-    raw = os.environ.get("CLAUDE_CONFIG_DIR")
-    return installed_device(
-        home=Path.home(),
-        codex_home=None,
-        claude_config_dir=None if raw in {None, ""} else Path(raw).expanduser(),
-        providers=("claude",),
-    )
-
-
-def _reregister_lost_claude_session(pid: int, root: Path, raw: dict[str, object]) -> Route | None:
-    """Re-register a live top-level Claude session that has no route.
-
-    A session whose route was taken or removed would otherwise stay unreachable,
-    and unable to send, until it restarts. Registration follows SessionStart's
-    rules (nested and child sessions stay unregistered; a live holder keeps its
-    alias). A failure is silent: a drain hook must never block the provider.
-    """
-    try:
-        session_id = cast(str, raw["session_id"])
-        if not _self_heal_due(root, "claude", session_id, pid):
-            return None
-        device = _installed_claude_device()
-        if device is None:
-            return None
-        # Only a listed interactive or background session is re-registered, at
-        # the cwd Claude reports for it, which delivery matches exactly.
-        cwd = _native_claude_cwd(session_id)
-        if cwd is None:
-            return None
-        route = _register_session("claude", device, pid, root, {**raw, "cwd": cwd}, None)
-        if route is not None:
-            Inbox(root, route).prepare()
-        return route
-    except (RuntimeError, OSError, ValueError):
-        return None
 
 
 def _environment_alias(root: Path, pid: int) -> str | None:
@@ -1586,19 +1517,8 @@ def register(
             return None
     else:
         raw = hook_input("SessionStart")
-    return _register_session(provider, device, pid, state_root(state_root_value), raw, alias)
-
-
-def _register_session(
-    provider: str,
-    device: str,
-    pid: int,
-    root: Path,
-    raw: dict[str, object],
-    alias: str | None,
-) -> Route | None:
-    """Register one top-level session from its hook input, as SessionStart does."""
     session_id = valid_session_id(provider, cast(str, raw["session_id"]))
+    root = state_root(state_root_value)
     alias = alias if alias is not None else _environment_alias(root, pid)
     if (provider == "codex" and _codex_child(raw)) or (
         provider == "claude" and raw.get("agent_id")
@@ -1832,7 +1752,7 @@ def register_route(
             owner_identity=owner_identity,
             profile_root=recipient_profile_root(provider),
             alias=alias,
-        )
+        ).stamped()
         if client is not None:
             route = replace(route, client=client)
         if (
@@ -2021,7 +1941,7 @@ def _register_devin_prompt(
             owner_identity=owner_identity,
             profile_root=recipient_profile_root("devin"),
             alias=alias if alias is not None else _environment_alias(root, pid),
-        )
+        ).stamped()
         try:
             existing_session = [
                 item
