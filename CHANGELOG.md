@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.6 - 2026-12-10
+
+- No process takes an alias another live process holds, whatever its
+  provider or ancestry. 0.6.5 refused only a live ancestor's alias, so a
+  worker started in the background (re-parented away from the session that
+  launched it) could still take that session's address. The check now also
+  runs under the routes lock with the write; a registration that loses the
+  race registers without the alias. A restarted session still reclaims its
+  alias once the previous holder is gone.
+- A Claude session that has lost its route re-registers on its next tool
+  call, prompt or stop instead of staying unreachable until it restarts. It
+  follows the SessionStart rules (subagents and nested sessions stay
+  unregistered), tries at most once a minute per session, and never fails
+  the hook. Codex sessions are not re-registered this way.
+- "exact Claude sender is unavailable" now says the session has no route
+  and how it recovers.
+
 ## 0.6.5 - 2026-12-09
 
 - A process that inherits `CAC_ALIAS` from a live session that owns the

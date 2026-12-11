@@ -163,5 +163,5 @@ def test_late_lazy_hook_cannot_replace_new_account(tmp_path: Path) -> None:
     current = route(os.getpid())
     registry.upsert(current)
     with pytest.raises(AliasInUse):
-        registry.upsert_or_reuse_live_owner(route(700001), lazy=True)
+        registry.upsert_or_reuse_live_owner(route(700001))
     assert registry.bound_alias("terminal") == current

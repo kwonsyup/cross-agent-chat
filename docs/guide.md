@@ -14,7 +14,8 @@ CAC_ALIAS=reviewer claude
 
 Peers on the same Mac can send to `reviewer`; a restarted process with the same
 alias takes over its unread mail. An exact `cac2.` handle keeps pointing at the
-original process.
+original process. While the alias's holder is alive, no other process takes it:
+workers the session starts inherit `CAC_ALIAS` but register without it.
 
 ## Custom provider profiles
 

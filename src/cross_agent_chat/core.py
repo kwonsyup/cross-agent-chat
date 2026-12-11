@@ -768,20 +768,20 @@ class Registry:
             self._publish(self.routes(), route, anchor)
 
     def upsert_or_reuse_live_owner(
-        self, route: Route, *, anchor: dict[str, object] | None = None, lazy: bool = False
+        self, route: Route, *, anchor: dict[str, object] | None = None
     ) -> Route:
-        """Preserve a live generation when an identical provider hook repeats."""
+        """Preserve a live generation when an identical provider hook repeats.
+
+        A route never takes an alias another live process holds, whatever its
+        provider or ancestry; the check shares the routes lock with the write.
+        """
         with state_lock(self.root, "routes"):
             existing = self.routes()
-            if (
-                lazy
-                and route.logical_alias
-                and any(
-                    item.logical_alias == route.logical_alias
-                    and item.pid != route.pid
-                    and item.process_is_live()
-                    for item in existing
-                )
+            if route.logical_alias and any(
+                item.logical_alias == route.logical_alias
+                and (item.pid, item.provider) != (route.pid, route.provider)
+                and item.process_is_live()
+                for item in existing
             ):
                 raise AliasInUse("logical alias already belongs to a live process")
             matching = [
@@ -1680,7 +1680,13 @@ def authenticate_sender(
     if provider in {"claude", "devin", "agy"}:
         matches = [item for item in routes if item.provider == provider and item.pid == parent_pid]
         if len(matches) != 1:
-            fail(f"exact {provider.capitalize()} sender is unavailable")
+            hint = (
+                ": this session has no CAC route; it re-registers on its next tool call,"
+                " or restart it (claude --resume)"
+                if provider == "claude" and not matches
+                else ""
+            )
+            fail(f"exact {provider.capitalize()} sender is unavailable{hint}")
         return matches[0]
     if provider == "codex":
         if host_thread_id is None:

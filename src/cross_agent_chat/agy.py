@@ -119,7 +119,6 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
             session_id,
             canonical_cwd(cwd),
             _environment_alias(root, owner),
-            lazy=event != "SessionStart",
         )
     except AliasInUse:
         print("{}", flush=True)
