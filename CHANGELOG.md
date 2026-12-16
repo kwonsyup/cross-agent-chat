@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.7 - 2026-12-16
+
+- Retry a failed read-only courier health check once within its deadline.
+- When a remote selection expires, show fresh peers from that Mac in the native MCP error. The sender must select the intended recipient again.
+- After a confirmed Claude discovery failure or pre-delivery refusal, use the prepared hook inbox. Exact-handle mail stays with its original session. Status checks distinguish queued mail from provider handoff.
+
 ## 0.6.6 - 2026-12-10
 
 - No process takes an alias another live process holds, whatever its
