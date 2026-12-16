@@ -902,7 +902,7 @@ class Inbox:
         key = route.logical_alias or session_key(route.provider, route.session_id)
         self.path = root / "inbox" / (key + ".jsonl")
 
-    def _read(self) -> list[dict[str, Any]]:
+    def _read(self, *, prune: bool = True) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
         require_private_file(self.path)
@@ -911,7 +911,7 @@ class Inbox:
             keep = [row for row in rows if row["created"] > time.time() - self.ttl_seconds]
         except (ValueError, KeyError, TypeError) as error:
             raise ChatError("local inbox is invalid") from error
-        if len(keep) != len(rows):
+        if prune and len(keep) != len(rows):
             self._write(keep)
         return keep
 
@@ -940,7 +940,9 @@ class Inbox:
             if not self.path.exists():
                 atomic_bytes(self.path, b"")
 
-    def put(self, event_id: str, message: str, *, offline: bool = False) -> None:
+    def put(
+        self, event_id: str, message: str, *, offline: bool = False, pinned: bool = False
+    ) -> None:
         identifier = valid_uuid(event_id, "event id")
         body = bounded_message(message)
         digest = hashlib.sha256(body.encode()).hexdigest()
@@ -952,19 +954,28 @@ class Inbox:
                     if row["digest"] != digest:
                         fail("inbox event conflicts with earlier content")
                     return
-            if sum("message" in row for row in rows) >= 32:
+            if sum(self._body_key(row) is not None for row in rows) >= 32:
                 fail("local inbox is full")
-            rows.append(
-                {"created": time.time(), "digest": digest, "event_id": identifier, "message": body}
-            )
+            row = {"created": time.time(), "digest": digest, "event_id": identifier}
+            # Old hooks only consume "message". They must skip exact-session
+            # mail even on rollback or while another session owns this alias.
+            if pinned:
+                row.update(generation=self.route.generation, pinned_message=body)
+            else:
+                row["message"] = body
+            rows.append(row)
             self._write(rows)
 
-    @staticmethod
-    def _messages(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    def _body_key(self, row: dict[str, Any]) -> str | None:
+        if "pinned_message" in row:
+            return "pinned_message" if row.get("generation") == self.route.generation else None
+        return "message" if "message" in row else None
+
+    def _messages(self, rows: list[dict[str, Any]]) -> list[dict[str, str]]:
         return [
-            {"event_id": row["event_id"], "message": row["message"]}
+            {"event_id": row["event_id"], "message": row[key]}
             for row in rows
-            if "message" in row
+            if (key := self._body_key(row)) is not None
         ]
 
     def peek(self) -> list[dict[str, str]]:
@@ -988,14 +999,15 @@ class Inbox:
     def inspect(self, event_id: str) -> dict[str, object]:
         with state_lock(self.root, "routes"):
             self._owner()
-            rows = self._read()
-            pending = [row for row in rows if "message" in row]
+            rows = self._read(prune=False)
+            pending = [row for row in rows if self._body_key(row) is not None]
             match = next((row for row in rows if row["event_id"] == event_id), None)
             return {
                 "event_state": "unseen"
                 if match is None
+                or match.get("generation", self.route.generation) != self.route.generation
                 else "pending"
-                if "message" in match
+                if self._body_key(match) is not None
                 else "pre_effect_rejected"
                 if match.get("rejected")
                 else "handed_off",
@@ -1017,7 +1029,9 @@ class Inbox:
             emit(messages[:1])
             for row in rows:
                 if row["event_id"] == messages[0]["event_id"]:
-                    del row["message"]
+                    key = self._body_key(row)
+                    assert key is not None
+                    del row[key]
                     break
             self._write(rows)
             return True

@@ -2495,6 +2495,16 @@ def _record_transport_receipt(root: Path, route: Route, response: dict[str, obje
         pass
 
 
+# Only native failures that prove no message was submitted may use the hook.
+CLAUDE_INBOX_REASONS: Final = frozenset(
+    {
+        "Claude ListAgents discovery failed",
+        "Claude ListAgents discovery timed out",
+        "Claude SendMessage was refused before delivery",
+    }
+)
+
+
 FORWARDABLE_PRE_EFFECT_REASONS: Final = frozenset(
     {
         "Claude ListAgents discovery timed out",
@@ -3380,10 +3390,11 @@ UNSUPPORTED_ROUTE: Final = _UnsupportedRoute()
 
 
 def _local_target_probe(
-    root: Path, route: Route, *, timeout: float = HEALTH_TIMEOUT_SECONDS
+    root: Path, route: Route, *, timeout: float = HEALTH_TIMEOUT_SECONDS, retry_health: bool = True
 ) -> Target | _UnsupportedRoute | None:
     if not route.cwd_is_available():
         return None
+    deadline = time.monotonic() + timeout
     try:
         response = request_socket(
             socket_path(root, route),
@@ -3402,6 +3413,13 @@ def _local_target_probe(
             timeout=timeout,
         )
     except ChatError:
+        # Health is read-only. Never retry a stale or malformed READY response.
+        if retry_health and deadline - time.monotonic() > PRE_EFFECT_RETRY_SECONDS:
+            time.sleep(PRE_EFFECT_RETRY_SECONDS)
+            if _route_current(root, route):
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    return _local_target_probe(root, route, timeout=remaining, retry_health=False)
         return None
     if (
         response.get("schema_version") == SCHEMA_VERSION
@@ -4540,6 +4558,7 @@ def _send_local_target(
     event_id: str | None = None,
     source_lock_fd: int | None = None,
     parked_alias: Route | None = None,
+    durable_alias: bool = False,
 ) -> dict[str, object]:
     if target.provider == "external":
         return _send_external_target(
@@ -4615,7 +4634,12 @@ def _send_local_target(
 
     def spool(identifier: str, *, native_unavailable: bool = False) -> dict[str, object]:
         try:
-            Inbox(root, target_route).put(identifier, body, offline=parked_alias is not None)
+            Inbox(root, target_route).put(
+                identifier,
+                body,
+                offline=parked_alias is not None,
+                pinned=target_route.provider == "claude" and not durable_alias,
+            )
         except ChatError:
             store.mark(identifier, "PRE_EFFECT_REJECTED")
             raise
@@ -4700,7 +4724,7 @@ def _send_local_target(
         "provider": delivery_route.provider,
     }
     rejection = pre_effect_error(response, event_id, target.provider)
-    if hook_fallback and rejection == "Claude SendMessage was refused before delivery":
+    if hook_fallback and target.provider == "claude" and rejection in CLAUDE_INBOX_REASONS:
         return spool(event_id, native_unavailable=True)
     if rejection is not None:
         store.mark(event_id, "PRE_EFFECT_REJECTED")
@@ -4770,6 +4794,35 @@ def _send_local_token_target(
     )
 
 
+class RemoteSelectionMiss(ChatError):
+    """A pre-send miss. Native MCP may refresh this node for manual selection."""
+
+    def __init__(self, reason: str, node: str, address: str) -> None:
+        super().__init__(reason)
+        self.node = node
+        self.address = address
+
+    def choices(self, root: Path) -> list[dict[str, str]]:
+        identity = tailnet_identity()
+        if identity is None or identity.peers.get(self.node) != self.address:
+            return []
+        targets, _ = _remote_node_targets(
+            self.address,
+            include_delivery_mode=True,
+            include_delivery_mechanism=True,
+            include_devin=True,
+            include_current_boundary=True,
+            node_id=self.node,
+        )
+        return [
+            {"alias": target.alias, "provider": target.provider, "handle": handle}
+            for target in targets[:16]
+            if target.remote
+            and target.tailnet_node_id == self.node
+            and (handle := _target_handle_token(root, target)) is not None
+        ]
+
+
 def _send_remote_token_target(
     root: Path,
     source: SourceIdentity,
@@ -4819,8 +4872,10 @@ def _send_remote_token_target(
             if node_complete
             else "the selected recipient could not be verified"
         )
-        raise ChatError(
-            f"{reason}; nothing was delivered; call chat_peers and choose the recipient again"
+        raise RemoteSelectionMiss(
+            f"{reason}; nothing was delivered; call chat_peers and choose the recipient again",
+            token.node_id,
+            address,
         )
     return _send_remote_target(
         root,
@@ -4895,6 +4950,7 @@ def _bound_alias_send(
         event_id=event_id,
         source_lock_fd=source_lock_fd,
         parked_alias=parked,
+        durable_alias=True,
     )
 
 
@@ -5138,10 +5194,16 @@ def _send_remote_target(
         # Older receivers report no phase; do not infer one from their generic refusal.
         if rejection == "remote destination rejected before provider effect":
             rejection = REMOTE_LEGACY_REFUSAL
-        raise ChatError(
+        detail = (
             "remote target rejected the message before provider effect: "
             f"{rejection}; nothing was delivered; event {event_id}"
         )
+        if (
+            rejection == "remote target changed before transport acceptance"
+            and target.tailnet_node_id
+        ):
+            raise RemoteSelectionMiss(detail, target.tailnet_node_id, target.tailnet_address)
+        raise ChatError(detail)
     diagnostic = unknown_delivery_diagnostic(response, event_id, target.provider)
     if diagnostic is not None:
         store.mark(event_id, "UNKNOWN_DELIVERY")
@@ -5385,6 +5447,23 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
             "provider": delivery_route.provider,
         }
         courier_rejection = pre_effect_error(response, event_id, target.provider)
+        if (
+            delivery_route.provider == "claude"
+            and courier_rejection in CLAUDE_INBOX_REASONS
+            and Inbox(root, delivery_route).path.exists()
+            and _route_current(root, delivery_route)
+        ):
+            # The receiver already authorized this exact envelope. Publish once
+            # under the generation/alias lock and retain the v1 acceptance shape
+            # for running senders that reject extra response fields.
+            try:
+                Inbox(root, delivery_route).put(event_id, message, pinned=True)
+            except OSError as error:
+                raise UnknownDeliveryError("remote inbox publication is uncertain") from error
+            _record_transport_receipt(root, delivery_route, delivery_expected)
+            with suppress(ChatError, OSError):
+                iterm2_bridge.wake_if_parked(root, delivery_route, native_wake=False)
+            return delivery_expected
         if courier_rejection is not None:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -6440,6 +6519,17 @@ def _inspect_receiving_courier(
         "courier_version": response["courier_version"],
         "courier_incarnation": response["courier_incarnation"],
     }
+    if state == "no_courier_queue" and route.provider == "claude":
+        # Existing Claude couriers know only native sends. Check the receiver's
+        # hook inbox before inferring provider handoff from transport acceptance.
+        inbox = Inbox(root, route)
+        if inbox.path.exists():
+            try:
+                queued = inbox.inspect(event_id)
+            except (ChatError, OSError):
+                return None, "observation_invalid"
+            if queued["event_state"] != "unseen":
+                return {**fields, **queued}, None
     if "pending_count" in response:
         fields["pending_count"] = response["pending_count"]
         fields["oldest_pending_age_seconds"] = response["oldest_pending_age_seconds"]

@@ -33,6 +33,7 @@ from cross_agent_chat.mcp_server import (
 )
 from cross_agent_chat.recipient import local_reply_to, local_token
 from cross_agent_chat.runtime import (
+    RemoteSelectionMiss,
     authenticate_devin_capability,
     authenticate_mcp_sender,
     codex_stop,
@@ -446,6 +447,20 @@ def _mcp_call_tool(
             result["reply_delivery"] = delivery
             if parent is not None:
                 result["reply_to"] = local_reply_to(root, parent)
+        except RemoteSelectionMiss as miss:
+            try:
+                choices = miss.choices(root)
+            except (ChatError, OSError):
+                choices = []
+            if choices:
+                return _mcp_tool_error(
+                    ChatError(
+                        f"{miss}. Refreshed peers on that Mac follow. Sessions may have restarted. "
+                        "Verify the intended recipient independently. Never infer a replacement "
+                        "from list order or a similar name. " + json.dumps(choices)
+                    )
+                )
+            return _mcp_tool_error(miss)
         except ChatError as error:
             return _mcp_tool_error(error)
         return _mcp_tool_result(result)
