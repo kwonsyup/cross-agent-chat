@@ -11,7 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
-from typing import Final, cast
+from typing import cast
 from uuid import uuid4
 
 from cross_agent_chat import (
@@ -42,10 +42,6 @@ from cross_agent_chat.native_helper import (
     NATIVE_QUEUE_ENV_VAR,
     NativeHelperStore,
 )
-
-# The hook that starts a courier completes the handshake within COURIER_STARTUP_SECONDS, or
-# stops the courier itself. Past twice that the hook was killed, so nobody else will act.
-ABANDONED_STARTUP_SECONDS: Final = couriers.COURIER_STARTUP_SECONDS * 2
 
 Request = dict[str, object]
 
@@ -233,12 +229,12 @@ class _CourierServer:
             max_workers=couriers.COURIER_REFUSAL_WORKERS,
             thread_name_prefix="cross-agent-chat-refusal",
         )
-        abandoned_at = time.monotonic() + ABANDONED_STARTUP_SECONDS
         try:
             while not self.stopping.is_set() and ownership._route_current(self.root, self.route):
-                if not self.bootstrapped.is_set() and time.monotonic() > abandoned_at:
-                    # The route is current and its session lives: serve it, rather than
-                    # answer "unavailable" for as long as the provider runs.
+                if not self.bootstrapped.is_set() and os.getppid() == 1:
+                    # The hook that started this courier died before finishing. Its route is
+                    # current and its session lives: serve it, rather than answer
+                    # "unavailable" for as long as the provider runs.
                     self.bootstrapped.set()
                 try:
                     connection, _ = self.listener.accept()

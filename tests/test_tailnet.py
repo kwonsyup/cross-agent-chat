@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, cast
 from unittest import mock
 from uuid import uuid4
 
@@ -258,6 +258,37 @@ def test_a_peer_this_version_cannot_address_still_blocks_a_name_match(
 
     assert [target.generation for target in targets] == [known["generation"]]
     assert not complete
+
+
+@pytest.mark.parametrize("first", ["unfamiliar sessions only", "dropped connection"])
+def test_a_restarting_mac_never_counts_as_one_without_a_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Its sessions may share the name being messaged, so discovery stays incomplete."""
+    identity = TailnetIdentity(self_node_id="nSelf", peers={"nMac": "100.64.0.1"})
+    replies: list[object] = [
+        {
+            "schema_version": 1,
+            "peers": [{**_remote_peer(), "provider": "newcomer"}],
+            "local_discovery": "complete",
+        }
+        if first == "unfamiliar sessions only"
+        else UnknownDeliveryError("dropped")
+    ]
+
+    def request(*_a: object, **_k: object) -> dict[str, object]:
+        if not replies:
+            raise ChatError("unavailable") from ConnectionRefusedError()
+        reply = replies.pop()
+        if isinstance(reply, Exception):
+            raise reply
+        return cast(dict[str, object], reply)
+
+    monkeypatch.setattr(wire_module, "request_tailnet", request)
+
+    assert roster._remote_discovery(tmp_path, identity=identity) == ([], False)
+    if first == "unfamiliar sessions only":
+        assert roster._remote_discovery(tmp_path, identity=identity) == ([], False)
 
 
 def test_an_unanswered_roster_is_not_an_uncertain_send(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3203,16 +3234,18 @@ def test_a_silent_mac_that_ran_cac_before_still_blocks_sending_by_name(
     )
 
     def refused(*_args: object, **_kwargs: object) -> NoReturn:
-        raise roster.BrokerNotRunning("not running")
+        raise ChatError("unavailable") from ConnectionRefusedError()
+
+    empty = {"schema_version": 1, "peers": [], "local_discovery": "complete"}
 
     monkeypatch.setattr(roster, "_broker_is_reachable", lambda _address: False)
-    monkeypatch.setattr(roster, "_remote_node_targets", refused)
+    monkeypatch.setattr(wire_module, "request_tailnet", refused)
     silent: list[str] = []
     assert roster._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
     assert silent == []
 
-    monkeypatch.setattr(roster, "_remote_node_targets", lambda *_a, **_k: ([], True))
+    monkeypatch.setattr(wire_module, "request_tailnet", lambda *_a, **_k: empty)
     roster._remote_discovery(tmp_path, identity=identity)
-    monkeypatch.setattr(roster, "_remote_node_targets", refused)
+    monkeypatch.setattr(wire_module, "request_tailnet", refused)
     assert not roster._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
     assert silent == ["studio"]

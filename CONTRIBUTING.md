@@ -63,7 +63,7 @@ and run `pytest tests/test_codex_daemon.py`.
 2. Merge, then push the tag: `git tag -a vX.Y.Z -m "Cross Agent Chat X.Y.Z" && git push origin vX.Y.Z`.
 
 The release workflow builds the wheel and source archive and publishes them
-with `SHA256SUMS`. The installer picks up the new tag automatically.
+with `SHA256SUMS`. The installer picks up the new release once it is published.
 
 ## Reporting issues
 

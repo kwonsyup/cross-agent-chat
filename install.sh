@@ -44,7 +44,10 @@ if [ -n "${CROSS_AGENT_CHAT_PROVIDERS:-}" ]; then
 fi
 
 if [ "${CROSS_AGENT_CHAT_APPROVE:-0}" != "1" ]; then
-    cat >&2 <<'EOF'
+    # Piped into sh, the script itself is stdin, so show the plan and ask on the terminal.
+    terminal=
+    if { : </dev/tty; } 2>/dev/null; then terminal=1; fi
+    plan=$(cat <<'EOF'
 Cross Agent Chat setup will:
 - integrate the installed provider roots (or those named by
   CROSS_AGENT_CHAT_PROVIDERS=claude,codex,devin,agy)
@@ -57,15 +60,20 @@ Cross Agent Chat setup will:
 - install a runtime under ~/.local/share/cross-agent-chat-runtime, repoint the
   cross-agent-chat entrypoint, and restart the launchd broker (runs now and at login)
 EOF
-    # Piped into sh, the script itself is stdin, so ask on the terminal.
+)
     answer=
-    if { : </dev/tty; } 2>/dev/null; then
-        printf 'Install? [y/N] ' >/dev/tty
+    if [ -z "$terminal" ]; then
+        printf '%s\n' "$plan" >&2
+    else
+        printf '%s\nInstall? [y/N] ' "$plan" >/dev/tty
         read -r answer </dev/tty || answer=
     fi
     case "$answer" in
         y | Y | yes | YES) ;;
-        *) fail 'Nothing was changed. Without a terminal, approve with CROSS_AGENT_CHAT_APPROVE=1.' ;;
+        *)
+            [ -n "$terminal" ] || fail 'Nothing was changed. To approve, set CROSS_AGENT_CHAT_APPROVE=1.'
+            fail 'Nothing was changed.'
+            ;;
     esac
 fi
 

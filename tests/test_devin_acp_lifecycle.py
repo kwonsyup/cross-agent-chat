@@ -276,12 +276,15 @@ def test_startup_failure_still_reaps_the_owned_engine(tmp_path: Path) -> None:
         state_root="relative/not-absolute",
         stdin=subprocess.DEVNULL,
     )
-    pid = _engine_pid(tmp_path / "engine.pid")
     try:
-        assert proc.wait(timeout=45) == 2
-        _assert_dead(pid)
+        # The engine may be ended before it can report a pid. It inherits the adapter's
+        # stderr, which therefore only closes once both are gone.
+        proc.communicate(timeout=45)
+        assert proc.returncode == 2
     finally:
-        _finish(proc, pid)
+        pid_file = tmp_path / "engine.pid"
+        if pid_file.exists():
+            _finish(proc, int(pid_file.read_text()))
 
 
 def test_attestation_tracks_sessions_and_dies_with_the_adapter(tmp_path: Path) -> None:

@@ -34,7 +34,6 @@ from cross_agent_chat import (
     sending,
     wire,
 )
-from cross_agent_chat import courier_server as courier_server_module
 from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
 from cross_agent_chat.courier_server import courier_server
 from cross_agent_chat.intents import Intent, IntentStore
@@ -258,9 +257,12 @@ def test_courier_left_by_a_killed_startup_hook_serves_its_live_session(
     root = tmp_path / "state"
     Registry(root).upsert(item)
     monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
-    monkeypatch.setattr(courier_server_module, "ABANDONED_STARTUP_SECONDS", 0.0)
     worker = _start_courier(root, item)
     try:
+        # The hook is still at work: a slow one must not be overtaken.
+        time.sleep(1.5)
+        assert local_target(root, item, timeout=5.0) is None
+        monkeypatch.setattr("cross_agent_chat.courier_server.os.getppid", lambda: 1)
         _wait_until(lambda: local_target(root, item, timeout=5.0) is not None)
         assert Registry(root).current(item)
     finally:
