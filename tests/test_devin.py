@@ -1181,7 +1181,7 @@ def test_devin_originates_local_send_with_exact_source_alias(
         cwd=target.cwd,
         pid=target.pid,
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _root: ([target_view], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([target_view], True))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
     monkeypatch.setattr(
         wire,
@@ -1230,7 +1230,7 @@ def test_devin_originates_remote_send_with_exact_source_alias_and_intent(
         tailnet_address="100.64.0.2",
         tailnet_node_id="nOwner",
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _root: ([], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([], True))
     monkeypatch.setattr(
         tailnet,
         "tailnet_identity",

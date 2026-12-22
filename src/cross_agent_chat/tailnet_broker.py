@@ -19,7 +19,12 @@ from typing import cast
 from cross_agent_chat import __version__
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError
 from cross_agent_chat.receiving import authorize_remote, receive_remote
-from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL, PEERS_REQUEST, broker_roster
+from cross_agent_chat.roster import (
+    BROKER_CAPACITY_REFUSAL,
+    PEER_PROVIDERS,
+    PEERS_REQUEST,
+    broker_roster,
+)
 from cross_agent_chat.tailnet import (
     LOCAL_BROKER_HOST,
     LOCAL_BROKER_PORT,
@@ -123,10 +128,12 @@ def _roster_for_0_6(roster: dict[str, object], flags: set[str]) -> dict[str, obj
     peers: list[dict[str, str]] = []
     for item in cast(list[dict[str, str]], roster["peers"]):
         row = dict(item)
-        if row["provider"] in {"devin", "agy", "external"} and (
-            f"include_{row['provider']}" not in flags
+        if (
+            row["delivery_mode"] == "devin_acp_hosted"
+            and row["delivery_mechanism"] == "devin_tool_boundary"
+            and "include_devin_acp_host" not in flags
         ):
-            continue
+            row["delivery_mode"] = "devin_tool_boundary"
         flag, older = fallbacks.get(row["delivery_mode"], ("include_delivery_mode", None))
         if older is not None and flag not in flags:
             row["delivery_mode"], row["delivery_mechanism"] = older
@@ -168,7 +175,12 @@ def handle_broker_request(root: Path, raw: object, peer_address: str) -> dict[st
         ):
             raise ChatError("Tailnet broker request is invalid")
         valid_tailnet_address(peer_address)
-        roster = broker_roster(root, handle=handle, titles="include_title" in flags)
+        providers = PEER_PROVIDERS - {
+            name for name in ("devin", "agy", "external") if f"include_{name}" not in flags
+        }
+        roster = broker_roster(
+            root, handle=handle, titles="include_title" in flags, providers=providers
+        )
         return roster if set(PEERS_REQUEST) <= set(request) else _roster_for_0_6(roster, flags)
     inspect_fields = {
         "schema_version",

@@ -59,7 +59,7 @@ Cross Agent Chat setup will:
 EOF
     # Piped into sh, the script itself is stdin, so ask on the terminal.
     answer=
-    if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
+    if { : </dev/tty; } 2>/dev/null; then
         printf 'Install? [y/N] ' >/dev/tty
         read -r answer </dev/tty || answer=
     fi
@@ -132,7 +132,9 @@ else
         curl -fsSL -o "$work_dir/$file" "$releases/download/v$version/$file" ||
             fail "Could not download Cross Agent Chat $version."
     done
-    (cd "$work_dir" && grep " $wheel\$" SHA256SUMS | shasum -a 256 -c - >/dev/null) ||
+    expected=$(awk -v name="$wheel" '$2 == name && length($1) == 64 { print $1 }' "$work_dir/SHA256SUMS")
+    actual=$(shasum -a 256 "$work_dir/$wheel" | awk '{ print $1 }')
+    [ -n "$expected" ] && [ "$expected" = "$actual" ] ||
         fail 'The downloaded release does not match its checksum.'
     source_ref=$work_dir/$wheel
 fi

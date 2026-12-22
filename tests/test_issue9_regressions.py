@@ -56,7 +56,7 @@ def test_non_exact_recipient_refuses_before_any_send(
         cwd=str(tmp_path),
         pid=os.getpid(),
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([local], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([local], True))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([remote], True))
     monkeypatch.setattr(
         sending,
@@ -112,7 +112,7 @@ def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
         pid=os.getpid(),
     )
     root = tmp_path / "state"
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([plain, twin], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([plain, twin], True))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
     chosen: list[roster.Target] = []
 
@@ -255,7 +255,7 @@ def test_exact_local_token_does_not_wait_for_remote_discovery(
     monkeypatch.setattr(
         roster,
         "_local_discovery",
-        lambda _root, *, handle=None: ([target] if handle == target.session_key else [], True),
+        lambda _root, *, handle=None, **_: ([target] if handle == target.session_key else [], True),
     )
     monkeypatch.setattr(
         roster,
@@ -287,7 +287,7 @@ def test_recipient_refuses_incomplete_remote_discovery_before_intent(
         cwd=str(tmp_path),
         pid=os.getpid(),
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([target], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([target], True))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], False))
 
     with pytest.raises(ChatError, match="discovery is incomplete"):
@@ -316,7 +316,7 @@ def test_remote_token_send_probes_only_the_pinned_node(
         cwd=str(tmp_path),
         pid=os.getpid(),
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([], True))
     monkeypatch.setattr(
         roster,
         "_remote_discovery",
@@ -376,7 +376,7 @@ def test_exact_alias_local_target_sends_after_complete_global_resolution(
         pid=os.getpid(),
     )
     expected = {"status": "TRANSPORT_ACCEPTED", "to": target.alias}
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([target], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([target], True))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
     monkeypatch.setattr(sending, "_send_local_target", lambda *args, **kwargs: expected)
 

@@ -242,6 +242,38 @@ def test_remote_title_must_be_a_valid_name() -> None:
         )
 
 
+def test_a_peer_this_version_cannot_address_still_blocks_a_name_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It may share its name with a known peer, which must then not look unique."""
+    known, unfamiliar = _remote_peer(), {**_remote_peer(), "provider": "newcomer"}
+    payload = {
+        "schema_version": 1,
+        "peers": [known, unfamiliar],
+        "local_discovery": "complete",
+    }
+    monkeypatch.setattr(wire_module, "request_tailnet", lambda *_a, **_k: payload)
+
+    targets, complete = roster._remote_node_targets("100.64.0.1")
+
+    assert [target.generation for target in targets] == [known["generation"]]
+    assert not complete
+
+
+def test_an_unanswered_roster_is_not_an_uncertain_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[object] = []
+
+    def silent(_address: str, request: dict[str, object], **_: object) -> dict[str, object]:
+        asked.append(request.get("include_title"))
+        raise UnknownDeliveryError("no reply")
+
+    monkeypatch.setattr(wire_module, "request_tailnet", silent)
+
+    assert roster._remote_node_targets("100.64.0.1") == ([], False)
+    assert asked == [True, None]
+    assert roster._remote_node_targets("100.64.0.1", handle="a" * 64) == ([], False)
+
+
 def test_tailnet_discovery_rejects_malformed_status() -> None:
     with pytest.raises(ChatError, match="Tailscale status"):
         parse_tailnet_identity('{"Peer": []}')
@@ -1060,7 +1092,7 @@ def test_remote_receive_routes_registered_codex_original_to_its_helper(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: (
+        lambda _root, *, handle=None, **_: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
@@ -1139,7 +1171,7 @@ def test_remote_receive_authorization_spend_shrinks_the_accept_budget(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: (
+        lambda _root, *, handle=None, **_: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
@@ -1200,7 +1232,7 @@ def test_remote_receive_spent_budget_refuses_before_any_accept(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: (
+        lambda _root, *, handle=None, **_: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
@@ -1265,7 +1297,7 @@ def test_remote_claude_receipt_uses_fresh_discovery_alias_after_rename(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: (
+        lambda _root, *, handle=None, **_: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
@@ -1411,7 +1443,7 @@ def test_exact_token_send_never_waits_on_a_silent_unrelated_peer(
             # The neighbor would accept the connection and never answer inside
             # its request budget; the send must never ask it.
             release.wait(timeout)
-            raise ChatError("silent neighbor never answered")
+            raise UnknownDeliveryError("silent neighbor never answered")
         if payload.get("operation") == "peers":
             return {"schema_version": 1, "peers": [peer]}
         envelope = json.loads(str(payload["envelope"]))
@@ -1578,7 +1610,7 @@ def test_alias_send_still_waits_on_silent_unrelated_peer(
         if payload.get("operation") == "peers":
             if address == silent:
                 release.wait(timeout)
-                raise ChatError("silent neighbor never answered")
+                raise UnknownDeliveryError("silent neighbor never answered")
             return _complete_roster(
                 payload,
                 [
@@ -1769,7 +1801,7 @@ def test_remote_receiver_forwards_only_exact_claude_diagnostic(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: (
+        lambda _root, *, handle=None, **_: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
@@ -1907,7 +1939,7 @@ def test_remote_receiver_sanitizes_pre_effect_provider_error(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: (
+        lambda _root, *, handle=None, **_: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
@@ -1977,7 +2009,9 @@ def test_remote_send_surfaces_allowlisted_courier_reason(
     )
     original_local_discovery = roster._local_discovery
 
-    def select_targets(root: Path, *, handle: str | None = None) -> tuple[list[Target], bool]:
+    def select_targets(
+        root: Path, *, handle: str | None = None, **_: object
+    ) -> tuple[list[Target], bool]:
         if root == receiver_root:
             return [public_target], True
         return original_local_discovery(root, handle=handle)
@@ -2098,7 +2132,7 @@ def test_remote_receive_probes_only_the_addressed_generation(
     )
     probed: list[str | None] = []
 
-    def scoped(_root: Path, *, handle: str | None = None) -> tuple[list[Target], bool]:
+    def scoped(_root: Path, *, handle: str | None = None, **_: object) -> tuple[list[Target], bool]:
         probed.append(handle)
         if handle != session_key(target.provider, target.session_id):
             return [], True
@@ -3136,7 +3170,7 @@ def test_remote_queue_full_preserves_old_and_current_provider_wording(
         message="new harmless task",
     )
     monkeypatch.setattr(
-        roster, "_local_discovery", lambda _root, *, handle=None: ([public_target], True)
+        roster, "_local_discovery", lambda _root, *, handle=None, **_: ([public_target], True)
     )
     monkeypatch.setattr(
         wire_module,

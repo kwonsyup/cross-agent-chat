@@ -1072,7 +1072,7 @@ def test_local_discovery_incomplete_cannot_establish_unique_title(
         remote=False,
         title="Current coordinator",
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _root: ([survivor], False))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([survivor], False))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_kwargs: ([], True))
     monkeypatch.setattr(
         sending, "_send_local_target", lambda *_args, **_kwargs: pytest.fail("selected a title")
@@ -1110,7 +1110,7 @@ def test_local_discovery_external_failure_cannot_establish_unique_alias(
         session_key=session_key("codex", source.session_id),
         remote=False,
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _root: ([survivor], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([survivor], True))
 
     def unavailable(_root: Path, *, handle: str | None = None) -> list[Target]:
         raise ChatError("fixture external registry unavailable")

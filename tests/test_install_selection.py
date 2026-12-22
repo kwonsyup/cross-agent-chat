@@ -467,6 +467,7 @@ def test_install_script_requires_explicit_approval(tmp_path: Path) -> None:
             "PATH": "/usr/bin:/bin",
             "CROSS_AGENT_CHAT_APPROVE": "",
         },
+        start_new_session=True,  # no terminal to ask on
         capture_output=True,
         text=True,
         timeout=10.0,

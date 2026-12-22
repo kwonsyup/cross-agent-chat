@@ -8,6 +8,7 @@ import time
 from collections.abc import Collection
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -261,12 +262,15 @@ def _local_target_before_deadline(
     return _local_target_probe(root, route, timeout=min(HEALTH_TIMEOUT_SECONDS, remaining))
 
 
-def _discoverable_routes(root: Path, *, handle: str | None = None) -> list[Route]:
+def _discoverable_routes(
+    root: Path, *, handle: str | None = None, providers: Collection[str] = PEER_PROVIDERS
+) -> list[Route]:
     helpers = NativeHelperStore(root)
     return [
         route
         for route in Registry(root).routes()
         if (handle is None or session_key(route.provider, route.session_id) == handle)
+        and route.provider in providers
         and route.process_is_live()
         and route.cwd_is_available()
         and not helpers.is_helper_lineage(route)
@@ -283,9 +287,11 @@ def _unanswered_local(root: Path, targets: list[Target]) -> list[str]:
     ]
 
 
-def _local_discovery(root: Path, *, handle: str | None = None) -> tuple[list[Target], bool]:
+def _local_discovery(
+    root: Path, *, handle: str | None = None, providers: Collection[str] = PEER_PROVIDERS
+) -> tuple[list[Target], bool]:
     """Retain healthy rows and whether every eligible local route reported."""
-    routes = _discoverable_routes(root, handle=handle)
+    routes = _discoverable_routes(root, handle=handle, providers=providers)
     if not routes:
         return [], True
     deadline = time.monotonic() + LOCAL_DISCOVERY_TIMEOUT_SECONDS
@@ -428,13 +434,19 @@ def _with_session_titles(root: Path, targets: list[Target], deadline: float) -> 
     ]
 
 
-def _targets_from_tailnet(address: str, raw: object, node_id: str | None = None) -> list[Target]:
-    """Parse another Mac's roster. Unknown fields and values are ignored, so a newer
-    Mac can add some without this one having to negotiate."""
+def _targets_from_tailnet(
+    address: str, raw: object, node_id: str | None = None
+) -> tuple[list[Target], bool]:
+    """Parse another Mac's roster, and whether every row in it was understood.
+
+    Unknown fields are ignored, so a newer Mac can add some without negotiating. A row
+    this version cannot address still counts: it may share a name with one it can.
+    """
     items = raw.get("peers") if isinstance(raw, dict) else None
     if not isinstance(raw, dict) or not isinstance(items, list):
         raise ChatError("Tailnet peer returned invalid discovery")
     targets: list[Target] = []
+    understood = True
     for raw_item in cast(list[object], items):
         if not isinstance(raw_item, dict):
             raise ChatError("Tailnet peer returned invalid discovery")
@@ -449,6 +461,7 @@ def _targets_from_tailnet(address: str, raw: object, node_id: str | None = None)
         if re.fullmatch(r"[0-9a-f]{64}", key) is None:
             raise ChatError("Tailnet peer returned invalid discovery")
         if provider not in PEER_PROVIDERS or item.get("status") != "available":
+            understood = False
             continue
 
         def known(field: str, values: Collection[str], row: dict[str, object] = item) -> Any:
@@ -480,7 +493,10 @@ def _targets_from_tailnet(address: str, raw: object, node_id: str | None = None)
                 ),
             )
         )
-    return targets
+    return targets, understood
+
+
+UNTITLED_RETRY_SECONDS: Final = 3.0
 
 
 def _remote_node_targets(
@@ -493,30 +509,45 @@ def _remote_node_targets(
     """Ask one Mac for its roster, and whether every session there answered."""
     if deadline is None:
         deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
-    # An exact handle needs no titles, which can take the other Mac longer to read.
-    request = (
-        PEERS_REQUEST | {"include_title": True}
-        if handle is None
-        else PEERS_REQUEST | {"handle": handle}
-    )
+    request = PEERS_REQUEST if handle is None else PEERS_REQUEST | {"handle": handle}
+    if handle is None:
+        # Titles are a courtesy. Reading them can be slow and can push a large roster over
+        # the frame limit, so keep time to ask again without them.
+        with suppress(UnknownDeliveryError):
+            titled = request | {"include_title": True}
+            return _ask_roster(address, titled, deadline - UNTITLED_RETRY_SECONDS, node_id)
+    try:
+        return _ask_roster(address, request, deadline, node_id)
+    except UnknownDeliveryError:
+        # Reading a roster sends nothing, so silence here never means "may have arrived".
+        return [], False
+
+
+def _ask_roster(
+    address: str, request: dict[str, object], deadline: float, node_id: str | None
+) -> tuple[list[Target], bool]:
+    """One roster read. UnknownDeliveryError means the broker did not answer this request."""
     retry_delay = PRE_EFFECT_RETRY_SECONDS
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return [], False
+        raise UnknownDeliveryError("no time left to read the roster")
     while True:
         try:
             raw = wire.request_tailnet(address, request, timeout=remaining)
-            if raw != BROKER_CAPACITY_REFUSAL:
-                targets = _targets_from_tailnet(address, raw, node_id)
-                return targets, raw.get("local_discovery") == "complete"
+        except UnknownDeliveryError:
+            raise
         except ChatError as error:
-            if not isinstance(error, UnknownDeliveryError) and isinstance(
-                error.__cause__, ConnectionRefusedError
-            ):
+            if isinstance(error.__cause__, ConnectionRefusedError):
                 raise BrokerNotRunning(
                     "Cross Agent Chat is not running on the recipient's Mac; nothing was delivered"
                 ) from error
             return [], False
+        if raw != BROKER_CAPACITY_REFUSAL:
+            try:
+                targets, understood = _targets_from_tailnet(address, raw, node_id)
+            except ChatError:
+                return [], False
+            return targets, understood and raw.get("local_discovery") == "complete"
         # A broker at capacity refuses before reading a byte, so asking again is safe.
         paused = wire._pre_effect_retry_pause(deadline, retry_delay)
         remaining = deadline - time.monotonic()
@@ -684,12 +715,10 @@ def external_targets(root: Path, *, handle: str | None = None) -> list[Target]:
 
 
 def _local_endpoint_discovery(
-    root: Path, *, handle: str | None = None
+    root: Path, *, handle: str | None = None, providers: Collection[str] = PEER_PROVIDERS
 ) -> tuple[list[Target], bool]:
-    native, complete = (
-        _local_discovery(root) if handle is None else _local_discovery(root, handle=handle)
-    )
-    if handle is not None and native:
+    native, complete = _local_discovery(root, handle=handle, providers=providers)
+    if "external" not in providers or (handle is not None and native):
         return native, complete
     try:
         return [*native, *external_targets(root, handle=handle)], complete
@@ -826,10 +855,16 @@ def _sorted_with_titles(root: Path, targets: list[Target], deadline: float) -> l
     return _with_session_titles(root, ordered, deadline)
 
 
-def broker_roster(root: Path, *, handle: str | None, titles: bool) -> dict[str, object]:
+def broker_roster(
+    root: Path,
+    *,
+    handle: str | None,
+    titles: bool,
+    providers: Collection[str] = PEER_PROVIDERS,
+) -> dict[str, object]:
     """This Mac's sessions as another Mac's broker reads them."""
     deadline = time.monotonic() + LOCAL_DISCOVERY_TIMEOUT_SECONDS
-    targets, complete = _local_endpoint_discovery(root, handle=handle)
+    targets, complete = _local_endpoint_discovery(root, handle=handle, providers=providers)
     if titles:
         targets = _sorted_with_titles(root, targets, deadline)
     rows: list[dict[str, str]] = []

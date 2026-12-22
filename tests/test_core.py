@@ -406,7 +406,10 @@ def test_local_delivery_wraps_reply_with_authenticated_sender_handle(
     monkeypatch.setattr(
         roster,
         "_local_discovery",
-        lambda _root, *, handle=None: ([resolved] if handle == resolved.session_key else [], True),
+        lambda _root, *, handle=None, **_: (
+            [resolved] if handle == resolved.session_key else [],
+            True,
+        ),
     )
 
     def accept(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
@@ -460,7 +463,7 @@ def test_remote_delivery_wraps_reply_with_authenticated_sender_handle(
         tailnet_node_id="nRemote",
     )
     captured: dict[str, object] = {}
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([], True))
     monkeypatch.setattr(
         tailnet,
         "tailnet_identity",
@@ -1232,7 +1235,7 @@ def test_local_send_by_exact_token_skips_remote_discovery_and_title_metadata(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: ([local] if handle == local.session_key else [], True),
+        lambda _root, *, handle=None, **_: ([local] if handle == local.session_key else [], True),
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._remote_discovery",
@@ -1289,7 +1292,10 @@ def test_new_local_send_after_unknown_keeps_old_event_quarantined(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: ([resolved] if handle == resolved.session_key else [], True),
+        lambda _root, *, handle=None, **_: (
+            [resolved] if handle == resolved.session_key else [],
+            True,
+        ),
     )
     monkeypatch.setattr(
         "cross_agent_chat.wire.request_socket",
@@ -1340,7 +1346,10 @@ def test_local_claude_receipt_uses_fresh_discovery_alias_after_rename(
     )
     monkeypatch.setattr(
         "cross_agent_chat.roster._local_discovery",
-        lambda _root, *, handle=None: ([resolved] if handle == resolved.session_key else [], True),
+        lambda _root, *, handle=None, **_: (
+            [resolved] if handle == resolved.session_key else [],
+            True,
+        ),
     )
     monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
@@ -1380,7 +1389,7 @@ def test_alias_send_rejects_incomplete_global_discovery(
         session_key=session_key(target.provider, target.session_id),
         remote=False,
     )
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([local], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([local], True))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], False))
 
     with pytest.raises(ChatError, match="discovery is incomplete"):
@@ -1404,7 +1413,7 @@ def test_duplicate_codex_aliases_are_ambiguous_after_complete_discovery(
         )
         for _ in range(2)
     ]
-    monkeypatch.setattr(roster, "_local_discovery", lambda _: (aliases, True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: (aliases, True))
     monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
 
     with pytest.raises(ChatError, match="ambiguous"):
@@ -2957,7 +2966,9 @@ def test_local_pre_effect_response_closes_intent_and_allows_fresh_send(
         cwd=target.cwd,
         pid=target.pid,
     )
-    monkeypatch.setattr("cross_agent_chat.roster._local_discovery", lambda _: ([resolved], True))
+    monkeypatch.setattr(
+        "cross_agent_chat.roster._local_discovery", lambda *_a, **_k: ([resolved], True)
+    )
     monkeypatch.setattr("cross_agent_chat.roster._remote_discovery", lambda *_a, **_k: ([], True))
 
     def reject(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
@@ -3129,7 +3140,7 @@ def test_disappeared_courier_closes_intent_as_pre_effect(
     monkeypatch.setattr(
         roster,
         "_local_discovery",
-        lambda _root, *, handle=None: ([target] if handle == target.session_key else [], True),
+        lambda _root, *, handle=None, **_: ([target] if handle == target.session_key else [], True),
     )
     with pytest.raises(ChatError) as error:
         sending.send(

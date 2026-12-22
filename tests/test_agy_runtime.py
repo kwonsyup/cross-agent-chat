@@ -96,9 +96,9 @@ def test_lazy_hook_registration_receive_and_send(
 
     request = {"schema_version": 1, "operation": "peers"}
     legacy = handle_broker_request(root, request, "100.64.0.2")
-    assert all(t.provider != "agy" for t in roster._targets_from_tailnet("100.64.0.2", legacy))
+    assert all(t.provider != "agy" for t in roster._targets_from_tailnet("100.64.0.2", legacy)[0])
     response = handle_broker_request(root, {**request, "include_agy": True}, "100.64.0.2")
-    targets = roster._targets_from_tailnet(
+    targets, _ = roster._targets_from_tailnet(
         "100.64.0.2",
         response,
     )

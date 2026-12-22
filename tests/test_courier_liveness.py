@@ -34,6 +34,7 @@ from cross_agent_chat import (
     sending,
     wire,
 )
+from cross_agent_chat import courier_server as courier_server_module
 from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
 from cross_agent_chat.courier_server import courier_server
 from cross_agent_chat.intents import Intent, IntentStore
@@ -246,6 +247,22 @@ def test_idle_courier_health_returns_the_live_target(
         assert target is not None
         assert target.alias == "claude@studio:project:API A"
         assert target.generation == item.generation
+    finally:
+        _stop_courier(root, item, worker)
+
+
+def test_courier_left_by_a_killed_startup_hook_serves_its_live_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _route(tmp_path)
+    root = tmp_path / "state"
+    Registry(root).upsert(item)
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(courier_server_module, "ABANDONED_STARTUP_SECONDS", 0.0)
+    worker = _start_courier(root, item)
+    try:
+        _wait_until(lambda: local_target(root, item, timeout=5.0) is not None)
+        assert Registry(root).current(item)
     finally:
         _stop_courier(root, item, worker)
 

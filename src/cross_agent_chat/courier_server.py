@@ -43,9 +43,8 @@ from cross_agent_chat.native_helper import (
     NativeHelperStore,
 )
 
-# The hook that starts a courier completes the handshake within COURIER_STARTUP_SECONDS.
-# One killed halfway would otherwise leave a courier that answers "unavailable" for as
-# long as the provider process lives, and that keeps peer discovery incomplete.
+# The hook that starts a courier completes the handshake within COURIER_STARTUP_SECONDS, or
+# stops the courier itself. Past twice that the hook was killed, so nobody else will act.
 ABANDONED_STARTUP_SECONDS: Final = couriers.COURIER_STARTUP_SECONDS * 2
 
 Request = dict[str, object]
@@ -238,8 +237,9 @@ class _CourierServer:
         try:
             while not self.stopping.is_set() and ownership._route_current(self.root, self.route):
                 if not self.bootstrapped.is_set() and time.monotonic() > abandoned_at:
-                    self.forget_route()
-                    return
+                    # The route is current and its session lives: serve it, rather than
+                    # answer "unavailable" for as long as the provider runs.
+                    self.bootstrapped.set()
                 try:
                     connection, _ = self.listener.accept()
                 except TimeoutError:
@@ -276,12 +276,6 @@ class _CourierServer:
         except BaseException:
             seat.release()
             raise
-
-    def forget_route(self) -> None:
-        route = self.route
-        Registry(self.root).remove(
-            route.provider, route.session_id, route.pid, generation=route.generation
-        )
 
     def close(self) -> None:
         if self.courier is not None:

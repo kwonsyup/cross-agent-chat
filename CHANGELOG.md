@@ -6,8 +6,8 @@
   built release and checks its SHA-256, so Git is no longer needed.
 - Listing peers takes one request per Mac. Macs on 0.6.x work with it in both
   directions; anything older must be updated.
-- A session whose startup was interrupted no longer stays half-registered. It
-  used to answer "unavailable" for as long as its provider ran and kept
+- A session whose startup was interrupted becomes reachable after 30 seconds. It
+  used to answer "unavailable" for as long as its provider ran, which also kept
   discovery incomplete.
 - `peers` includes external endpoints and always says how each peer receives.
 - Messages tell the recipient which reply instruction counts.
