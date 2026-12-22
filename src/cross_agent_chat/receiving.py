@@ -338,7 +338,7 @@ def _reply_binding_error(
             raise
         return str(error)
     if token.node_id is not None:
-        KnownBrokers(root).add({token.node_id})  # its broker has just answered
+        KnownBrokers(root).add(token.node_id)  # its broker has just answered
     return None
 
 

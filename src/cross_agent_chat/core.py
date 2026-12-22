@@ -635,26 +635,27 @@ class KnownBrokers:
     """
 
     def __init__(self, root: Path) -> None:
-        self.root = root
-        self.path = root / "known-brokers.json"
+        # One empty file per node: no lock to wait for and nothing to corrupt.
+        self.path = root / "known-brokers"
 
     def nodes(self) -> set[str]:
-        if not self.path.exists():
-            return set()
-        require_private_file(self.path)
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            raise ChatError("known broker list is invalid") from error
-        if not isinstance(raw, list) or not all(isinstance(node, str) for node in raw):
-            raise ChatError("known broker list is invalid")
-        return set(raw)
+            return {entry.name for entry in self.path.iterdir()}
+        except FileNotFoundError:
+            return set()
+        except OSError as error:
+            raise ChatError("known broker list is unavailable") from error
 
-    def add(self, nodes: set[str]) -> None:
-        if nodes <= self.nodes():
-            return
-        with state_lock(self.root, "known-brokers"):
-            atomic_json(self.path, sorted(self.nodes() | nodes))
+    def add(self, node: str) -> None:
+        """Best effort, because a send or receive in progress must not fail over it.
+
+        Only a later send by name relies on this, and that send needs the same state
+        folder to be writable for its own record.
+        """
+        if re.fullmatch(r"[A-Za-z0-9]+", node):
+            with suppress(OSError, ChatError):
+                ensure_private_dir(self.path)
+                (self.path / node).touch(mode=0o600)
 
 
 class Registry:

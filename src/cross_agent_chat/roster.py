@@ -547,7 +547,7 @@ def _ask_roster(
 
     def remember() -> None:
         if known is not None and node_id is not None:
-            known.add({node_id})
+            known.add(node_id)
 
     while True:
         try:

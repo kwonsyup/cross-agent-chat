@@ -291,13 +291,30 @@ def test_a_restarting_mac_never_counts_as_one_without_a_broker(
         assert roster._remote_discovery(tmp_path, identity=identity) == ([], False)
 
 
+def test_a_failed_contact_record_never_breaks_an_exact_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "known-brokers").write_text("not a folder")
+    known = _remote_peer()
+    payload = {"schema_version": 1, "peers": [known], "local_discovery": "complete"}
+    monkeypatch.setattr(wire_module, "request_tailnet", lambda *_a, **_k: payload)
+
+    targets, complete = roster._remote_node_targets(
+        "100.64.0.1", handle="a" * 64, node_id="nMac", known=KnownBrokers(tmp_path)
+    )
+
+    assert complete and [target.generation for target in targets] == [known["generation"]]
+    with pytest.raises(ChatError, match="known broker list"):  # a send by name is refused
+        KnownBrokers(tmp_path).nodes()
+
+
 def test_contact_by_another_session_during_discovery_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     identity = TailnetIdentity(self_node_id="nSelf", peers={"nMac": "100.64.0.1"})
 
     def request(*_a: object, **_k: object) -> dict[str, object]:
-        KnownBrokers(tmp_path).add({"nMac"})
+        KnownBrokers(tmp_path).add("nMac")
         raise ChatError("unavailable") from ConnectionRefusedError()
 
     monkeypatch.setattr(wire_module, "request_tailnet", request)
