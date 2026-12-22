@@ -83,6 +83,8 @@ class TailnetIdentity:
 def parse_tailnet_identity(text: str) -> TailnetIdentity:
     """Read self and peer stable node identities from a status response."""
     status = _parse_status(text)
+    if status.get("BackendState") not in (None, "Running"):
+        raise ChatError("Tailscale is not running")
     self_value = status.get("Self")
     self_node_id: str | None = None
     if self_value is not None:
@@ -225,21 +227,32 @@ def _ifconfig_output() -> str | None:
         return None
 
 
-def _interface_has_address(text: str, expected_address: str) -> bool:
+def _tunnel_addresses(text: str) -> list[str]:
+    """IPv4 addresses on the tunnel interfaces ``ifconfig`` lists."""
     interface = ""
+    found: list[str] = []
     for line in text.splitlines():
         if line and not line[0].isspace() and ":" in line:
             interface = line.split(":", maxsplit=1)[0]
             continue
         fields = line.split()
-        if (
-            interface.startswith("utun")
-            and len(fields) >= 2
-            and fields[0] == "inet"
-            and fields[1] == expected_address
-        ):
-            return True
-    return False
+        if interface.startswith("utun") and len(fields) >= 2 and fields[0] == "inet":
+            found.append(fields[1])
+    return found
+
+
+def tailscale_is_absent() -> bool:
+    """Whether this Mac has no Tailscale at all, so no other Mac can be reached.
+
+    A copy installed somewhere unusual still shows by the address it gives this Mac.
+    """
+    if tailscale_binary() is not None:
+        return False
+    interfaces = _ifconfig_output()
+    return interfaces is not None and not any(
+        ipaddress.ip_address(address) in TAILNET_NETWORK
+        for address in _tunnel_addresses(interfaces)
+    )
 
 
 def tailnet_identity() -> TailnetIdentity | None:
@@ -276,7 +289,7 @@ def local_tailnet_address() -> str | None:
     if address is None:
         return None
     interfaces = _ifconfig_output()
-    if interfaces is None or not _interface_has_address(interfaces, address):
+    if interfaces is None or address not in _tunnel_addresses(interfaces):
         return None
     return address
 

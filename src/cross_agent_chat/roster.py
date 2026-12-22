@@ -601,9 +601,15 @@ def _remote_discovery(
     """List peers on other Macs; ``unanswered`` collects the names of incomplete ones."""
     if identity is None:
         identity = tailnet.tailnet_identity()
-    if identity is None or not identity.peers:
-        return [], False
     known = KnownBrokers(root)
+    if identity is None:
+        # Without Tailscale there is only this Mac. Stopped or failing, it hides the others.
+        alone = tailnet.tailscale_is_absent() and not known.nodes()
+        if not alone and unanswered is not None:
+            unanswered.append("other Macs (Tailscale is not running)")
+        return [], alone
+    if not identity.peers:
+        return [], True
     skippable = identity.unverified - known.nodes()
     absent: set[str] = set()
     targets: list[Target] = []

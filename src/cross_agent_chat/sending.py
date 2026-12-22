@@ -641,7 +641,7 @@ def send(
     unanswered: list[str] = []
     remote, remote_complete = roster._remote_discovery(root, unanswered=unanswered)
     if not remote_complete:
-        missing = f" ({', '.join(unanswered)} did not fully answer)" if unanswered else ""
+        missing = f"; no full answer from {', '.join(unanswered)}" if unanswered else ""
         raise ChatError(
             f"remote peer discovery is incomplete{missing}; use an exact available recipient handle"
         )

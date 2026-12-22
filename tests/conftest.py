@@ -95,7 +95,7 @@ def _guard_subprocess_run(
 ) -> Callable[Concatenate[Command, P], R]:
     def guarded(command: Command, /, *args: P.args, **kwargs: P.kwargs) -> R:
         parts = _command_parts(command)
-        if parts and Path(parts[0]).name in {"launchctl", "lsof", "tailscale"}:
+        if parts and Path(parts[0]).name in {"ifconfig", "launchctl", "lsof", "tailscale"}:
             return cast(
                 R,
                 subprocess.CompletedProcess(parts, 113, "", "fixture service unavailable"),

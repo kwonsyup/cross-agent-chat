@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1 - 2026-12-21
+
+- On one Mac without Tailscale, or with only phones on it, discovery is now
+  complete, so sending to a session by its title works. It was always refused.
+- When Tailscale is stopped, `unanswered` says so.
+
 ## 0.7.0 - 2026-12-21
 
 - One install command: it shows the plan, asks, and installs. It downloads the
