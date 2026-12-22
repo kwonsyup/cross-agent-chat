@@ -17,6 +17,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -37,6 +38,7 @@ from cross_agent_chat.core import (
     ChatError,
     atomic_json,
     ensure_private_dir,
+    remove_retired_locks,
     require_private_file,
     valid_device,
 )
@@ -612,6 +614,22 @@ def _staged_release_owner(marker: Path) -> tuple[int, str] | None:
         return None
     match = STAGED_RELEASE_MARKER_RE.fullmatch(marker.read_text(encoding="utf-8"))
     return None if match is None else (int(match.group("pid")), match.group("identity"))
+
+
+def _running_commands() -> str:
+    """Every process's command line; an empty answer is an error, never "nothing runs"."""
+    result = subprocess.run(
+        ["/bin/ps", "-Axww", "-o", "command="],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=10.0,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout:
+        raise SettingsError("running processes could not be listed")
+    return result.stdout
 
 
 def _process_identity_digest(pid: int) -> str | None:
@@ -2734,12 +2752,8 @@ class Installer:
         shutil.rmtree(resolved)
 
     def _prune_committed_releases(self, current: Path, previous: PathSnapshot) -> None:
-        # A live route may still run a courier from an older retained runtime.
-        # Route state has no runtime path, so pruning is unsafe until all routes end.
-        from cross_agent_chat.core import Registry
-
-        if Registry(self.state).routes():
-            return
+        # Open sessions keep running couriers and MCP servers from the release they loaded.
+        processes = _running_commands()
         retained = {current.resolve()}
         if previous.kind == "symlink" and previous.target is not None:
             retained.add((self.current_runtime.parent / previous.target).resolve())
@@ -2749,6 +2763,7 @@ class Installer:
                 release.is_dir()
                 and not release.is_symlink()
                 and release.resolve() not in retained
+                and f"/{release.name}/" not in processes
                 and marker.is_file()
                 and not marker.is_symlink()
                 and marker.read_text(encoding="utf-8") == COMMITTED_RELEASE_MARKER
@@ -2911,7 +2926,12 @@ class Installer:
         if report is None:
             raise SettingsError("installation transaction did not produce a report")
         record("committed")
-        self._prune_committed_releases(final_runtime, current_snapshot)
+        try:
+            self._prune_committed_releases(final_runtime, current_snapshot)
+        except (OSError, subprocess.SubprocessError, SettingsError) as error:
+            # The install is already committed; leftover releases only cost disk space.
+            print(f"cross-agent-chat: old releases were not removed: {error}", file=sys.stderr)
+        remove_retired_locks(self.state)
         shutil.rmtree(transaction)
         _fsync_directory(self.transactions)
         return report

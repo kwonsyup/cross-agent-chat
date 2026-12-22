@@ -130,9 +130,10 @@ See [SECURITY.md](../SECURITY.md#external-endpoints) for the trust model.
   Mac what it observed.
 - `cross-agent-chat resolve EVENT_ID` records that you accept an undecided
   event's uncertainty. It does not cancel or re-send anything.
-- `chat_peers` reports `local_discovery: incomplete` when a session missed its
-  health check. Sending by alias or title is refused until discovery is
-  complete; an exact handle still works.
+- `chat_peers` reports discovery as `incomplete` when a session or Mac did not
+  answer, and names it in `unanswered`. Sending by alias or title is refused
+  until discovery is complete; an exact handle still works. A Mac that never
+  ran Cross Agent Chat does not count.
 - Detached `codex exec` sessions cannot receive; sends to them are refused
   before anything is delivered.
 - Unread messages live in

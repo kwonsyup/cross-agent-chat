@@ -229,6 +229,16 @@ def parse_claude_agents(text: str) -> list[ClaudeAgent]:
     return agents
 
 
+def session_of_process(pid: int) -> ClaudeAgent | None:
+    """The one interactive session Claude itself lists for this process, if any."""
+    raw = _claude_agent_rows(AGENTS_TIMEOUT_SECONDS)
+    rows = [item for item in raw if isinstance(item, dict) and item.get("pid") == pid]
+    if len(rows) != 1 or rows[0].get("kind") != "interactive":
+        return None
+    agents = parse_claude_agents(json.dumps(rows))
+    return agents[0] if agents else None
+
+
 def _parse_targeted_claude_agents(text: str, session_id: str) -> list[ClaudeAgent]:
     try:
         raw = json.loads(text)
@@ -271,9 +281,26 @@ def _spawn_failure_category(error: OSError) -> str:
     return type(error).__name__
 
 
+def _claude_agent_rows(timeout: float) -> list[object]:
+    try:
+        raw = json.loads(_claude_agents_output(timeout))
+    except json.JSONDecodeError as error:
+        raise ChatError("Claude agents response is invalid") from error
+    if not isinstance(raw, list):
+        raise ChatError("Claude agents response is invalid")
+    return raw
+
+
 def claude_agents(
     session_id: str | None = None, *, timeout: float = AGENTS_TIMEOUT_SECONDS
 ) -> list[ClaudeAgent]:
+    output = _claude_agents_output(timeout)
+    if session_id is None:
+        return parse_claude_agents(output)
+    return _parse_targeted_claude_agents(output, session_id)
+
+
+def _claude_agents_output(timeout: float) -> str:
     try:
         completed = subprocess.run(
             [str(claude_binary()), "agents", "--json"],
@@ -295,9 +322,7 @@ def claude_agents(
         raise ChatError(f"Claude agents preflight failed ({type(error).__name__})") from error
     if completed.returncode != 0:
         raise ChatError(f"Claude agents preflight failed (exit {completed.returncode})")
-    if session_id is None:
-        return parse_claude_agents(completed.stdout)
-    return _parse_targeted_claude_agents(completed.stdout, session_id)
+    return completed.stdout
 
 
 ADDRESSABLE_AGENT_KINDS: Final = frozenset({"interactive", "background"})

@@ -15,7 +15,7 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -614,6 +614,57 @@ def state_lock(root: Path, name: str) -> Iterator[None]:
         yield
 
 
+def registration_lock(root: Path, key: str) -> AbstractContextManager[None]:
+    """Serialize one session's registration on one of 256 shared lock files.
+
+    A lock file can never be removed safely while another process may be opening it,
+    so a file per session would accumulate forever.
+    """
+    return state_lock(root, f"register-{key[:2]}")
+
+
+def remove_retired_locks(root: Path) -> None:
+    """Delete the per-session registration locks that releases before 0.6.8 left behind."""
+    for path in root.glob(".register-*.lock"):
+        if re.fullmatch(r"\.register-[0-9a-f]{64}\.lock", path.name) is None:
+            continue
+        with suppress(OSError), path.open("w") as handle:
+            # A hook of the old release may still hold it; the next update removes it.
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path.unlink()
+
+
+class KnownBrokers:
+    """Tailnet nodes that have ever answered as a Cross Agent Chat Mac.
+
+    A device that does not answer is ignored when choosing a recipient by name only
+    if it never ran Cross Agent Chat. One that did may be restarting and could hold a
+    session with the same name, so it keeps discovery incomplete.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.path = root / "known-brokers.json"
+
+    def nodes(self) -> set[str]:
+        if not self.path.exists():
+            return set()
+        require_private_file(self.path)
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ChatError("known broker list is invalid") from error
+        if not isinstance(raw, list) or not all(isinstance(node, str) for node in raw):
+            raise ChatError("known broker list is invalid")
+        return set(raw)
+
+    def add(self, nodes: set[str]) -> None:
+        if nodes <= self.nodes():
+            return
+        with state_lock(self.root, "known-brokers"):
+            atomic_json(self.path, sorted(self.nodes() | nodes))
+
+
 class Registry:
     """Atomic, private route metadata. It never stores message bodies."""
 
@@ -902,18 +953,33 @@ class Inbox:
         key = route.logical_alias or session_key(route.provider, route.session_id)
         self.path = root / "inbox" / (key + ".jsonl")
 
-    def _read(self) -> list[dict[str, Any]]:
+    def _read(self, *, prune: bool = True) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
         require_private_file(self.path)
         try:
             rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()]
-            keep = [row for row in rows if row["created"] > time.time() - self.ttl_seconds]
+            keep = [row for row in map(self._aged, rows) if row is not None]
         except (ValueError, KeyError, TypeError) as error:
             raise ChatError("local inbox is invalid") from error
-        if len(keep) != len(rows):
+        if prune and keep != rows:
             self._write(keep)
         return keep
+
+    def _aged(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """Drop an old row, but remember that an unread message expired undelivered."""
+        age = time.time() - row["created"]
+        if age < self.ttl_seconds:
+            return row
+        unread = "message" in row or "pinned_message" in row
+        if (unread or row.get("expired")) and age < RECEIPT_RETENTION_SECONDS:
+            return {
+                "created": row["created"],
+                "digest": row["digest"],
+                "event_id": row["event_id"],
+                "expired": True,
+            }
+        return None
 
     def has_unread_locked(self) -> bool:
         return any("message" in row for row in self._read())
@@ -940,7 +1006,9 @@ class Inbox:
             if not self.path.exists():
                 atomic_bytes(self.path, b"")
 
-    def put(self, event_id: str, message: str, *, offline: bool = False) -> None:
+    def put(
+        self, event_id: str, message: str, *, offline: bool = False, pinned: bool = False
+    ) -> None:
         identifier = valid_uuid(event_id, "event id")
         body = bounded_message(message)
         digest = hashlib.sha256(body.encode()).hexdigest()
@@ -952,19 +1020,28 @@ class Inbox:
                     if row["digest"] != digest:
                         fail("inbox event conflicts with earlier content")
                     return
-            if sum("message" in row for row in rows) >= 32:
+            if sum(self._body_key(row) is not None for row in rows) >= 32:
                 fail("local inbox is full")
-            rows.append(
-                {"created": time.time(), "digest": digest, "event_id": identifier, "message": body}
-            )
+            row = {"created": time.time(), "digest": digest, "event_id": identifier}
+            # Old hooks only consume "message". They must skip exact-session
+            # mail even on rollback or while another session owns this alias.
+            if pinned:
+                row.update(generation=self.route.generation, pinned_message=body)
+            else:
+                row["message"] = body
+            rows.append(row)
             self._write(rows)
 
-    @staticmethod
-    def _messages(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    def _body_key(self, row: dict[str, Any]) -> str | None:
+        if "pinned_message" in row:
+            return "pinned_message" if row.get("generation") == self.route.generation else None
+        return "message" if "message" in row else None
+
+    def _messages(self, rows: list[dict[str, Any]]) -> list[dict[str, str]]:
         return [
-            {"event_id": row["event_id"], "message": row["message"]}
+            {"event_id": row["event_id"], "message": row[key]}
             for row in rows
-            if "message" in row
+            if (key := self._body_key(row)) is not None
         ]
 
     def peek(self) -> list[dict[str, str]]:
@@ -988,14 +1065,17 @@ class Inbox:
     def inspect(self, event_id: str) -> dict[str, object]:
         with state_lock(self.root, "routes"):
             self._owner()
-            rows = self._read()
-            pending = [row for row in rows if "message" in row]
+            rows = self._read(prune=False)
+            pending = [row for row in rows if self._body_key(row) is not None]
             match = next((row for row in rows if row["event_id"] == event_id), None)
             return {
                 "event_state": "unseen"
                 if match is None
+                or match.get("generation", self.route.generation) != self.route.generation
+                else "expired"
+                if match.get("expired")
                 else "pending"
-                if "message" in match
+                if self._body_key(match) is not None
                 else "pre_effect_rejected"
                 if match.get("rejected")
                 else "handed_off",
@@ -1017,7 +1097,9 @@ class Inbox:
             emit(messages[:1])
             for row in rows:
                 if row["event_id"] == messages[0]["event_id"]:
-                    del row["message"]
+                    key = self._body_key(row)
+                    assert key is not None
+                    del row[key]
                     break
             self._write(rows)
             return True
@@ -1742,7 +1824,9 @@ def authenticate_sender(
         matches = [item for item in routes if item.provider == provider and item.pid == parent_pid]
         if len(matches) != 1:
             hint = (
-                ": this session has no CAC route; restart it with claude --resume"
+                ": this session is not registered with Cross Agent Chat. Restart an "
+                "interactive session with claude --resume; a one-shot `claude -p` run "
+                "cannot send by itself, so send from the session that started it"
                 if provider == "claude" and not matches
                 else ""
             )

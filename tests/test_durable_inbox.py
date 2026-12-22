@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import cli, runtime
+from cross_agent_chat import claude_runtime, cli, runtime
 from cross_agent_chat.claude_runtime import ClaudeAgentUnlisted
 from cross_agent_chat.core import ChatError, Inbox, Registry, Route, session_key
 from cross_agent_chat.recipient import local_token, remote_token
@@ -104,10 +104,13 @@ def test_atomic_retry_ttl_and_concurrent_writers(
     assert event + "-message" not in inbox.path.read_text()
     with pytest.raises(ChatError, match="conflicts"):
         inbox.put(event, "other")
+    unread = inbox.peek()[0]
     later = time.time() + Inbox.ttl_seconds + 1
     monkeypatch.setattr(time, "time", lambda: later)
     assert not inbox.peek()
-    assert not inbox.path.read_bytes()
+    # The text is gone, but status can still say nobody read it.
+    assert unread["message"] not in inbox.path.read_text()
+    assert inbox.inspect(unread["event_id"])["event_state"] == "expired"
 
 
 def test_child_chat_send_and_return_to_parent(
@@ -143,6 +146,7 @@ def test_child_chat_send_and_return_to_parent(
     reg.upsert(child)
     monkeypatch.setattr(Route, "process_is_live", lambda self: True)
     monkeypatch.setattr(runtime, "_remote_discovery", lambda **kw: ([], True))
+    monkeypatch.setattr(claude_runtime, "claude_agents", lambda *_args, **_kwargs: [])
     # Hook-only routes have no open socket. MCP + transport + registry +
     # disk custody + both provider hooks otherwise run normally.
     result = cli._mcp_call_tool(
@@ -371,9 +375,23 @@ def test_registration_flag_overrides_environment_without_stealing_parent(
         raise ClaudeAgentUnlisted("unlisted")
 
     monkeypatch.setattr(runtime, "exact_agent", hidden)
+    monkeypatch.setattr(claude_runtime, "session_of_process", lambda _pid: None)
     monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
     run()
     assert Registry(root).bound_alias("shell") == parent
+
+    # /resume runs this hook before Claude's listing shows the resumed session. Claude
+    # still lists the process itself, so the session keeps its alias.
+    resumed = str(uuid4())
+    monkeypatch.setattr(
+        runtime,
+        "hook_input",
+        lambda _: {"session_id": resumed, "cwd": str(tmp_path), "source": "resume"},
+    )
+    monkeypatch.setattr(claude_runtime, "session_of_process", lambda _pid: {"name": "listed"})
+    run()
+    rebound = Registry(root).bound_alias("shell")
+    assert rebound is not None and rebound.session_id == resumed
 
 
 def test_a_child_process_does_not_inherit_its_live_parents_alias(

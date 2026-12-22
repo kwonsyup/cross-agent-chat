@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
 
@@ -70,10 +70,14 @@ class TailnetIdentity:
     ``self_node_id`` is ``Self.ID`` from ``tailscale status --json``; ``peers`` maps
     each online peer's stable id to its current IPv4. Tokens resolve only against
     this map, so a moved node still resolves and a reassigned address never does.
+    ``names`` are display names. ``unverified`` holds nodes whose OS Tailscale does
+    not report: usually not Macs, so discovery only waits for one that answers.
     """
 
     self_node_id: str | None
     peers: dict[str, str]
+    names: dict[str, str] = field(default_factory=dict)
+    unverified: frozenset[str] = frozenset()
 
 
 def parse_tailnet_identity(text: str) -> TailnetIdentity:
@@ -90,6 +94,8 @@ def parse_tailnet_identity(text: str) -> TailnetIdentity:
         raise ChatError("Tailscale status is invalid")
     peers: dict[str, str] = {}
     owners: dict[str, str] = {}
+    names: dict[str, str] = {}
+    unverified: set[str] = set()
     for value in cast(dict[object, object], peer_value).values():
         if not isinstance(value, dict):
             raise ChatError("Tailscale status is invalid")
@@ -108,7 +114,18 @@ def parse_tailnet_identity(text: str) -> TailnetIdentity:
         if node_id in peers or owners.setdefault(address, node_id) != node_id:
             raise ChatError("Tailscale status is invalid")
         peers[node_id] = address
-    return TailnetIdentity(self_node_id=self_node_id, peers=peers)
+        names[node_id] = _peer_display_name(peer, address)
+        if not peer.get("OS"):
+            unverified.add(node_id)
+    return TailnetIdentity(
+        self_node_id=self_node_id, peers=peers, names=names, unverified=frozenset(unverified)
+    )
+
+
+def _peer_display_name(peer: dict[object, object], address: str) -> str:
+    dns_name = peer.get("DNSName")
+    label = dns_name.split(".", 1)[0] if isinstance(dns_name, str) else ""
+    return label or address
 
 
 def _parse_status(text: str) -> dict[object, object]:

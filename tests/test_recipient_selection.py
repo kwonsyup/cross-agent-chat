@@ -993,7 +993,7 @@ def test_broker_partial_local_roster_cannot_make_a_remote_alias_unique(
     missing: set[str] = set()
     selected: list[str] = []
     monkeypatch.setattr(Route, "process_is_live", lambda _route: True)
-    monkeypatch.setattr(runtime, "_with_codex_titles", lambda _root, rows, _deadline: rows)
+    monkeypatch.setattr(runtime, "_with_session_titles", lambda _root, rows, _deadline: rows)
     monkeypatch.setattr(runtime, "tailnet_identity", lambda: _identity(peers={OWNER_NODE: OWNER}))
 
     def health(_path: Path, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
@@ -1067,7 +1067,7 @@ def test_legacy_node_without_coverage_keeps_rows_but_cannot_justify_alias_select
     row = _peer(REMOTE_ALIAS, "studio", handle, generation)
     selected: list[str] = []
     monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: ([], True))
-    monkeypatch.setattr(runtime, "_with_codex_titles", lambda _root, rows, _deadline: rows)
+    monkeypatch.setattr(runtime, "_with_session_titles", lambda _root, rows, _deadline: rows)
     monkeypatch.setattr(runtime, "tailnet_identity", lambda: _identity(peers={OWNER_NODE: OWNER}))
 
     def legacy(_address: str, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:

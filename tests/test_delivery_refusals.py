@@ -9,7 +9,14 @@ import pytest
 
 from cross_agent_chat import runtime
 from cross_agent_chat.claude_runtime import ClaudeSendMessageRefused
-from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.core import (
+    ChatError,
+    Inbox,
+    Registry,
+    Route,
+    UnknownDeliveryError,
+    session_key,
+)
 from cross_agent_chat.transport import remote_envelope
 
 
@@ -165,3 +172,167 @@ def test_remote_consumer_exposes_exact_cac_route_reason(
     )
 
     assert response["error"] == "remote target changed before transport acceptance"
+
+
+@pytest.mark.parametrize("reason", sorted(runtime.CLAUDE_INBOX_REASONS))
+def test_remote_native_miss_reaches_exact_claude_hook_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], reason: str
+) -> None:
+    def refused(route: Route, payload: dict[str, object]) -> dict[str, object]:
+        Inbox(tmp_path, route).prepare()
+        return {
+            "schema_version": 1,
+            "event_id": payload["event_id"],
+            "status": "PRE_EFFECT_REJECTED",
+            "provider": "claude",
+            "error": reason,
+        }
+
+    answer = _remote_delivery(tmp_path, monkeypatch, refused)
+    route = Registry(tmp_path).routes()[0]
+    assert answer["status"] == "TRANSPORT_ACCEPTED"
+    assert runtime.emit_inbox_hook(tmp_path, route, "Stop")
+    assert "controlled message" in capsys.readouterr().out
+    assert not runtime.emit_inbox_hook(tmp_path, route, "Stop")
+    assert Inbox(tmp_path, route).inspect(str(answer["event_id"]))["event_state"] == "handed_off"
+
+
+def test_pinned_inbox_never_follows_a_rebound_alias(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    original = replace(
+        Route.create(
+            provider="claude",
+            session_id=str(uuid4()),
+            device="fixture",
+            cwd=str(tmp_path),
+            pid=os.getpid(),
+        ),
+        logical_alias="fixture-reader",
+    )
+    registry = Registry(tmp_path)
+    registry.upsert(original)
+    inbox = Inbox(tmp_path, original)
+    event = str(uuid4())
+    inbox.put(event, "private fixture", pinned=True)
+    inbox.put(str(uuid4()), "alias fixture")
+    replacement = replace(original, generation=str(uuid4()))
+    registry.upsert(replacement)
+    rebound = Inbox(tmp_path, replacement)
+    assert [row["message"] for row in rebound.peek()] == ["alias fixture"]
+    assert rebound.inspect(event)["event_state"] == "unseen"
+    assert rebound.drain(lambda rows: None)
+    assert not rebound.drain(lambda rows: pytest.fail("leaked pinned message"))
+    for _ in range(32):
+        rebound.put(str(uuid4()), "fixture new session", pinned=True)
+    with pytest.raises(ChatError, match="inbox is full"):
+        rebound.put(str(uuid4()), "fixture overflow", pinned=True)
+
+
+def test_transient_health_miss_only_retries_read_only_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route = Route.create(
+        provider="codex",
+        session_id=str(uuid4()),
+        device="fixture",
+        cwd=str(tmp_path),
+        pid=os.getpid(),
+    )
+    Registry(tmp_path).upsert(route)
+    calls = []
+
+    def probe(path: Path, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+        assert payload["operation"] == "health" and payload["generation"] == route.generation
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise ChatError("fixture: unavailable")
+        return {
+            "schema_version": 1,
+            "status": "READY",
+            "alias": route.alias,
+            "generation": route.generation,
+        }
+
+    monkeypatch.setattr(runtime, "request_socket", probe)
+    assert (
+        runtime.local_targets(tmp_path, handle=session_key("codex", route.session_id))[0].alias
+        == route.alias
+    )
+    assert len(calls) == 2 and calls[1] < calls[0]
+
+
+def test_miss_refreshes_only_original_device_without_sending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cross_agent_chat.tailnet import TailnetIdentity
+
+    address = "100.64.0.11"
+    node = "nFixture"
+    identity = TailnetIdentity(self_node_id="nSelf", peers={node: address, "nOther": "100.64.0.12"})
+    monkeypatch.setattr(runtime, "tailnet_identity", lambda: identity)
+    calls = []
+
+    def broker(addr: str, payload: dict[str, object], **kwargs: object) -> dict[str, object]:
+        assert addr == address and payload["operation"] == "peers"
+        calls.append(addr)
+        return {
+            "schema_version": 1,
+            "local_discovery": "complete",
+            "peers": [
+                {
+                    "alias": "claude@fixture:project:reader",
+                    "device": "fixture",
+                    "project": "project",
+                    "provider": "claude",
+                    "status": "available",
+                    "generation": str(uuid4()),
+                    "session_key": session_key("claude", str(uuid4())),
+                }
+            ],
+        }
+
+    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    miss = runtime.RemoteSelectionMiss("fixture", node, address)
+    assert miss.choices(tmp_path)[0]["alias"] == "claude@fixture:project:reader"
+    identity.peers.clear()
+    assert miss.choices(tmp_path) == []
+    assert calls == [address]
+
+
+def test_old_native_courier_does_not_hide_pending_hook_mail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route = Route.create(
+        provider="claude",
+        session_id=str(uuid4()),
+        device="fixture",
+        cwd=str(tmp_path),
+        pid=os.getpid(),
+    )
+    Registry(tmp_path).upsert(route)
+    inbox = Inbox(tmp_path, route)
+    event = str(uuid4())
+    inbox.put(event, "fixture-body", pinned=True)
+    monkeypatch.setattr(
+        runtime,
+        "request_socket",
+        lambda *args, **kwargs: {
+            "schema_version": 1,
+            "status": "INSPECTED",
+            "generation": route.generation,
+            "courier_version": "0.6.6",
+            "courier_incarnation": str(uuid4()),
+            "event_state": "no_courier_queue",
+        },
+    )
+    fields, error = runtime._inspect_receiving_courier(tmp_path, route, event)
+    assert (
+        error is None
+        and fields
+        and fields["event_state"] == "pending"
+        and "fixture-body" not in str(fields)
+    )
+    assert inbox.drain(lambda rows: None)
+    fields, error = runtime._inspect_receiving_courier(tmp_path, route, event)
+    assert error is None and fields and fields["event_state"] == "handed_off"

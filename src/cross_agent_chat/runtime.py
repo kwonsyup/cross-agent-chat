@@ -81,6 +81,7 @@ from cross_agent_chat.core import (
     Intent,
     IntentStatus,
     IntentStore,
+    KnownBrokers,
     Provider,
     Registry,
     Route,
@@ -91,9 +92,9 @@ from cross_agent_chat.core import (
     logical_alias,
     owner_anchor_path,
     process_facts,
+    registration_lock,
     require_private_file,
     session_key,
-    state_lock,
     stored_cwd,
     valid_device,
     valid_name,
@@ -174,6 +175,8 @@ OPERATION_TIMEOUT_SECONDS: Final = 260.0
 SOURCE_INVENTORY_RETRY_MINIMUM_SECONDS: Final = 1.0
 HEALTH_TIMEOUT_SECONDS: Final = AGENTS_TIMEOUT_SECONDS + 2.0
 REMOTE_DISCOVERY_TIMEOUT_SECONDS: Final = HEALTH_TIMEOUT_SECONDS + 5.0
+# A node of unknown OS is rarely a Mac; one that is running CAC connects well within this.
+UNVERIFIED_NODE_SECONDS: Final = 0.5
 ACCEPT_TIMEOUT_SECONDS: Final = (
     2 * AGENTS_TIMEOUT_SECONDS + DISCOVERY_TIMEOUT_SECONDS + SEND_TIMEOUT_SECONDS + 5.0
 )
@@ -1535,7 +1538,13 @@ def register(
             try:
                 exact_agent(session_id, cast(str, raw["cwd"]))
             except ClaudeAgentUnlisted:
-                return None
+                # On /resume and /clear this hook runs before Claude's listing shows the
+                # new session. A process Claude lists at all is then no hidden child.
+                if (
+                    raw.get("source") not in {"resume", "clear"}
+                    or claude_runtime.session_of_process(pid) is None
+                ):
+                    return None
     shared_hook = False
     if provider == "codex":
         # Standalone sessions may outlive a stale daemon socket.
@@ -1710,7 +1719,7 @@ def register_route(
 ) -> Route:
     with (
         _registration_sigterm_scope(),
-        state_lock(root, "register-" + session_key(cast(Provider, provider), session_id)),
+        registration_lock(root, session_key(cast(Provider, provider), session_id)),
     ):
         registry = Registry(root)
         if shared_hook:
@@ -1920,7 +1929,7 @@ def _register_devin_prompt(
     cwd = devin_hook_cwd()
     with (
         _registration_sigterm_scope(),
-        state_lock(root, "register-" + session_key("devin", event.session_id)),
+        registration_lock(root, session_key("devin", event.session_id)),
     ):
         registry = Registry(root)
         registry.compact_dead()
@@ -2030,7 +2039,7 @@ def unregister_devin(pid: int, state_root_value: str | None) -> None:
     root = state_root(state_root_value)
     with (
         _registration_sigterm_scope(),
-        state_lock(root, "register-" + session_key("devin", event.session_id)),
+        registration_lock(root, session_key("devin", event.session_id)),
     ):
         # SessionEnd shares the per-session registration lock with the first trusted
         # prompt, so a delayed end cannot clear a newer generation's state, and an end
@@ -2493,6 +2502,16 @@ def _record_transport_receipt(root: Path, route: Route, response: dict[str, obje
         DeliveryReceiptStore(root).record(event_id=identifier, targets=targets)
     except (ChatError, OSError):
         pass
+
+
+# Only native failures that prove no message was submitted may use the hook.
+CLAUDE_INBOX_REASONS: Final = frozenset(
+    {
+        "Claude ListAgents discovery failed",
+        "Claude ListAgents discovery timed out",
+        "Claude SendMessage was refused before delivery",
+    }
+)
 
 
 FORWARDABLE_PRE_EFFECT_REASONS: Final = frozenset(
@@ -3380,10 +3399,11 @@ UNSUPPORTED_ROUTE: Final = _UnsupportedRoute()
 
 
 def _local_target_probe(
-    root: Path, route: Route, *, timeout: float = HEALTH_TIMEOUT_SECONDS
+    root: Path, route: Route, *, timeout: float = HEALTH_TIMEOUT_SECONDS, retry_health: bool = True
 ) -> Target | _UnsupportedRoute | None:
     if not route.cwd_is_available():
         return None
+    deadline = time.monotonic() + timeout
     try:
         response = request_socket(
             socket_path(root, route),
@@ -3402,6 +3422,13 @@ def _local_target_probe(
             timeout=timeout,
         )
     except ChatError:
+        # Health is read-only. Never retry a stale or malformed READY response.
+        if retry_health and deadline - time.monotonic() > PRE_EFFECT_RETRY_SECONDS:
+            time.sleep(PRE_EFFECT_RETRY_SECONDS)
+            if _route_current(root, route):
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    return _local_target_probe(root, route, timeout=remaining, retry_health=False)
         return None
     if (
         response.get("schema_version") == SCHEMA_VERSION
@@ -3532,19 +3559,36 @@ def _local_target(
     return target if isinstance(target, Target) else None
 
 
-def _local_discovery(
+def _discoverable_routes(
     root: Path, *, handle: str | None = None, include_devin: bool = True
-) -> tuple[list[Target], bool]:
-    """Retain healthy rows and whether every eligible local route reported."""
-    routes = [
+) -> list[Route]:
+    helpers = NativeHelperStore(root)
+    return [
         route
         for route in Registry(root).routes()
         if (handle is None or session_key(route.provider, route.session_id) == handle)
         and (include_devin or route.provider != "devin")
         and route.process_is_live()
         and route.cwd_is_available()
-        and not NativeHelperStore(root).is_helper_lineage(route)
+        and not helpers.is_helper_lineage(route)
     ]
+
+
+def _unanswered_local(root: Path, targets: list[Target]) -> list[str]:
+    """Name the live local sessions a listing is missing."""
+    answered = {target.session_key for target in targets}
+    return [
+        f"{route.logical_alias or route.alias} (this Mac)"
+        for route in _discoverable_routes(root)
+        if session_key(route.provider, route.session_id) not in answered
+    ]
+
+
+def _local_discovery(
+    root: Path, *, handle: str | None = None, include_devin: bool = True
+) -> tuple[list[Target], bool]:
+    """Retain healthy rows and whether every eligible local route reported."""
+    routes = _discoverable_routes(root, handle=handle, include_devin=include_devin)
     if not routes:
         return [], True
     deadline = time.monotonic() + LOCAL_DISCOVERY_TIMEOUT_SECONDS
@@ -3613,8 +3657,33 @@ def unsupported_local_sessions(root: Path) -> list[str]:
     return aliases
 
 
-def _with_codex_titles(root: Path, targets: list[Target], deadline: float) -> list[Target]:
+def _with_claude_titles(root: Path, targets: list[Target]) -> list[Target]:
+    """Name aliased Claude sessions; an unaliased one already carries its name in the alias."""
+    aliased = {
+        route.session_id
+        for route in Registry(root).routes()
+        if route.provider == "claude" and route.logical_alias
+    }
+    if not any(not target.remote and target.session_id in aliased for target in targets):
+        return targets
+    try:
+        names = {
+            agent["session_id"]: agent["name"]
+            for agent in claude_runtime.claude_agents(timeout=NATIVE_TITLE_TIMEOUT_SECONDS)
+        }
+    except ChatError:
+        return targets  # a title is only a hint
+    return [
+        replace(target, title=names.get(target.session_id or ""))
+        if not target.remote and target.session_id in aliased
+        else target
+        for target in targets
+    ]
+
+
+def _with_session_titles(root: Path, targets: list[Target], deadline: float) -> list[Target]:
     """Add optional title hints after courier health, never as route authority."""
+    targets = _with_claude_titles(root, targets)
     groups: dict[tuple[Path, str], list[Target]] = {}
     routes = Registry(root).routes()
     for target in targets:
@@ -3942,7 +4011,17 @@ def _remote_node_targets(
                     payload,
                     timeout=min(REMOTE_DISCOVERY_TIMEOUT_SECONDS, remaining),
                 )
-            except (ChatError, UnknownDeliveryError):
+            except ChatError as error:
+                if not isinstance(error, UnknownDeliveryError) and isinstance(
+                    error.__cause__, OSError
+                ):
+                    # The connection itself failed, so no other request shape can succeed.
+                    if isinstance(error.__cause__, ConnectionRefusedError):
+                        raise BrokerNotRunning(
+                            "Cross Agent Chat is not running on the recipient's Mac; "
+                            "nothing was delivered"
+                        ) from error
+                    return [], False
                 raw = None
                 capacity_refused = False
                 break
@@ -4075,6 +4154,18 @@ def _remote_node_targets(
     return base, False
 
 
+class BrokerNotRunning(ChatError):
+    """Nothing listens on that Mac's broker port."""
+
+
+def _broker_is_reachable(address: str) -> bool:
+    try:
+        socket.create_connection((address, TAILNET_PORT), UNVERIFIED_NODE_SECONDS).close()
+    except OSError:
+        return False
+    return True
+
+
 def _remote_discovery(
     *,
     include_delivery_mode: bool = False,
@@ -4083,14 +4174,20 @@ def _remote_discovery(
     include_devin: bool = True,
     include_external: bool = False,
     include_current_boundary: bool = False,
+    root: Path | None = None,
     identity: TailnetIdentity | None = None,
+    unanswered: list[str] | None = None,
 ) -> tuple[list[Target], bool]:
+    """List peers on other Macs; ``unanswered`` collects the names of incomplete ones."""
     if identity is None:
         identity = tailnet_identity()
     if identity is None or not identity.peers:
         return [], False
+    unverified = identity.unverified
+    known = KnownBrokers(state_root() if root is None else root)
+    ran_here = known.nodes()
+    answered: set[str] = set()
     targets: list[Target] = []
-    complete = True
     deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
     workers = ThreadPoolExecutor(max_workers=min(16, len(identity.peers)))
     metadata: _DeliveryDiscoveryOption = (
@@ -4098,9 +4195,11 @@ def _remote_discovery(
     )
     if include_current_boundary:
         metadata["include_current_boundary"] = True
-    futures = [
-        workers.submit(
-            _remote_node_targets,
+
+    def node_targets(node_id: str, address: str) -> tuple[list[Target], bool]:
+        if node_id in unverified - ran_here and not _broker_is_reachable(address):
+            return [], True
+        found, complete = _remote_node_targets(
             address,
             deadline,
             include_delivery_mode=include_delivery_mode,
@@ -4110,26 +4209,41 @@ def _remote_discovery(
             **_external_option(include_external),
             node_id=node_id,
         )
+        if found or complete:
+            answered.add(node_id)
+        return found, complete
+
+    futures = {
+        workers.submit(node_targets, node_id, address): node_id
         for node_id, address in identity.peers.items()
-    ]
+    }
+    pending = set(identity.peers)
     try:
         try:
             for future in as_completed(futures, timeout=max(0.0, deadline - time.monotonic())):
                 try:
                     discovered, node_complete = future.result()
+                except BrokerNotRunning:
+                    discovered, node_complete = [], futures[future] not in ran_here
                 except ChatError:
                     # A per-node refusal (e.g. a broker at capacity) still leaves discovery
                     # incomplete; the reason only matters on the exact-token send path.
                     discovered, node_complete = [], False
                 targets.extend(discovered)
-                complete = complete and node_complete
+                if node_complete:
+                    pending.discard(futures[future])
         except FuturesTimeoutError:
-            complete = False
+            pass
     finally:
         for future in futures:
             future.cancel()
         workers.shutdown(wait=False, cancel_futures=True)
-    return targets, complete
+    known.add(answered)
+    if unanswered is not None:
+        unanswered.extend(
+            sorted(identity.names.get(node, identity.peers[node]) for node in pending)
+        )
+    return targets, not pending
 
 
 def remote_targets(
@@ -4491,8 +4605,18 @@ def canonical_source_alias(
 
 def _source_display_title(root: Path, source: SourceIdentity, deadline: float) -> str | None:
     """Read an optional title from the existing exact owner's metadata path."""
-    if isinstance(source, ExternalEndpoint) or source.provider != "codex":
-        return None  # Their current human-readable name is already in the alias.
+    if isinstance(source, ExternalEndpoint):
+        return None  # Its human-readable name is already in the alias.
+    if source.provider == "claude" and source.logical_alias:
+        try:
+            agents = claude_runtime.claude_agents(
+                source.session_id, timeout=NATIVE_TITLE_TIMEOUT_SECONDS
+            )
+        except ChatError:
+            return None  # a title is only a hint
+        return agents[0]["name"] if len(agents) == 1 else None
+    if source.provider != "codex":
+        return None
     remaining = deadline - time.monotonic()
     if remaining <= 0 or source.profile_root is None:
         return None
@@ -4540,6 +4664,7 @@ def _send_local_target(
     event_id: str | None = None,
     source_lock_fd: int | None = None,
     parked_alias: Route | None = None,
+    durable_alias: bool = False,
 ) -> dict[str, object]:
     if target.provider == "external":
         return _send_external_target(
@@ -4615,7 +4740,12 @@ def _send_local_target(
 
     def spool(identifier: str, *, native_unavailable: bool = False) -> dict[str, object]:
         try:
-            Inbox(root, target_route).put(identifier, body, offline=parked_alias is not None)
+            Inbox(root, target_route).put(
+                identifier,
+                body,
+                offline=parked_alias is not None,
+                pinned=target_route.provider == "claude" and not durable_alias,
+            )
         except ChatError:
             store.mark(identifier, "PRE_EFFECT_REJECTED")
             raise
@@ -4700,7 +4830,7 @@ def _send_local_target(
         "provider": delivery_route.provider,
     }
     rejection = pre_effect_error(response, event_id, target.provider)
-    if hook_fallback and rejection == "Claude SendMessage was refused before delivery":
+    if hook_fallback and target.provider == "claude" and rejection in CLAUDE_INBOX_REASONS:
         return spool(event_id, native_unavailable=True)
     if rejection is not None:
         store.mark(event_id, "PRE_EFFECT_REJECTED")
@@ -4770,6 +4900,35 @@ def _send_local_token_target(
     )
 
 
+class RemoteSelectionMiss(ChatError):
+    """A pre-send miss. Native MCP may refresh this node for manual selection."""
+
+    def __init__(self, reason: str, node: str, address: str) -> None:
+        super().__init__(reason)
+        self.node = node
+        self.address = address
+
+    def choices(self, root: Path) -> list[dict[str, str]]:
+        identity = tailnet_identity()
+        if identity is None or identity.peers.get(self.node) != self.address:
+            return []
+        targets, _ = _remote_node_targets(
+            self.address,
+            include_delivery_mode=True,
+            include_delivery_mechanism=True,
+            include_devin=True,
+            include_current_boundary=True,
+            node_id=self.node,
+        )
+        return [
+            {"alias": target.alias, "provider": target.provider, "handle": handle}
+            for target in targets[:16]
+            if target.remote
+            and target.tailnet_node_id == self.node
+            and (handle := _target_handle_token(root, target)) is not None
+        ]
+
+
 def _send_remote_token_target(
     root: Path,
     source: SourceIdentity,
@@ -4819,8 +4978,10 @@ def _send_remote_token_target(
             if node_complete
             else "the selected recipient could not be verified"
         )
-        raise ChatError(
-            f"{reason}; nothing was delivered; call chat_peers and choose the recipient again"
+        raise RemoteSelectionMiss(
+            f"{reason}; nothing was delivered; call chat_peers and choose the recipient again",
+            token.node_id,
+            address,
         )
     return _send_remote_target(
         root,
@@ -4895,6 +5056,7 @@ def _bound_alias_send(
         event_id=event_id,
         source_lock_fd=source_lock_fd,
         parked_alias=parked,
+        durable_alias=True,
     )
 
 
@@ -4954,12 +5116,17 @@ def send(
         raise ChatError(
             "local peer discovery is incomplete; use an exact available recipient handle"
         )
+    unanswered: list[str] = []
     remote, remote_complete = _remote_discovery(
-        include_title=True, **_external_option(include_external)
+        root=root,
+        include_title=True,
+        unanswered=unanswered,
+        **_external_option(include_external),
     )
     if not remote_complete:
+        missing = f" ({', '.join(unanswered)} did not fully answer)" if unanswered else ""
         raise ChatError(
-            "remote peer discovery is incomplete; use an exact available recipient handle"
+            f"remote peer discovery is incomplete{missing}; use an exact available recipient handle"
         )
     exact_aliases = [
         target for target in [*local, *remote] if target.alias.casefold() == target_query.casefold()
@@ -4969,7 +5136,7 @@ def send(
     elif len(exact_aliases) > 1:
         raise ChatError("target is ambiguous or unavailable")
     else:
-        local = _with_codex_titles(root, local, deadline)
+        local = _with_session_titles(root, local, deadline)
         # Discovery can be identity-complete without being title-complete, so missing
         # Codex/endpoint titles cannot prove a name unique. Devin labels are not selectors.
         title_candidates = [
@@ -5138,10 +5305,16 @@ def _send_remote_target(
         # Older receivers report no phase; do not infer one from their generic refusal.
         if rejection == "remote destination rejected before provider effect":
             rejection = REMOTE_LEGACY_REFUSAL
-        raise ChatError(
+        detail = (
             "remote target rejected the message before provider effect: "
             f"{rejection}; nothing was delivered; event {event_id}"
         )
+        if (
+            rejection == "remote target changed before transport acceptance"
+            and target.tailnet_node_id
+        ):
+            raise RemoteSelectionMiss(detail, target.tailnet_node_id, target.tailnet_address)
+        raise ChatError(detail)
     diagnostic = unknown_delivery_diagnostic(response, event_id, target.provider)
     if diagnostic is not None:
         store.mark(event_id, "UNKNOWN_DELIVERY")
@@ -5385,6 +5558,23 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
             "provider": delivery_route.provider,
         }
         courier_rejection = pre_effect_error(response, event_id, target.provider)
+        if (
+            delivery_route.provider == "claude"
+            and courier_rejection in CLAUDE_INBOX_REASONS
+            and Inbox(root, delivery_route).path.exists()
+            and _route_current(root, delivery_route)
+        ):
+            # The receiver already authorized this exact envelope. Publish once
+            # under the generation/alias lock and retain the v1 acceptance shape
+            # for running senders that reject extra response fields.
+            try:
+                Inbox(root, delivery_route).put(event_id, message, pinned=True)
+            except OSError as error:
+                raise UnknownDeliveryError("remote inbox publication is uncertain") from error
+            _record_transport_receipt(root, delivery_route, delivery_expected)
+            with suppress(ChatError, OSError):
+                iterm2_bridge.wake_if_parked(root, delivery_route, native_wake=False)
+            return delivery_expected
         if courier_rejection is not None:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -5613,7 +5803,13 @@ def _devin_display_title(key: str) -> str:
 
 def peer_title_metadata(items: list[dict[str, str]]) -> dict[str, object]:
     """Report whether title search covered every provider that exposes titles."""
-    candidates = [item for item in items if item.get("provider") in {"codex", "external"}]
+    candidates = [
+        item
+        for item in items
+        if item.get("provider") in {"codex", "external"}
+        # An unaliased Claude session carries its name in the alias itself.
+        or (item.get("provider") == "claude" and not item["alias"].startswith("claude@"))
+    ]
     missing = sum(not item.get("title") for item in candidates)
     return {
         "status": "complete" if missing == 0 else "incomplete",
@@ -5652,6 +5848,7 @@ def peers(
     deadline = time.monotonic() + (
         REMOTE_DISCOVERY_TIMEOUT_SECONDS if include_remote else LOCAL_DISCOVERY_TIMEOUT_SECONDS
     )
+    unanswered: list[str] = []
     if include_remote:
         identity = tailnet_identity()
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -5667,7 +5864,9 @@ def peers(
                     if not internal or include_current_boundary
                     else {}
                 ),
+                root=root,
                 identity=identity,
+                unanswered=unanswered,
                 **_external_option(include_external),
             )
             remote_targets, remote_complete = remote.result()
@@ -5681,6 +5880,8 @@ def peers(
     else:
         targets, local_complete = _local_discovery(root, handle=handle, **local_scope)
         remote_discovery = "not_requested"
+    if not internal and not local_complete:
+        unanswered[:0] = _unanswered_local(root, targets)
     external_discovery = "not_requested"
     if include_external:
         try:
@@ -5700,7 +5901,7 @@ def peers(
         raise ChatError("peer discovery returned duplicate handles")
     targets = sorted(targets, key=lambda target: (target.alias.casefold(), target.session_key))
     if display_titles:
-        targets = _with_codex_titles(root, targets, deadline)
+        targets = _with_session_titles(root, targets, deadline)
     items: list[dict[str, str]] = []
     for target in targets:
         token = None if internal else _target_handle_token(root, target)
@@ -5758,6 +5959,8 @@ def peers(
         result["local_discovery"] = "complete" if local_complete else "incomplete"
     if not internal:
         result["remote_discovery"] = remote_discovery
+        if unanswered:
+            result["unanswered"] = unanswered
         if include_external and external_discovery == "unavailable":
             result["external_discovery"] = external_discovery
     return result
@@ -6279,7 +6482,7 @@ INSPECT_TIMEOUT_SECONDS: Final = 1.0
 ReceivingObserver = Literal["original_courier", "native_helper"]
 
 _COURIER_EVENT_STATES: Final = frozenset(
-    {"pending", "handed_off", "unseen", "no_courier_queue", "pre_effect_rejected"}
+    {"pending", "handed_off", "unseen", "expired", "no_courier_queue", "pre_effect_rejected"}
 )
 # The failure tokens a remote inspect answer may carry; the requester maps each
 # to its own prose, so a peer can never inject body text into a status read.
@@ -6440,6 +6643,17 @@ def _inspect_receiving_courier(
         "courier_version": response["courier_version"],
         "courier_incarnation": response["courier_incarnation"],
     }
+    if state == "no_courier_queue" and route.provider == "claude":
+        # Existing Claude couriers know only native sends. Check the receiver's
+        # hook inbox before inferring provider handoff from transport acceptance.
+        inbox = Inbox(root, route)
+        if inbox.path.exists():
+            try:
+                queued = inbox.inspect(event_id)
+            except (ChatError, OSError):
+                return None, "observation_invalid"
+            if queued["event_state"] != "unseen":
+                return {**fields, **queued}, None
     if "pending_count" in response:
         fields["pending_count"] = response["pending_count"]
         fields["oldest_pending_age_seconds"] = response["oldest_pending_age_seconds"]
@@ -6530,6 +6744,9 @@ def _receiving_state_observation(
             "whether the provider took custody or the original session consumed "
             f"the event; {_RECEIVER_CHECK_ACTION}"
         )
+    elif state == "expired":
+        observation["stage"] = "expired"
+        observation["detail"] = "nobody read the message within seven days, so it was deleted"
     elif state == "unseen":
         observation["stage"] = "unknown"
         observation["reason"] = "no_courier_record"
@@ -7222,20 +7439,43 @@ def _ancestor_routes(
         yield from matches
 
 
-def _installed_native_claude_caller(pid: int) -> bool:
-    # A native child may start its MCP server without the child marker. Use
-    # the account's installed executable, independent of caller-supplied env.
+def _installed_claude_caller(pid: int) -> bool:
+    """Whether this process runs the installed Claude Code, however it was installed.
+
+    A child may start its MCP server without the child marker, so its executable is
+    the evidence that it is Claude and not another harness reading Claude's config.
+    """
+    invoker = _hook_invoker_binary(pid)
+    if invoker is None:
+        return False
     try:
         home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-        installed = (home / ".local/bin/claude").resolve(strict=True)
-        if installed.parent != (home / ".local/share/claude/versions").resolve(strict=True):
-            return False
-        if _hook_invoker_binary(pid) != installed:
-            return False
-        image = installed.stat()
-        return _owner_image_vnode(pid) == (image.st_dev, image.st_ino)
-    except (ChatError, KeyError, OSError, RuntimeError):
+        # Fixed places only: PATH and other variables belong to the caller.
+        installs = (
+            home / ".local/bin/claude",
+            Path("/opt/homebrew/bin/claude"),
+            Path("/usr/local/bin/claude"),
+        )
+        binary = next(path for path in installs if path.exists()).resolve(strict=True)
+        image = binary.stat()
+        return invoker == binary and _owner_image_vnode(pid) == (image.st_dev, image.st_ino)
+    except (ChatError, KeyError, OSError, RuntimeError, StopIteration):
         return False
+
+
+def runs_inside_claude(pid: int) -> bool:
+    """Whether a live ancestor process is Claude Code itself."""
+    for _ in range(32):
+        try:
+            facts = process_facts(pid)
+        except OSError:
+            return False
+        if facts is None or facts.ppid <= 1:
+            return False
+        pid = facts.ppid
+        if _installed_claude_caller(pid):
+            return True
+    return False
 
 
 def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) -> Route | None:
@@ -7251,11 +7491,7 @@ def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) 
     selected = None
     nested = False
     for route in _ancestor_routes(root, provider, pid):
-        if (
-            not nested
-            and not claude_runtime.child_session()
-            and not _installed_native_claude_caller(pid)
-        ):
+        if not nested and not claude_runtime.child_session() and not _installed_claude_caller(pid):
             return None
         nested = True
         try:

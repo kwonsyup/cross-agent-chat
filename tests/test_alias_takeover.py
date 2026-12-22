@@ -21,7 +21,6 @@ from cross_agent_chat.core import (
     ChatError,
     Registry,
     Route,
-    authenticate_sender,
     process_birth,
     process_facts,
 )
@@ -145,15 +144,6 @@ def test_registration_racing_a_live_holder_registers_without_the_alias(
     assert Registry(root).bound_alias(ALIAS) == holder
     registered = [r for r in Registry(root).routes() if r.session_id == session]
     assert len(registered) == 1 and registered[0].logical_alias is None
-
-
-def test_a_sender_without_a_route_is_told_how_to_recover() -> None:
-    with pytest.raises(
-        ChatError,
-        match=r"^exact Claude sender is unavailable: this session has no CAC route; "
-        r"restart it with claude --resume$",
-    ):
-        authenticate_sender([], "claude", os.getpid(), None)
 
 
 def test_a_zombie_holder_gives_up_its_alias(
