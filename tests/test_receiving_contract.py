@@ -960,8 +960,7 @@ def test_status_recipient_asks_only_the_node_that_presented_the_target(
 def test_status_recipient_mismatch_refuses_before_any_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A token for another handle, generation, or scope is refused before the
-    tailnet is even read."""
+    """A token for another conversation or scope is refused before the tailnet is read."""
     root = tmp_path / "state"
     source = _route(root, tmp_path)
     _store, target, event_id = _remote_intent(root, source, tmp_path)
@@ -979,17 +978,16 @@ def test_status_recipient_mismatch_refuses_before_any_probe(
     wrong_handle = remote_token("nTarget", "b" * 64, target.generation)
     with pytest.raises(ChatError, match="recorded target"):
         tracking.owner_event_status(root, event_id, recipient=wrong_handle)
-    wrong_generation = remote_token(
-        "nTarget", session_key(target.provider, target.session_id), str(uuid4())
-    )
-    with pytest.raises(ChatError, match="recorded target"):
-        tracking.owner_event_status(root, event_id, recipient=wrong_generation)
     local = local_token(root, session_key(target.provider, target.session_id), target.generation)
     with pytest.raises(ChatError, match="remote recipient handle"):
         tracking.owner_event_status(root, event_id, recipient=local)
     with pytest.raises(ChatError):
         tracking.owner_event_status(root, event_id, recipient="not-a-token")
     assert probed == []
+    # An address from before the conversation restarted still names it.
+    earlier = remote_token("nTarget", session_key(target.provider, target.session_id), str(uuid4()))
+    tracking.owner_event_status(root, event_id, recipient=earlier)
+    assert probed == ["identity"]
 
 
 @pytest.mark.parametrize(
