@@ -97,6 +97,14 @@ def test_bridge_remains_inert_without_private_enabled_marker_and_pane(
         ("codex", ["", "\u203a ", "part of a multiline draft"], 2, False),
         ("claude", ["──────", "\u276f ", "──────"], 2, True),
         ("devin", ["", "> ", "──────"], 2, True),
+        ("devin", ["", "\u276d " + bridge.DEVIN_HINT, "──────"], 2, True),
+        ("devin", ["", "\u276d Ask Devin to review my draft", "──────"], 2, False),
+        ("devin", ["", "\u276d draft", "──────"], 2, False),
+        ("devin", ["", "\u276d " + bridge.DEVIN_HINT, "──────"], 9, False),
+        ("grok", ["  ╭────╮", "  │ \u276f    │", "  ╰── Grok 4.7 ─╯"], 6, True),
+        ("grok", ["  ╭────╮", "  │ \u276f hi │", "  ╰── Grok 4.7 ─╯"], 6, False),
+        ("grok", ["  ╭────╮", "  │ \u276f    │", "  │ draft  │"], 6, False),
+        ("grok", ["  ╭────╮", "  │ \u276f    │", "  ╰── Grok 4.7 ─╯"], 0, False),
         ("shell", ["──────", "$ ", "──────"], 2, False),
     ],
 )
@@ -258,3 +266,19 @@ def test_only_the_provider_or_its_foreground_sleep_inhibitor_can_own_input(
     monkeypatch.setattr(ownership, "_hook_invoker_binary", lambda pid: Path(executable))
     monkeypatch.setattr(bridge, "process_facts", lambda pid: ProcessFacts(parent, 1, 0))
     assert bridge._foreground_job(route, str(job), "/dev/ttys012") is expected
+
+
+@pytest.mark.parametrize(("window", "expected"), [("/bin/devin", True), ("/bin/zsh", False)])
+def test_a_window_whose_engine_is_a_child_of_the_same_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, window: str, expected: bool
+) -> None:
+    route = replace(_route(tmp_path), pid=20)
+    monkeypatch.setattr(bridge, "_foreground", lambda _pid, _tty: True)
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 10)
+    monkeypatch.setattr(
+        ownership,
+        "_hook_invoker_binary",
+        lambda pid: Path("/bin/devin") if pid == 20 else Path(window),
+    )
+    monkeypatch.setattr(bridge, "process_facts", lambda _pid: ProcessFacts(10, 1, 0))
+    assert bridge._foreground_job(route, "10", "/dev/ttys012") is expected

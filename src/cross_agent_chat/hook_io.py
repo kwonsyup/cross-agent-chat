@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Final, cast
 
-from cross_agent_chat import devin, ownership
+from cross_agent_chat import devin, grok, ownership
 from cross_agent_chat.codex import CodexConsumerKind, hook_context
 from cross_agent_chat.core import ChatError, Inbox, Route, canonical_cwd, stored_cwd, valid_uuid
 
@@ -87,17 +87,17 @@ def hook_input(expected_event: str) -> dict[str, object]:
     return cast(dict[str, object], raw)
 
 
-def _devin_hook_invocation(pid: int) -> bool:
-    """Whether the harness process that invoked this hook is a Devin binary.
+def _borrowed_claude_hook(pid: int) -> bool:
+    """Whether another tool ran this Claude hook: Devin and Grok read Claude's settings.
 
-    Devin imports the installed Claude hooks via ``read_config_from``. The invoker's
+    Registering it would list that tool as a Claude session that never answers. The invoker's
     executable, not an inherited environment variable, identifies the harness, so a
-    Claude session nested under Devin still registers as itself.
+    Claude session nested under either still registers as itself.
     """
     binary = ownership._hook_invoker_binary(pid)
     if binary is None:
         return False
-    if binary.name == "devin":
+    if binary.name == "devin" or grok.is_grok(binary):
         return True
     try:
         return binary in devin.devin_binaries()

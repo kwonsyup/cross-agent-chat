@@ -73,7 +73,7 @@ def detached_pid() -> Iterator[int]:
 def registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_TEAM_NAME", raising=False)
-    monkeypatch.setattr(hook_io, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(hook_io, "_borrowed_claude_hook", lambda pid: False)
     monkeypatch.setattr(couriers, "_spawn_courier", lambda *args: None)
     monkeypatch.setattr(ownership, "_owner_anchor_document", lambda *args: None)
     monkeypatch.setattr(ownership, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))

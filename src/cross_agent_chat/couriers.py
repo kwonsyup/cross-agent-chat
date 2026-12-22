@@ -102,6 +102,7 @@ NATIVE_TITLE_TIMEOUT_SECONDS: Final = 2.0
 DeliveryMode = Literal[
     "agy_acp_hosted",
     "agy_invocation_bound",
+    "grok_hook_bound",
     "claude_native_cross_session",
     "codex_stop_bound",
     "codex_experimental_queue",
@@ -114,6 +115,7 @@ DeliveryMode = Literal[
 
 DeliveryMechanism = Literal[
     "agy_hook",
+    "grok_hook",
     "claude_native",
     "native_helper",
     "direct_queue",
@@ -556,7 +558,7 @@ def courier_accept(
             if courier is None:
                 raise ChatError("Codex courier is unavailable")
             return courier.accept(identifier, body)
-        if route.provider in {"devin", "agy"}:
+        if route.provider in {"devin", "agy", "grok"}:
             if courier is None:
                 raise ChatError(f"{route.provider.title()} inbox is unavailable")
             return courier.accept(identifier, body)
@@ -710,6 +712,8 @@ def _delivery_mode(
         return "claude_native_cross_session"
     if route.provider == "agy":
         return "agy_invocation_bound"
+    if route.provider == "grok":
+        return "grok_hook_bound"
     if route.provider == "devin":
         return "devin_stop_or_prompt_bound"
     return (
@@ -728,6 +732,8 @@ def _delivery_mechanism(
         return "claude_native"
     if route.provider == "agy":
         return "agy_hook"
+    if route.provider == "grok":
+        return "grok_hook"
     if route.provider == "devin":
         return "devin_prompt_bound"
     if native_helper:

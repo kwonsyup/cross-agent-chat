@@ -10,7 +10,6 @@ from pathlib import Path
 from cross_agent_chat import iterm2_bridge
 from cross_agent_chat.codex import hook_context
 from cross_agent_chat.core import AliasInUse, ChatError, Inbox, Registry, canonical_cwd, valid_uuid
-from cross_agent_chat.devin import process_facts
 
 HOOK_OPERATIONS = {
     "SessionStart": "register",
@@ -29,23 +28,9 @@ def binary() -> Path:
 
 
 def owner_pid(pid: int) -> int | None:
-    """The nearest installed CLI in the hook or MCP server's same-user ancestry."""
-    from cross_agent_chat.ownership import _hook_invoker_binary
+    from cross_agent_chat.ownership import nearest_owner
 
-    try:
-        executable = binary()
-        for _ in range(16):
-            if pid <= 1:
-                break
-            facts = process_facts(pid)
-            if facts is None:
-                break
-            if _hook_invoker_binary(pid) == executable:
-                return pid
-            pid = facts.ppid
-    except (ChatError, OSError):
-        pass
-    return None
+    return nearest_owner(pid, lambda executable: executable == binary())
 
 
 def hook(operation: str, device: str, pid: int, state_root_value: str | None) -> None:

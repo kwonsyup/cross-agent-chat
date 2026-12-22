@@ -135,7 +135,7 @@ def canonical_source_alias(
         raise ChatError("sender route changed before transport acceptance")
     if isinstance(source, ExternalEndpoint):
         return source.alias
-    if source.provider in {"codex", "devin", "agy"}:
+    if source.provider in {"codex", "devin", "agy", "grok"}:
         return source.logical_alias or source.alias
     attempt_timeout = (
         AGENTS_TIMEOUT_SECONDS

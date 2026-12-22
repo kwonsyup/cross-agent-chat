@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from cross_agent_chat import core
 from cross_agent_chat.core import (
+    PROVIDERS,
     RECEIPT_RETENTION_SECONDS,
     SCHEMA_VERSION,
     UUID_RE,
@@ -690,7 +691,7 @@ class DeliveryReceiptStore:
                 and re.fullmatch(r"[0-9a-f]{64}", target["target_key"]) is not None
                 and isinstance(target["target_generation"], str)
                 and UUID_RE.fullmatch(target["target_generation"]) is not None
-                and target["provider"] in {"claude", "codex", "devin", "agy"}
+                and target["provider"] in PROVIDERS
                 for target in raw["targets"]
             )
             or not isinstance(raw.get("recorded_at"), str)

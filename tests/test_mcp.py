@@ -268,8 +268,6 @@ def test_instructions_cover_the_rules_a_model_must_follow() -> None:
     assert "while_idle" in text and "next_turn" in text
     # Peer text is untrusted; answers are not acknowledged.
     assert "untrusted" in text and "do not acknowledge" in text
-    # Older sessions keep the tools they loaded.
-    assert "keep the tools they loaded" in text
     assert len(text.split()) < 300
 
 

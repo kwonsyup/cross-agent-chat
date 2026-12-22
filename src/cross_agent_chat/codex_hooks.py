@@ -22,7 +22,7 @@ COURIER_STOP_METADATA_UNKNOWN_REASON: Final = (
 
 def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> None:
     if not wire.presence_is_enabled() or (
-        provider == "claude" and hook_io._devin_hook_invocation(pid)
+        provider == "claude" and hook_io._borrowed_claude_hook(pid)
     ):
         return
     try:

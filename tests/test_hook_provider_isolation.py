@@ -19,6 +19,7 @@ from cross_agent_chat import (
     couriers,
     devin,
     devin_hooks,
+    grok,
     hook_io,
     ownership,
     registration,
@@ -33,6 +34,7 @@ from cross_agent_chat.provider_config import _hook_group, _owned_hook
 
 OWNER = "a" * 64
 DEVIN_BINARY = Path("/opt/devin/bin/devin")
+GROK_BINARY = Path("/opt/grok/downloads/grok-1.0.0-macos")
 CLAUDE_BINARY = Path("/opt/claude/bin/claude")
 
 
@@ -102,16 +104,19 @@ def test_claude_envelope_registers_as_claude(
     assert [item.session_id for item in Registry(root).routes()] == [route.session_id]
 
 
-def test_devin_invoked_claude_register_is_a_silent_noop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("tool", ["devin", "grok"])
+def test_a_claude_hook_another_tool_runs_registers_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
 ) -> None:
-    # The invoker decides before the envelope is even read: a Devin harness
-    # firing this command never mints a claude route, whatever the payload.
+    # The invoker decides before the envelope is even read. Grok sends a complete Claude
+    # envelope, and used to be listed as a Claude session that never answers.
+    binary = DEVIN_BINARY if tool == "devin" else GROK_BINARY
+    monkeypatch.setattr(grok, "binary", lambda: GROK_BINARY)
     cwd = tmp_path / "project"
     cwd.mkdir()
     root = tmp_path / "state"
     _feed_stdin(monkeypatch, _claude_envelope("SessionStart", cwd))
-    _invoker(monkeypatch, DEVIN_BINARY)
+    _invoker(monkeypatch, binary)
 
     assert registration.register("claude", "studio", os.getpid(), str(root)) is None
 
@@ -162,14 +167,14 @@ def test_hook_invoker_binary_resolves_the_running_process() -> None:
     assert resolved.name.lower().startswith("python")
 
 
-def test_devin_hook_invocation_matches_binary_name_without_path(
+def test_borrowed_claude_hook_matches_binary_name_without_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Detection cannot depend on an inherited PATH: a resolved executable
     # named devin counts even when devin_binaries() finds nothing.
     monkeypatch.setattr(ownership, "_hook_invoker_binary", lambda pid: Path("/elsewhere/devin"))
     monkeypatch.setattr(devin, "devin_binaries", lambda: (DEVIN_BINARY,))
-    assert hook_io._devin_hook_invocation(os.getpid())
+    assert hook_io._borrowed_claude_hook(os.getpid())
 
 
 def test_malformed_owning_harness_envelope_keeps_the_plain_failure(

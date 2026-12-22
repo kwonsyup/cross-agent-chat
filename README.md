@@ -1,7 +1,7 @@
 # Cross Agent Chat
 
-Let the Claude Code, Codex, Antigravity (`agy`) and Devin sessions you already
-run on your Macs ask each other for work and get the answer back where they
+Let the Claude Code, Codex, Antigravity (`agy`), Devin and Grok sessions you
+already run on your Macs ask each other for work and get the answer back where they
 asked. It reuses your existing provider logins: there is no new account, server
 or peer list to maintain.
 
@@ -14,8 +14,8 @@ conversation.
 
 ## Requirements
 
-- macOS, and at least one of Claude Code, Codex, Antigravity CLI or
-  Devin already installed and signed in.
+- macOS, and at least one of Claude Code, Codex, Antigravity CLI, Devin or
+  Grok CLI already installed and signed in.
 - Python 3.11+ or [`uv`](https://docs.astral.sh/uv/). If neither is present,
   the installer bootstraps `uv`.
 - For more than one Mac: [Tailscale](https://tailscale.com) connecting them.
@@ -39,12 +39,12 @@ Options (environment variables):
 
 | Variable | Effect |
 | --- | --- |
-| `CROSS_AGENT_CHAT_PROVIDERS=claude,codex` | Integrate only these providers (`claude`, `codex`, `agy`, `devin`). |
+| `CROSS_AGENT_CHAT_PROVIDERS=claude,codex` | Integrate only these providers (`claude`, `codex`, `agy`, `devin`, `grok`). |
 | `CROSS_AGENT_CHAT_VERSION=X.Y.Z` | Install that release instead of the latest. |
 | `CROSS_AGENT_CHAT_DEVICE=studio` | Name this Mac in peer listings. |
 
-New sessions pick up Cross Agent Chat. Sessions that were already open keep
-what they loaded: restart (or resume) them when convenient. Codex may ask you
+New sessions pick up Cross Agent Chat. After the first install, restart (or
+resume) sessions that were already open; later updates reach them by themselves. Codex may ask you
 once to review the new hooks (`/hooks` in the CLI).
 
 Check the result:
@@ -85,14 +85,16 @@ session off the peer list, start it with `CROSS_AGENT_CHAT_PRESENCE=off`.
 | Codex Desktop | Through a managed helper that hands the message to the original thread. |
 | Antigravity CLI | At its next turn; a session that has just gone idle is asked to continue. |
 | Devin | At the next tool call, turn end or prompt; while idle when started through [Devin Desktop's ACP entry](docs/guide.md#devin-desktop). |
+| Grok CLI | After its next tool call, or when its turn ends. |
 
 Unread messages wait in a private local inbox and are delivered at the next
-opportunity. The optional [iTerm2 wake](docs/guide.md#iterm2-wake) can nudge
-an idle terminal session.
+opportunity. In iTerm2, turn on the [iTerm2 wake](docs/guide.md#iterm2-wake) so
+an idle Antigravity, Devin or Grok session answers without you typing there.
 
 ## Update and uninstall
 
-To update, run the install command again. To remove everything Cross Agent
+To update, run the install command again. If you add another of these tools
+later, `cross-agent-chat doctor` prints the command that connects it. To remove everything Cross Agent
 Chat added and restore the previous settings:
 
 ```sh

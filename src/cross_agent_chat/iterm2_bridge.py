@@ -28,6 +28,7 @@ from cross_agent_chat.core import (
 
 CUE = "Check cross-agent-chat inbox"
 MARKER = "iterm2-bridge.enabled"
+DEVIN_HINT = "Ask Devin to build features, fix bugs, or work on your code"
 _SESSION = re.compile(
     r"(?:w\d+t\d+p\d+:)?([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})", re.IGNORECASE
 )
@@ -83,7 +84,7 @@ def _call(root: Path, route: Route, operation: str, identifier: str) -> bool:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2,
+                timeout=3,
                 check=False,
             ).returncode
             == 0
@@ -147,14 +148,18 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
     if provider == "agy":
         # iTerm2 represents an unoccupied terminal cell with NUL. Keep its column.
         line = line.replace("\x00", " ")
-    glyphs = {"agy": ">", "claude": "❯", "codex": "›", "devin": "❯>"}.get(provider, "")  # noqa: RUF001
+    if provider == "grok":
+        return _empty_boxed_prompt(line, screen, y)
+    glyphs = {"agy": ">", "claude": "❯", "codex": "›", "devin": "❭❯>"}.get(provider, "")  # noqa: RUF001
     stripped = line.lstrip(" ")
     if not stripped or stripped[0] not in glyphs:
         return False
     start = len(line) - len(stripped) + 2
     if screen.cursor_coord.x != start:
         return False
-    tail = stripped[1:].strip()
+    tail = stripped[1:].replace("\x00", " ").strip()
+    if provider == "devin" and tail == DEVIN_HINT:
+        tail = ""  # shown only while the editor is empty, behind a cursor at its start
     if provider == "agy":
         if y == 0 or y + 1 >= screen.number_of_lines:
             return False
@@ -178,6 +183,16 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
                 "? for shortcuts"
             )
     return False
+
+
+def _empty_boxed_prompt(line: str, screen: Any, y: int) -> bool:
+    """Grok's editor: one row holding only the prompt sign, right above the box's bottom."""
+    row = line.replace("\x00", " ")
+    match = re.fullmatch(r"( *│ ❯ ) *│ *", row)  # noqa: RUF001
+    if match is None or screen.cursor_coord.x != len(match[1]) or y + 1 >= screen.number_of_lines:
+        return False
+    below = str(screen.line(y + 1).string).replace("\x00", " ").strip()
+    return below.startswith("╰─") and below.endswith("╯")
 
 
 def _foreground(pid: int, tty: object) -> bool:
@@ -217,6 +232,10 @@ def _foreground_job(route: Route, job: object, tty: object) -> bool:
     with suppress(OSError):
         if os.getpgid(helper_pid) != os.getpgid(pid):
             return False
+        own = process_facts(pid)
+        if own is not None and own.ppid == helper_pid:
+            # Devin's window runs the session's engine as a child of the same program.
+            return _hook_invoker_binary(helper_pid) == _hook_invoker_binary(pid)
         if _hook_invoker_binary(helper_pid) != Path("/usr/bin/caffeinate"):
             return False
         facts = process_facts(helper_pid)
@@ -297,8 +316,21 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
                 _pane_path(root, route),
                 {**pane, "parked": False, "wake_event": messages[0]["event_id"]},
             )
-            await session.async_send_text(CUE + "\r", suppress_broadcast=True)
-            return True
+            # Devin takes text and Return arriving together for a paste and does not submit it.
+            together = route.provider != "devin"
+            await session.async_send_text(CUE + "\r" * together, suppress_broadcast=True)
+    if not together:
+        await asyncio.sleep(0.3)
+        async with api.Transaction(connection):
+            screen = await session.async_get_screen_contents()
+            y = screen.cursor_coord.y - screen.windowed_coord_range.coordRange.start.y
+            typed = screen.line(y).string.replace("\x00", " ").strip()
+            job = await session.async_get_variable("jobPid")
+            tty = await session.async_get_variable("tty")
+            if typed[1:] != " " + CUE or not _foreground_job(route, job, tty):
+                return False  # someone is typing; the message waits for their next prompt
+            await session.async_send_text("\r", suppress_broadcast=True)
+    return True
 
 
 async def _run(op: str, root: Path, generation: str, ident: str) -> bool:

@@ -206,7 +206,7 @@ def test_devin_registry_is_separate_from_legacy_route_file(tmp_path: Path) -> No
 
     assert registry.routes() == [devin]
     assert json.loads(registry.path.read_text()) == []
-    stored = json.loads(registry.devin_path.read_text())
+    stored = json.loads(registry.own_paths["devin"].read_text())
     assert stored[0]["provider"] == "devin"
 
     # An older reader loads routes.json directly and keeps its Claude/Codex-only

@@ -9,13 +9,14 @@ import re
 import shlex
 from collections.abc import MutableMapping
 from pathlib import Path
-from typing import Final, cast
+from typing import Any, Final, cast
 
 import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from cross_agent_chat.agy import HOOK_OPERATIONS as AGY_HOOK_OPERATIONS
 from cross_agent_chat.config_files import SettingsError
+from cross_agent_chat.grok import HOOK_OPERATIONS as GROK_HOOK_OPERATIONS
 from cross_agent_chat.native_helper import (
     NATIVE_BOOTSTRAP_MATCHER,
     NATIVE_CREATE_TOOL,
@@ -69,6 +70,9 @@ def _hook_command(
     codex_native_queue: bool = False,
 ) -> str:
     binary = shlex.quote(str(executable))
+    if provider == "grok":
+        operation = GROK_HOOK_OPERATIONS[event]
+        return f'{binary} _grok-{operation} --device {shlex.quote(device)} --pid "$PPID"'
     native_queue = (
         f"{NATIVE_QUEUE_ENV_VAR}={NATIVE_QUEUE_ENV_VALUE} "
         if provider == "codex" and codex_native_queue
@@ -153,6 +157,7 @@ def _owned_hook(value: object) -> bool:
             "_devin-pretool",
             "_devin-posttool",
             "_native-startup",
+            *(f"_grok-{operation}" for operation in GROK_HOOK_OPERATIONS.values()),
         }
     )
 
@@ -195,6 +200,8 @@ def _hook_timeout(provider: str, event: str) -> int:
         ("claude", "SessionStart"),
         ("devin", "SessionStart"),
         ("devin", "UserPromptSubmit"),
+        ("grok", "SessionStart"),
+        ("grok", "UserPromptSubmit"),
     }:
         return REGISTRATION_HOOK_TIMEOUT_SECONDS
     return 5
@@ -658,14 +665,52 @@ def _retain_matching_owned_command_hook_trust(
     return tomlkit.dumps(document)
 
 
-def _remove_owned_codex_server(text: str) -> str:
+def _toml_servers(text: str, owner: str) -> tuple[tomlkit.TOMLDocument, MutableMapping[str, Any]]:
     try:
         document = tomlkit.parse(text)
     except TOMLKitError as error:
-        raise SettingsError("Codex config.toml is invalid") from error
+        raise SettingsError(f"{owner} config.toml is invalid") from error
     servers = document.get("mcp_servers")
-    if isinstance(servers, MutableMapping):
-        servers.pop(SERVER_NAME, None)
-    elif servers is not None:
-        raise SettingsError("Codex mcp_servers must be a table")
+    if servers is None:
+        return document, {}
+    if not isinstance(servers, MutableMapping):
+        raise SettingsError(f"{owner} mcp_servers must be a table")
+    return document, servers
+
+
+def _remove_owned_codex_server(text: str) -> str:
+    document, servers = _toml_servers(text, "Codex")
+    servers.pop(SERVER_NAME, None)
     return tomlkit.dumps(document)
+
+
+def _grok_config(text: str, server: dict[str, object] | None) -> str:
+    """Grok's config.toml with this server set, or removed when ``server`` is None."""
+    document, servers = _toml_servers(text, "Grok")
+    current = servers.get(SERVER_NAME)
+    if server is None:
+        if _runs_this_server(current):
+            del servers[SERVER_NAME]
+        if "mcp_servers" in document and not servers:
+            del document["mcp_servers"]
+        rest = tomlkit.dumps(document).rstrip("\n")  # drop the blank line that set it apart
+        return rest + "\n" if rest else ""
+    disabled = document.get("disabled_mcp_servers")
+    if SERVER_NAME not in servers and isinstance(disabled, list) and SERVER_NAME in disabled:
+        # Grok also reads Claude's entry of this name, which cannot work here and may have
+        # been turned off. Connecting Grok turns its own on; a later choice is kept.
+        disabled.remove(SERVER_NAME)
+    if "mcp_servers" not in document:
+        document["mcp_servers"] = tomlkit.table(is_super_table=True)
+    if isinstance(current, MutableMapping):
+        current.update(server)  # other settings on the entry are the user's
+    else:
+        entry = tomlkit.table()
+        entry.update(server)
+        cast(MutableMapping[str, Any], document["mcp_servers"])[SERVER_NAME] = entry
+    return tomlkit.dumps(document)
+
+
+def _runs_this_server(entry: object) -> bool:
+    command = entry.get("command") if isinstance(entry, MutableMapping) else None
+    return isinstance(command, str) and Path(command).name == SERVER_NAME

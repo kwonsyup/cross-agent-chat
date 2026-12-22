@@ -667,6 +667,9 @@ def test_doctor_explicit_device_overrides_automatic_identity(
         def broker_is_healthy(self) -> bool:
             return True
 
+        def unconnected_providers(self) -> tuple[str, ...]:
+            return ()
+
         def _codex_native_queue_enabled(self) -> bool:
             return False
 

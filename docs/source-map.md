@@ -6,7 +6,7 @@ module may import the ones above it in its table, never the ones below.
 ## A message, end to end
 
 ```text
-session starts      hook → registration (Claude, Codex), devin_hooks, agy
+session starts      hook → registration (Claude, Codex), devin_hooks, agy, grok
                          → couriers starts one courier_server process for the session
 chat_peers          mcp_server → cli → roster → each Mac's tailnet_broker
 chat_send           mcp_server → cli → ownership (who is asking)
@@ -39,6 +39,7 @@ chat_status         tracking
 | `native_helper`, `codex_desktop` | Codex Desktop's managed helper thread. |
 | `devin`, `devin_hooks`, `devin_acp` | Devin's sender capability, hooks and ACP entry. |
 | `agy` | Antigravity hooks and ACP entry. |
+| `grok` | Grok CLI hooks. |
 | `iterm2_bridge` | Optional wake cue for a parked iTerm2 pane. |
 
 ## Messaging
@@ -53,6 +54,7 @@ chat_status         tracking
 | `external`, `external_callback` | Owner-enrolled scripts and MCP clients. |
 | `tailnet_broker` | The one network listener; answers other Macs. |
 | `mcp_server`, `cli` | The MCP tools and the commands. |
+| `mcp_update` | Moves an open session's tool server to a new version. |
 
 ## Installer
 
