@@ -8,6 +8,7 @@
   print the command. `setup --provider NAME` now adds to the connected tools.
 - Grok reads Claude's hooks, so an open Grok session used to be listed as a
   Claude session that never answers, which blocked sending by name.
+- The iTerm2 wake works again with current Devin versions.
 
 ## 0.7.2 - 2026-12-21
 

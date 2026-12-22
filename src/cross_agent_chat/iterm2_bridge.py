@@ -84,7 +84,7 @@ def _call(root: Path, route: Route, operation: str, identifier: str) -> bool:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2,
+                timeout=3,
                 check=False,
             ).returncode
             == 0
@@ -316,8 +316,18 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
                 _pane_path(root, route),
                 {**pane, "parked": False, "wake_event": messages[0]["event_id"]},
             )
-            await session.async_send_text(CUE + "\r", suppress_broadcast=True)
-            return True
+            # Devin takes text and Return arriving together for a paste and does not submit it.
+            together = route.provider != "devin"
+            await session.async_send_text(CUE + "\r" * together, suppress_broadcast=True)
+    if not together:
+        await asyncio.sleep(0.3)
+        async with api.Transaction(connection):
+            screen = await session.async_get_screen_contents()
+            y = screen.cursor_coord.y - screen.windowed_coord_range.coordRange.start.y
+            if screen.line(y).string.strip(" \x00❭❯>") != CUE:  # noqa: RUF001
+                return False  # someone is typing; the message waits for their next prompt
+            await session.async_send_text("\r", suppress_broadcast=True)
+    return True
 
 
 async def _run(op: str, root: Path, generation: str, ident: str) -> bool:
