@@ -291,7 +291,7 @@ def test_broker_coverage_includes_only_the_requested_external_scope(
     )
     external_calls: list[str | None] = []
     monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: ([target], True))
-    monkeypatch.setattr(runtime, "_with_codex_titles", lambda _root, rows, _deadline: rows)
+    monkeypatch.setattr(runtime, "_with_session_titles", lambda _root, rows, _deadline: rows)
 
     def unavailable(_root: Path, *, handle: str | None = None) -> list[Target]:
         external_calls.append(handle)

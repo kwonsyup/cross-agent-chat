@@ -554,8 +554,8 @@ def test_slow_and_offline_peers_amid_reciprocal_traffic(
         # intent or transport attempt, so its refusal is truthful and no
         # delivery journal entry can exist for it.
         assert refused == [
-            "ChatError:the selected recipient could not be verified; nothing was delivered; "
-            "call chat_peers and choose the recipient again"
+            "ChatError:Cross Agent Chat is not running on the recipient's Mac; "
+            "nothing was delivered"
         ], labels
         assert _count_labels(results, machine_b.name) == {"TRANSPORT_ACCEPTED": 1}
         assert 0.5 <= wall < 20.0

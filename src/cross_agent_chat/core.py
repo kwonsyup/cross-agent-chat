@@ -15,7 +15,7 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -612,6 +612,23 @@ def state_lock(root: Path, name: str) -> Iterator[None]:
         os.fchmod(handle.fileno(), 0o600)
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
+
+
+def registration_lock(root: Path, key: str) -> AbstractContextManager[None]:
+    """Serialize one session's registration on one of 256 shared lock files.
+
+    A lock file can never be removed safely while another process may be opening it,
+    so a file per session would accumulate forever.
+    """
+    return state_lock(root, f"register-{key[:2]}")
+
+
+def remove_retired_locks(root: Path) -> None:
+    """Delete the per-session registration locks that releases before 0.6.8 left behind."""
+    for path in root.glob(".register-*.lock"):
+        if re.fullmatch(r"\.register-[0-9a-f]{64}\.lock", path.name):
+            with suppress(OSError):
+                path.unlink()
 
 
 class Registry:
@@ -1756,7 +1773,9 @@ def authenticate_sender(
         matches = [item for item in routes if item.provider == provider and item.pid == parent_pid]
         if len(matches) != 1:
             hint = (
-                ": this session has no CAC route; restart it with claude --resume"
+                ": this session is not registered with Cross Agent Chat. Restart an "
+                "interactive session with claude --resume; a one-shot `claude -p` run "
+                "cannot send by itself, so send from the session that started it"
                 if provider == "claude" and not matches
                 else ""
             )

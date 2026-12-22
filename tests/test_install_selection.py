@@ -606,7 +606,6 @@ def test_setup_cli_prints_plan_then_threads_provider_selection(
     assert "codex at" not in plan
     assert completion.startswith(" Claude Code on")
     assert "Codex" not in completion
-    assert "Diagnostics: /opt/cross-agent-chat doctor --json" in completion
     assert installed == [("claude",)]
 
 

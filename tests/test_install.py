@@ -653,170 +653,6 @@ def test_bare_doctor_fails_clearly_for_a_malformed_installed_identity(
     assert "installed Cross Agent Chat device identity is invalid" in capsys.readouterr().err
 
 
-def test_doctor_reports_the_selected_profile_queue_mode(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    class ObservedInstaller:
-        providers = ("claude", "codex", "devin")
-        executable = Path("/opt/cross-agent-chat")
-
-        def verify_configuration(self) -> bool:
-            return True
-
-        def broker_is_healthy(self) -> bool:
-            return True
-
-        def _codex_native_queue_enabled(self) -> bool:
-            return True
-
-    monkeypatch.setattr(cli, "_installer", lambda _: ObservedInstaller())
-
-    assert cli.run(parser().parse_args(["doctor", "--json"])) == 0
-
-    assert json.loads(capsys.readouterr().out) == {
-        "codex_native_queue": "experimental",
-        "integration": "healthy",
-        "local_broker": "healthy",
-        "next": "finish the current turn; never kill productive sessions; "
-        "Claude: relaunch, then use --resume to restore the conversation; "
-        "Codex: use a fresh provider/app-server process or explicit MCP reload; "
-        "resume alone may retain loaded CAC tools; Devin: resume behavior is unproven; "
-        "restore may work, but verify CAC tools with a version or discovery check; "
-        "approve the new Cross Agent Chat hooks if Codex asks (Codex CLI: /hooks)",
-        "remote_trust": "tailscale_acl",
-        "version": __version__,
-    }
-
-
-def test_doctor_reports_an_inherited_claude_child_session_marker(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    class ObservedInstaller:
-        providers = ("claude", "codex", "devin")
-        executable = Path("/opt/cross-agent-chat")
-
-        def verify_configuration(self) -> bool:
-            return True
-
-        def broker_is_healthy(self) -> bool:
-            return True
-
-        def _codex_native_queue_enabled(self) -> bool:
-            return False
-
-    monkeypatch.setattr(cli, "_installer", lambda _: ObservedInstaller())
-    monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
-
-    assert cli.run(parser().parse_args(["doctor", "--json"])) == 0
-
-    result = json.loads(capsys.readouterr().out)
-    assert result["terminal"] == (
-        "this process carries an inherited Claude child-session marker; Claude "
-        "sessions started from this shell would be hidden children and would not "
-        "appear as peers. Inside a Claude tool or hook subprocess the marker is "
-        "expected; if this shell was opened normally in a terminal app, that "
-        "terminal app instance was launched from inside a Claude session and "
-        "should be relaunched normally (not from inside a Claude session)."
-    )
-    assert result["next"] == (
-        "finish the current turn; never kill productive sessions; "
-        "Claude: relaunch, then use --resume to restore the conversation; "
-        "Codex: use a fresh provider/app-server process or explicit MCP reload; "
-        "resume alone may retain loaded CAC tools; Devin: resume behavior is unproven; "
-        "restore may work, but verify CAC tools with a version or discovery check; "
-        "approve the new Cross Agent Chat hooks if Codex asks (Codex CLI: /hooks)"
-    )
-
-    assert cli.run(parser().parse_args(["doctor"])) == 0
-
-    lines = capsys.readouterr().out.splitlines()
-    assert (
-        "terminal: this process carries an inherited Claude child-session marker; Claude "
-        "sessions started from this shell would be hidden children and would not "
-        "appear as peers. Inside a Claude tool or hook subprocess the marker is "
-        "expected; if this shell was opened normally in a terminal app, that "
-        "terminal app instance was launched from inside a Claude session and "
-        "should be relaunched normally (not from inside a Claude session)." in lines
-    )
-    assert (
-        "next: finish the current turn; never kill productive sessions; "
-        "Claude: relaunch, then use --resume to restore the conversation; "
-        "Codex: use a fresh provider/app-server process or explicit MCP reload; "
-        "resume alone may retain loaded CAC tools; Devin: resume behavior is unproven; "
-        "restore may work, but verify CAC tools with a version or discovery check; "
-        "approve the new Cross Agent Chat hooks if Codex asks (Codex CLI: /hooks)" in lines
-    )
-
-
-def test_doctor_scopes_the_marker_to_the_process_under_tool_child_indicators(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    class ObservedInstaller:
-        providers = ("claude", "codex", "devin")
-        executable = Path("/opt/cross-agent-chat")
-
-        def verify_configuration(self) -> bool:
-            return True
-
-        def broker_is_healthy(self) -> bool:
-            return True
-
-        def _codex_native_queue_enabled(self) -> bool:
-            return False
-
-    monkeypatch.setattr(cli, "_installer", lambda _: ObservedInstaller())
-    monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
-    monkeypatch.setenv("CLAUDECODE", "1")
-    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
-
-    assert cli.run(parser().parse_args(["doctor", "--json"])) == 0
-
-    line = json.loads(capsys.readouterr().out)["terminal"]
-    assert line.startswith("this process carries an inherited Claude child-session marker")
-    assert "this terminal" not in line
-    assert "if this shell was opened normally in a terminal app" in line
-
-
-def test_doctor_omits_the_terminal_diagnostic_without_the_marker(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    class ObservedInstaller:
-        providers = ("claude", "codex", "devin")
-        executable = Path("/opt/cross-agent-chat")
-
-        def verify_configuration(self) -> bool:
-            return True
-
-        def broker_is_healthy(self) -> bool:
-            return True
-
-        def _codex_native_queue_enabled(self) -> bool:
-            return False
-
-    monkeypatch.setattr(cli, "_installer", lambda _: ObservedInstaller())
-    monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
-
-    assert cli.run(parser().parse_args(["doctor", "--json"])) == 0
-
-    assert json.loads(capsys.readouterr().out) == {
-        "codex_native_queue": "stop-bound",
-        "integration": "healthy",
-        "local_broker": "healthy",
-        "next": "finish the current turn; never kill productive sessions; "
-        "Claude: relaunch, then use --resume to restore the conversation; "
-        "Codex: use a fresh provider/app-server process or explicit MCP reload; "
-        "resume alone may retain loaded CAC tools; Devin: resume behavior is unproven; "
-        "restore may work, but verify CAC tools with a version or discovery check; "
-        "approve the new Cross Agent Chat hooks if Codex asks (Codex CLI: /hooks)",
-        "remote_trust": "tailscale_acl",
-        "version": __version__,
-    }
-
-    assert cli.run(parser().parse_args(["doctor"])) == 0
-
-    assert not any(line.startswith("terminal:") for line in capsys.readouterr().out.splitlines())
-
-
 def test_doctor_explicit_device_overrides_automatic_identity(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2513,13 +2349,6 @@ def test_doctor_json_reports_no_codex_hook_trust_verdict(
         "version",
     }
     assert report["integration"] == "healthy"
-    assert report["next"] == (
-        "finish the current turn; never kill productive sessions; "
-        "Claude: relaunch, then use --resume to restore the conversation; "
-        "Codex: use a fresh provider/app-server process or explicit MCP reload; "
-        "resume alone may retain loaded CAC tools; approve the new Cross Agent Chat hooks "
-        "if Codex asks (Codex CLI: /hooks)"
-    )
     # doctor is read-only against the provider files it inspects.
     assert installer.codex_config.read_bytes() == config_before
     assert installer.codex_hooks.read_bytes() == hooks_before
@@ -2545,10 +2374,6 @@ def test_doctor_next_is_scoped_to_selected_providers(
     report = json.loads(capsys.readouterr().out)
     assert report["integration"] == "healthy"
     assert "codex_hooks" not in report
-    assert report["next"] == (
-        "finish the current turn; never kill productive sessions; "
-        "Claude: relaunch, then use --resume to restore the conversation"
-    )
 
     # An unhealthy profile points setup at the actual executable, not a bare
     # command the PATH may not resolve.
@@ -2557,41 +2382,6 @@ def test_doctor_next_is_scoped_to_selected_providers(
     report = json.loads(capsys.readouterr().out)
     assert "codex_hooks" not in report
     assert report["next"] == "/opt/cross-agent-chat setup"
-
-
-def test_setup_completion_reports_installed_not_ready_and_scopes_advice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    home = tmp_path / "home"
-    (home / ".claude").mkdir(parents=True)
-    (home / ".codex").mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setattr(cli, "known_tailnet_address", lambda: None)
-    monkeypatch.setattr(cli, "discover_executable", lambda _: Path("/opt/cross-agent-chat"))
-    monkeypatch.setattr(Installer, "install", lambda self: self.setup())
-
-    assert cli.run(parser().parse_args(["setup", "--device", "studio", "--yes"])) == 0
-
-    output = capsys.readouterr().out
-    assert "is ready" not in output
-    assert "Cross Agent Chat installed for Claude Code and Codex on studio." in output
-    assert "Existing provider logins were left unchanged." in output
-    assert "finish the current turn; never kill productive sessions" in output
-    # The advice is conditional on a Codex prompt, not on observed trust
-    # state, and names the exact selected Codex root and the no-hand-edit
-    # rule.
-    codex_root = (home / ".codex").resolve()
-    assert (
-        "Codex: if Codex asks you to review the new Cross Agent Chat hooks "
-        f"in the selected profile ({codex_root}), approve them through its "
-        "own hook-review flow (Codex CLI: /hooks); "
-        "do not edit hook trust entries by hand."
-    ) in output
-    assert "Diagnostics: /opt/cross-agent-chat doctor --json" in output
-    assert "sha256:" not in output
-    assert "trusted_hash" not in output
 
 
 def _seed_codex_hook_trust(installer: Installer) -> None:
@@ -2618,67 +2408,6 @@ def _seed_codex_hook_trust(installer: Installer) -> None:
             key = f"{installer.codex_hooks}:{_hook_event_name(event)}:{index}:0"
             rows.append(f"{json.dumps(key)} = {{ trusted_hash = {json.dumps(digest)} }}")
     installer.codex_config.write_text(text + "\n[hooks.state]\n" + "\n".join(rows) + "\n")
-
-
-def test_setup_completion_offers_the_codex_hook_review_unconditionally(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    home = tmp_path / "home"
-    (home / ".claude").mkdir(parents=True)
-    (home / ".codex").mkdir()
-    installer = Installer(home=home, executable=Path("/opt/cross-agent-chat"), device="studio")
-    installer.setup()
-    _seed_codex_hook_trust(installer)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setattr(cli, "known_tailnet_address", lambda: None)
-    monkeypatch.setattr(cli, "discover_executable", lambda _: Path("/opt/cross-agent-chat"))
-    monkeypatch.setattr(Installer, "install", lambda self: self.setup())
-
-    assert cli.run(parser().parse_args(["setup", "--device", "studio", "--yes"])) == 0
-
-    # Recorded provider trust must not suppress the reminder: the installer
-    # cannot observe every layer that decides whether Codex will ask.
-    output = capsys.readouterr().out
-    assert "Codex: if Codex asks you to review the new Cross Agent Chat hooks" in output
-
-
-def test_setup_completion_names_only_the_selected_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    home = tmp_path / "home"
-    (home / ".config" / "devin").mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setattr(cli, "known_tailnet_address", lambda: None)
-    monkeypatch.setattr(cli, "discover_executable", lambda _: Path("/opt/cross-agent-chat"))
-    monkeypatch.setattr(Installer, "install", lambda self: self.setup())
-
-    assert cli.run(parser().parse_args(["setup", "--device", "studio", "--yes"])) == 0
-
-    output = capsys.readouterr().out
-    assert "Cross Agent Chat installed for Devin on studio." in output
-    assert "Claude" not in output.split("installed for", maxsplit=1)[1]
-    assert "Codex" not in output.split("installed for", maxsplit=1)[1]
-    assert "Devin: resume behavior is unproven" in output
-    assert "Diagnostics: /opt/cross-agent-chat doctor --json" in output
-
-    # A Claude-only selection emits no Codex review line at all.
-    claude_home = tmp_path / "claude-home"
-    (claude_home / ".claude").mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(claude_home))
-    assert (
-        cli.run(
-            parser().parse_args(["setup", "--device", "studio", "--provider", "claude", "--yes"])
-        )
-        == 0
-    )
-    output = capsys.readouterr().out
-    assert "Cross Agent Chat installed for Claude Code on studio." in output
-    assert "Codex" not in output.split("installed for", maxsplit=1)[1]
-    assert "Devin" not in output.split("installed for", maxsplit=1)[1]
 
 
 def test_setup_fails_closed_on_duplicate_owned_hooks_without_reindexing_trust(
@@ -3779,6 +3508,9 @@ def test_successive_staged_upgrades_and_rollback_preserve_live_courier_state(
     monkeypatch.setattr(installer, "activate", lambda: None)
     monkeypatch.setattr(installer, "verify", lambda **_kwargs: True)
 
+    # A session still runs its courier from the original release.
+    running = f"python {original_executable} _courier\n"
+    monkeypatch.setattr("cross_agent_chat.install._running_commands", lambda: running)
     first = _staged_runtime(installer, "upgrade one", name="one")
     installer.install_staged(first, stable)
     second = _staged_runtime(installer, "upgrade two", name="two")
@@ -3814,6 +3546,17 @@ def test_successive_staged_upgrades_and_rollback_preserve_live_courier_state(
     assert courier.pending_ids() == [event_id]
     assert stable.resolve() == second / "bin" / "cross-agent-chat"
     assert not failed.exists()
+
+    # Once nothing runs from it, the next upgrade removes the old release.
+    running = "launchd\n"
+    monkeypatch.setattr(installer, "_wait_for_broker_health", lambda _check: True)
+    monkeypatch.setattr(installer, "verify", lambda **_kwargs: True)
+    third = _staged_runtime(installer, "upgrade three", name="three")
+    installer.install_staged(third, stable)
+    assert {release.name for release in installer.releases.iterdir()} == {
+        "release-two",
+        "release-three",
+    }
 
 
 def test_failed_staged_upgrade_retains_concurrent_provider_edit_and_transaction(

@@ -59,6 +59,7 @@ from cross_agent_chat.runtime import (
     register,
     register_devin,
     reply_delivery,
+    runs_inside_claude,
     send,
     sender_readiness,
     sender_readiness_for_route,
@@ -104,12 +105,8 @@ MCP_INSTRUCTIONS: Final = (
 
 CLAUDE_CHILD_SESSION_ENV: Final = "CLAUDE_CODE_CHILD_SESSION"
 CLAUDE_CHILD_SESSION_DIAGNOSTIC: Final = (
-    "this process carries an inherited Claude child-session marker; Claude "
-    "sessions started from this shell would be hidden children and would not "
-    "appear as peers. Inside a Claude tool or hook subprocess the marker is "
-    "expected; if this shell was opened normally in a terminal app, that "
-    "terminal app instance was launched from inside a Claude session and "
-    "should be relaunched normally (not from inside a Claude session)."
+    "this terminal was opened from inside a Claude session, so Claude sessions started "
+    "here stay hidden from peers; quit the terminal app and open it normally"
 )
 
 
@@ -204,7 +201,6 @@ NON_BLOCKING_HOOK_COMMANDS: Final = frozenset(
         "_agy-stop",
     }
 )
-_SESSION_PROVIDERS: Final = frozenset({"claude", "codex", "agy"})
 
 
 def _provider_names(providers: Iterable[str]) -> str:
@@ -214,27 +210,9 @@ def _provider_names(providers: Iterable[str]) -> str:
     return ", ".join(names[:-1]) + ", and " + names[-1]
 
 
-def _session_adoption_guidance(providers: Iterable[str]) -> str:
-    """Describe provider-specific loaded-runtime adoption without overclaiming."""
-    selected = set(providers)
-    clauses: list[str] = ["finish the current turn; never kill productive sessions"]
-    if "claude" in selected:
-        clauses.append("Claude: relaunch, then use --resume to restore the conversation")
-    if "codex" in selected:
-        clauses.append(
-            "Codex: use a fresh provider/app-server process or explicit MCP reload; "
-            "resume alone may retain loaded CAC tools"
-        )
-    if "agy" in selected:
-        clauses.append(
-            "Antigravity: start a fresh CLI session to load the inbox hooks and MCP tools"
-        )
-    if "devin" in selected:
-        clauses.append(
-            "Devin: resume behavior is unproven; restore may work, but verify CAC tools "
-            "with a version or discovery check"
-        )
-    return "; ".join(clauses)
+RESTART_ADVICE: Final = (
+    "new sessions are ready; restart sessions that were already open when convenient"
+)
 
 
 def _print_setup_completion(installer: Installer) -> None:
@@ -242,25 +220,11 @@ def _print_setup_completion(installer: Installer) -> None:
     lines = [
         f"Cross Agent Chat installed for {_provider_names(installer.providers)} "
         f"on {installer.device}.",
-        "Existing provider logins were left unchanged.",
+        f"Next: {RESTART_ADVICE}.",
     ]
-    sessions = [
-        _PROVIDER_NAMES[provider]
-        for provider in installer.providers
-        if provider in _SESSION_PROVIDERS
-    ]
-    steps: list[str] = []
-    if sessions or "devin" in installer.providers:
-        steps.append(_session_adoption_guidance(installer.providers))
-    lines.append("Next: " + "; ".join(steps) + ".")
     if "codex" in installer.providers:
-        lines.append(
-            "Codex: if Codex asks you to review the new Cross Agent Chat hooks "
-            f"in the selected profile ({installer.codex_home}), approve them "
-            "through its own hook-review flow (Codex CLI: /hooks); "
-            "do not edit hook trust entries by hand."
-        )
-    lines.append(f"Diagnostics: {shlex.quote(str(installer.executable))} doctor --json")
+        lines.append("Codex may ask once to review the new hooks; approve them there (/hooks).")
+    lines.append(f"Check: {shlex.quote(str(installer.executable))} doctor")
     print("\n".join(lines))
 
 
@@ -269,12 +233,7 @@ def _doctor_next(installer: Installer | None, healthy: bool) -> str:
         return "cross-agent-chat setup"
     if not healthy:
         return f"{shlex.quote(str(installer.executable))} setup"
-    clauses: list[str] = []
-    if installer.providers:
-        clauses.append(_session_adoption_guidance(installer.providers))
-    if "codex" in installer.providers:
-        clauses.append("approve the new Cross Agent Chat hooks if Codex asks (Codex CLI: /hooks)")
-    return "; ".join(clauses)
+    return f"nothing to fix; {RESTART_ADVICE}"
 
 
 MCP_INTERNAL_TOOLS: Final = frozenset({"native_bootstrap", "native_register", "native_dispatch"})
@@ -1176,7 +1135,7 @@ def run(arguments: argparse.Namespace) -> int:
                 "child sessions or another unsupported kind); they cannot "
                 "receive direct sends. Children can send through an addressable parent."
             )
-        if os.environ.get(CLAUDE_CHILD_SESSION_ENV):
+        if os.environ.get(CLAUDE_CHILD_SESSION_ENV) and not runs_inside_claude(os.getpid()):
             doctor_result["terminal"] = CLAUDE_CHILD_SESSION_DIAGNOSTIC
         print(
             json.dumps(doctor_result, sort_keys=True)

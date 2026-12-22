@@ -304,7 +304,7 @@ def _stub_peer_discovery(monkeypatch: pytest.MonkeyPatch, targets: list[Target])
     )
     monkeypatch.setattr("cross_agent_chat.runtime.tailnet_identity", lambda: None)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._with_codex_titles",
+        "cross_agent_chat.runtime._with_session_titles",
         lambda _root, found, _deadline: found,
     )
 

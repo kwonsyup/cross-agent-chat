@@ -112,8 +112,9 @@ cross-agent-chat peers --json       # who is reachable right now
 cross-agent-chat status EVENT_ID    # what happened to one message
 ```
 
-- **A peer is missing.** List again once; a session that was busy may have
-  missed the check. A session started before the install needs a restart.
+- **A peer is missing.** `unanswered` in `peers --json` names the Macs and
+  sessions that did not answer. List again once; a session started before the
+  install needs a restart.
 - **A command is not found.** Use `~/.local/bin/cross-agent-chat`, or put
   `~/.local/bin` on your `PATH`.
 - **Never re-send** a message that was accepted or is unknown; ask the

@@ -91,9 +91,9 @@ from cross_agent_chat.core import (
     logical_alias,
     owner_anchor_path,
     process_facts,
+    registration_lock,
     require_private_file,
     session_key,
-    state_lock,
     stored_cwd,
     valid_device,
     valid_name,
@@ -174,6 +174,8 @@ OPERATION_TIMEOUT_SECONDS: Final = 260.0
 SOURCE_INVENTORY_RETRY_MINIMUM_SECONDS: Final = 1.0
 HEALTH_TIMEOUT_SECONDS: Final = AGENTS_TIMEOUT_SECONDS + 2.0
 REMOTE_DISCOVERY_TIMEOUT_SECONDS: Final = HEALTH_TIMEOUT_SECONDS + 5.0
+# A node of unknown OS is rarely a Mac; one that is running CAC connects well within this.
+UNVERIFIED_NODE_SECONDS: Final = 0.5
 ACCEPT_TIMEOUT_SECONDS: Final = (
     2 * AGENTS_TIMEOUT_SECONDS + DISCOVERY_TIMEOUT_SECONDS + SEND_TIMEOUT_SECONDS + 5.0
 )
@@ -1535,7 +1537,10 @@ def register(
             try:
                 exact_agent(session_id, cast(str, raw["cwd"]))
             except ClaudeAgentUnlisted:
-                return None
+                # On /resume this hook runs before Claude's listing shows the resumed
+                # session. A process Claude lists at all is no hidden child.
+                if claude_runtime.session_of_process(pid) is None:
+                    return None
     shared_hook = False
     if provider == "codex":
         # Standalone sessions may outlive a stale daemon socket.
@@ -1710,7 +1715,7 @@ def register_route(
 ) -> Route:
     with (
         _registration_sigterm_scope(),
-        state_lock(root, "register-" + session_key(cast(Provider, provider), session_id)),
+        registration_lock(root, session_key(cast(Provider, provider), session_id)),
     ):
         registry = Registry(root)
         if shared_hook:
@@ -1920,7 +1925,7 @@ def _register_devin_prompt(
     cwd = devin_hook_cwd()
     with (
         _registration_sigterm_scope(),
-        state_lock(root, "register-" + session_key("devin", event.session_id)),
+        registration_lock(root, session_key("devin", event.session_id)),
     ):
         registry = Registry(root)
         registry.compact_dead()
@@ -2030,7 +2035,7 @@ def unregister_devin(pid: int, state_root_value: str | None) -> None:
     root = state_root(state_root_value)
     with (
         _registration_sigterm_scope(),
-        state_lock(root, "register-" + session_key("devin", event.session_id)),
+        registration_lock(root, session_key("devin", event.session_id)),
     ):
         # SessionEnd shares the per-session registration lock with the first trusted
         # prompt, so a delayed end cannot clear a newer generation's state, and an end
@@ -3550,19 +3555,36 @@ def _local_target(
     return target if isinstance(target, Target) else None
 
 
-def _local_discovery(
+def _discoverable_routes(
     root: Path, *, handle: str | None = None, include_devin: bool = True
-) -> tuple[list[Target], bool]:
-    """Retain healthy rows and whether every eligible local route reported."""
-    routes = [
+) -> list[Route]:
+    helpers = NativeHelperStore(root)
+    return [
         route
         for route in Registry(root).routes()
         if (handle is None or session_key(route.provider, route.session_id) == handle)
         and (include_devin or route.provider != "devin")
         and route.process_is_live()
         and route.cwd_is_available()
-        and not NativeHelperStore(root).is_helper_lineage(route)
+        and not helpers.is_helper_lineage(route)
     ]
+
+
+def _unanswered_local(root: Path, targets: list[Target]) -> list[str]:
+    """Name the live local sessions a listing is missing."""
+    answered = {target.session_key for target in targets}
+    return [
+        f"{route.logical_alias or route.alias} (this Mac)"
+        for route in _discoverable_routes(root)
+        if session_key(route.provider, route.session_id) not in answered
+    ]
+
+
+def _local_discovery(
+    root: Path, *, handle: str | None = None, include_devin: bool = True
+) -> tuple[list[Target], bool]:
+    """Retain healthy rows and whether every eligible local route reported."""
+    routes = _discoverable_routes(root, handle=handle, include_devin=include_devin)
     if not routes:
         return [], True
     deadline = time.monotonic() + LOCAL_DISCOVERY_TIMEOUT_SECONDS
@@ -3631,8 +3653,33 @@ def unsupported_local_sessions(root: Path) -> list[str]:
     return aliases
 
 
-def _with_codex_titles(root: Path, targets: list[Target], deadline: float) -> list[Target]:
+def _with_claude_titles(root: Path, targets: list[Target]) -> list[Target]:
+    """Name aliased Claude sessions; an unaliased one already carries its name in the alias."""
+    aliased = {
+        route.session_id
+        for route in Registry(root).routes()
+        if route.provider == "claude" and route.logical_alias
+    }
+    if not any(not target.remote and target.session_id in aliased for target in targets):
+        return targets
+    try:
+        names = {
+            agent["session_id"]: agent["name"]
+            for agent in claude_runtime.claude_agents(timeout=NATIVE_TITLE_TIMEOUT_SECONDS)
+        }
+    except ChatError:
+        return targets  # a title is only a hint
+    return [
+        replace(target, title=names.get(target.session_id or ""))
+        if not target.remote and target.session_id in aliased
+        else target
+        for target in targets
+    ]
+
+
+def _with_session_titles(root: Path, targets: list[Target], deadline: float) -> list[Target]:
     """Add optional title hints after courier health, never as route authority."""
+    targets = _with_claude_titles(root, targets)
     groups: dict[tuple[Path, str], list[Target]] = {}
     routes = Registry(root).routes()
     for target in targets:
@@ -3960,7 +4007,17 @@ def _remote_node_targets(
                     payload,
                     timeout=min(REMOTE_DISCOVERY_TIMEOUT_SECONDS, remaining),
                 )
-            except (ChatError, UnknownDeliveryError):
+            except ChatError as error:
+                if not isinstance(error, UnknownDeliveryError) and isinstance(
+                    error.__cause__, OSError
+                ):
+                    # The connection itself failed, so no other request shape can succeed.
+                    if isinstance(error.__cause__, ConnectionRefusedError):
+                        raise BrokerNotRunning(
+                            "Cross Agent Chat is not running on the recipient's Mac; "
+                            "nothing was delivered"
+                        ) from error
+                    return [], False
                 raw = None
                 capacity_refused = False
                 break
@@ -4093,6 +4150,18 @@ def _remote_node_targets(
     return base, False
 
 
+class BrokerNotRunning(ChatError):
+    """Nothing listens on that Mac's broker port."""
+
+
+def _broker_is_reachable(address: str) -> bool:
+    try:
+        socket.create_connection((address, TAILNET_PORT), UNVERIFIED_NODE_SECONDS).close()
+    except OSError:
+        return False
+    return True
+
+
 def _remote_discovery(
     *,
     include_delivery_mode: bool = False,
@@ -4102,13 +4171,15 @@ def _remote_discovery(
     include_external: bool = False,
     include_current_boundary: bool = False,
     identity: TailnetIdentity | None = None,
+    unanswered: list[str] | None = None,
 ) -> tuple[list[Target], bool]:
+    """List peers on other Macs; ``unanswered`` collects the names of incomplete ones."""
     if identity is None:
         identity = tailnet_identity()
     if identity is None or not identity.peers:
         return [], False
+    unverified = identity.unverified
     targets: list[Target] = []
-    complete = True
     deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
     workers = ThreadPoolExecutor(max_workers=min(16, len(identity.peers)))
     metadata: _DeliveryDiscoveryOption = (
@@ -4116,9 +4187,11 @@ def _remote_discovery(
     )
     if include_current_boundary:
         metadata["include_current_boundary"] = True
-    futures = [
-        workers.submit(
-            _remote_node_targets,
+
+    def node_targets(node_id: str, address: str) -> tuple[list[Target], bool]:
+        if node_id in unverified and not _broker_is_reachable(address):
+            return [], True
+        return _remote_node_targets(
             address,
             deadline,
             include_delivery_mode=include_delivery_mode,
@@ -4128,26 +4201,37 @@ def _remote_discovery(
             **_external_option(include_external),
             node_id=node_id,
         )
+
+    futures = {
+        workers.submit(node_targets, node_id, address): node_id
         for node_id, address in identity.peers.items()
-    ]
+    }
+    pending = set(identity.peers)
     try:
         try:
             for future in as_completed(futures, timeout=max(0.0, deadline - time.monotonic())):
                 try:
                     discovered, node_complete = future.result()
+                except BrokerNotRunning:
+                    discovered, node_complete = [], True  # that Mac has no peers
                 except ChatError:
                     # A per-node refusal (e.g. a broker at capacity) still leaves discovery
                     # incomplete; the reason only matters on the exact-token send path.
                     discovered, node_complete = [], False
                 targets.extend(discovered)
-                complete = complete and node_complete
+                if node_complete:
+                    pending.discard(futures[future])
         except FuturesTimeoutError:
-            complete = False
+            pass
     finally:
         for future in futures:
             future.cancel()
         workers.shutdown(wait=False, cancel_futures=True)
-    return targets, complete
+    if unanswered is not None:
+        unanswered.extend(
+            sorted(identity.names.get(node, identity.peers[node]) for node in pending)
+        )
+    return targets, not pending
 
 
 def remote_targets(
@@ -4509,8 +4593,18 @@ def canonical_source_alias(
 
 def _source_display_title(root: Path, source: SourceIdentity, deadline: float) -> str | None:
     """Read an optional title from the existing exact owner's metadata path."""
-    if isinstance(source, ExternalEndpoint) or source.provider != "codex":
-        return None  # Their current human-readable name is already in the alias.
+    if isinstance(source, ExternalEndpoint):
+        return None  # Its human-readable name is already in the alias.
+    if source.provider == "claude" and source.logical_alias:
+        try:
+            agents = claude_runtime.claude_agents(
+                source.session_id, timeout=NATIVE_TITLE_TIMEOUT_SECONDS
+            )
+        except ChatError:
+            return None  # a title is only a hint
+        return agents[0]["name"] if len(agents) == 1 else None
+    if source.provider != "codex":
+        return None
     remaining = deadline - time.monotonic()
     if remaining <= 0 or source.profile_root is None:
         return None
@@ -5010,12 +5104,14 @@ def send(
         raise ChatError(
             "local peer discovery is incomplete; use an exact available recipient handle"
         )
+    unanswered: list[str] = []
     remote, remote_complete = _remote_discovery(
-        include_title=True, **_external_option(include_external)
+        include_title=True, unanswered=unanswered, **_external_option(include_external)
     )
     if not remote_complete:
+        missing = f" ({', '.join(unanswered)} did not fully answer)" if unanswered else ""
         raise ChatError(
-            "remote peer discovery is incomplete; use an exact available recipient handle"
+            f"remote peer discovery is incomplete{missing}; use an exact available recipient handle"
         )
     exact_aliases = [
         target for target in [*local, *remote] if target.alias.casefold() == target_query.casefold()
@@ -5025,7 +5121,7 @@ def send(
     elif len(exact_aliases) > 1:
         raise ChatError("target is ambiguous or unavailable")
     else:
-        local = _with_codex_titles(root, local, deadline)
+        local = _with_session_titles(root, local, deadline)
         # Discovery can be identity-complete without being title-complete, so missing
         # Codex/endpoint titles cannot prove a name unique. Devin labels are not selectors.
         title_candidates = [
@@ -5731,6 +5827,7 @@ def peers(
     deadline = time.monotonic() + (
         REMOTE_DISCOVERY_TIMEOUT_SECONDS if include_remote else LOCAL_DISCOVERY_TIMEOUT_SECONDS
     )
+    unanswered: list[str] = []
     if include_remote:
         identity = tailnet_identity()
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -5747,6 +5844,7 @@ def peers(
                     else {}
                 ),
                 identity=identity,
+                unanswered=unanswered,
                 **_external_option(include_external),
             )
             remote_targets, remote_complete = remote.result()
@@ -5760,6 +5858,8 @@ def peers(
     else:
         targets, local_complete = _local_discovery(root, handle=handle, **local_scope)
         remote_discovery = "not_requested"
+    if not internal and not local_complete:
+        unanswered[:0] = _unanswered_local(root, targets)
     external_discovery = "not_requested"
     if include_external:
         try:
@@ -5779,7 +5879,7 @@ def peers(
         raise ChatError("peer discovery returned duplicate handles")
     targets = sorted(targets, key=lambda target: (target.alias.casefold(), target.session_key))
     if display_titles:
-        targets = _with_codex_titles(root, targets, deadline)
+        targets = _with_session_titles(root, targets, deadline)
     items: list[dict[str, str]] = []
     for target in targets:
         token = None if internal else _target_handle_token(root, target)
@@ -5837,6 +5937,8 @@ def peers(
         result["local_discovery"] = "complete" if local_complete else "incomplete"
     if not internal:
         result["remote_discovery"] = remote_discovery
+        if unanswered:
+            result["unanswered"] = unanswered
         if include_external and external_discovery == "unavailable":
             result["external_discovery"] = external_discovery
     return result
@@ -7312,20 +7414,40 @@ def _ancestor_routes(
         yield from matches
 
 
-def _installed_native_claude_caller(pid: int) -> bool:
-    # A native child may start its MCP server without the child marker. Use
-    # the account's installed executable, independent of caller-supplied env.
+def _installed_claude_caller(pid: int) -> bool:
+    """Whether this process runs the installed Claude Code, however it was installed.
+
+    A child may start its MCP server without the child marker, so its executable is
+    the evidence that it is Claude and not another harness reading Claude's config.
+    """
+    invoker = _hook_invoker_binary(pid)
+    if invoker is None:
+        return False
     try:
         home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-        installed = (home / ".local/bin/claude").resolve(strict=True)
-        if installed.parent != (home / ".local/share/claude/versions").resolve(strict=True):
-            return False
-        if _hook_invoker_binary(pid) != installed:
-            return False
-        image = installed.stat()
-        return _owner_image_vnode(pid) == (image.st_dev, image.st_ino)
+        installed = home / ".local/bin/claude"
+        binary = (
+            installed.resolve(strict=True) if installed.exists() else claude_runtime.claude_binary()
+        )
+        image = binary.stat()
+        return invoker == binary and _owner_image_vnode(pid) == (image.st_dev, image.st_ino)
     except (ChatError, KeyError, OSError, RuntimeError):
         return False
+
+
+def runs_inside_claude(pid: int) -> bool:
+    """Whether a live ancestor process is Claude Code itself."""
+    for _ in range(32):
+        try:
+            facts = process_facts(pid)
+        except OSError:
+            return False
+        if facts is None or facts.ppid <= 1:
+            return False
+        pid = facts.ppid
+        if _installed_claude_caller(pid):
+            return True
+    return False
 
 
 def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) -> Route | None:
@@ -7341,11 +7463,7 @@ def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) 
     selected = None
     nested = False
     for route in _ancestor_routes(root, provider, pid):
-        if (
-            not nested
-            and not claude_runtime.child_session()
-            and not _installed_native_claude_caller(pid)
-        ):
+        if not nested and not claude_runtime.child_session() and not _installed_claude_caller(pid):
             return None
         nested = True
         try:

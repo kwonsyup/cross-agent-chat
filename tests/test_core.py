@@ -1222,7 +1222,7 @@ def test_local_send_by_exact_token_skips_remote_discovery_and_title_metadata(
         lambda _: pytest.fail("local delivery must not wait for Tailnet discovery"),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._with_codex_titles",
+        "cross_agent_chat.runtime._with_session_titles",
         lambda *_args: pytest.fail("delivery must not invoke optional title metadata"),
     )
     monkeypatch.setattr(
@@ -1441,7 +1441,7 @@ def test_local_titles_use_the_registered_codex_profile(
     monkeypatch.setattr(runtime, "recipient_owner_identity", owner_identity)
     monkeypatch.setattr(runtime, "native_thread_titles", titles)
 
-    enriched = runtime._with_codex_titles(root, [target], time.monotonic() + 1)
+    enriched = runtime._with_session_titles(root, [target], time.monotonic() + 1)
 
     assert enriched[0].title == "Registered profile title"
     assert observed["owner"] == ("codex", os.getpid(), str(profile))
@@ -1492,7 +1492,7 @@ def test_local_titles_reject_an_owner_identity_mismatch(
         lambda **_kwargs: pytest.fail("unverified owner must not receive title metadata"),
     )
 
-    assert runtime._with_codex_titles(root, [target], time.monotonic() + 1) == [target]
+    assert runtime._with_session_titles(root, [target], time.monotonic() + 1) == [target]
 
 
 @pytest.mark.parametrize("health_timeout", [False, True])

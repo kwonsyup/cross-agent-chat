@@ -18,8 +18,8 @@ from cross_agent_chat.core import (
     ChatError,
     Registry,
     Route,
+    registration_lock,
     session_key,
-    state_lock,
     valid_session_id,
 )
 from cross_agent_chat.devin import (
@@ -239,7 +239,7 @@ def test_stale_devin_session_end_waits_for_registration_and_spares_the_new_owner
         outcomes.append("completed")
 
     with ThreadPoolExecutor(max_workers=1) as workers:
-        with state_lock(state, "register-" + session_key("devin", session_id)):
+        with registration_lock(state, session_key("devin", session_id)):
             future = workers.submit(end)
             # Queued behind the same lock the first-prompt registration uses:
             # the end has not yet read the registry when the new owner lands.
