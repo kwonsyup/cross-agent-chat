@@ -25,6 +25,8 @@ def _delivery_principal(target_provider: str) -> str:
         return "the owner-enrolled Cross Agent Chat external callback"
     if target_provider == "agy":
         return "the registered Antigravity inbox"
+    if target_provider == "grok":
+        return "the registered Grok inbox"
     if target_provider == "devin":
         return "the configured Cross Agent Chat Devin inbox"
     raise ChatError("target provider is invalid")

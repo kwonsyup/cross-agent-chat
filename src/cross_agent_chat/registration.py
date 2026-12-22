@@ -99,7 +99,7 @@ def register(
     if isinstance(pid, bool) or pid <= 0:
         raise ChatError("provider process is invalid")
     if provider == "claude":
-        if hook_io._devin_hook_invocation(pid):
+        if hook_io._borrowed_claude_hook(pid):
             return None
         try:
             raw = hook_io.hook_input("SessionStart")
@@ -416,7 +416,7 @@ def unregister(provider: str, pid: int, state_root_value: str | None) -> None:
     if isinstance(pid, bool) or pid <= 0:
         raise ChatError("provider process is invalid")
     if provider == "claude":
-        if hook_io._devin_hook_invocation(pid):
+        if hook_io._borrowed_claude_hook(pid):
             return
         try:
             raw = hook_io.hook_input("SessionEnd")
@@ -441,6 +441,11 @@ def unregister(provider: str, pid: int, state_root_value: str | None) -> None:
     route = routes[0]
     if route.client is not None and route.client.current(route.session_id):
         return
+    end_route(root, route)
+
+
+def end_route(root: Path, route: Route) -> None:
+    """Take an ended session off the peer list and stop its courier."""
     Registry(root).remove(route.provider, route.session_id, route.pid, generation=route.generation)
     iterm2_bridge.forget_pane(root, route)
     try:

@@ -10,11 +10,11 @@ import pwd
 import re
 import shutil
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
 
-from cross_agent_chat import claude_runtime, core, devin
+from cross_agent_chat import claude_runtime, core, devin, grok
 from cross_agent_chat.claude_runtime import ClaudeAgentUnlisted
 from cross_agent_chat.core import (
     ChatError,
@@ -73,6 +73,8 @@ UNIQ_IDVERSION_OFFSET: Final = 32
 def recipient_profile_root(provider: str) -> str:
     if provider == "agy":
         return str((Path.home() / ".gemini" / "antigravity-cli").resolve())
+    if provider == "grok":
+        return str(grok.home())
     if provider == "devin":
         return str(devin_profile_root())
     value = os.environ.get("CODEX_HOME" if provider == "codex" else "CLAUDE_CONFIG_DIR")
@@ -100,6 +102,8 @@ def recipient_owner_identity(
     binary = Path(path_buffer.value.decode()).resolve(strict=True)
     if provider == "agy" and binary != _provider_binary("agy"):
         raise ChatError("process does not own the installed Antigravity CLI")
+    if provider == "grok" and not grok.is_grok(binary):
+        raise ChatError("process does not own the installed Grok CLI")
     if provider == "devin" and binary not in devin.devin_binaries():
         raise ChatError("provider process identity is unavailable")
     root = Path(profile_root or recipient_profile_root(provider)).expanduser().resolve(strict=False)
@@ -402,6 +406,11 @@ def _provider_binary(provider: str) -> Path | None:
             return agy.binary()
         except ChatError:
             return None
+    if provider == "grok":
+        try:
+            return grok.binary()
+        except ChatError:
+            return None
     found = shutil.which("codex")
     return None if found is None else Path(found)
 
@@ -427,6 +436,24 @@ def _hook_invoker_binary(pid: int) -> Path | None:
         return Path(path_buffer.value.decode()).resolve(strict=True)
     except OSError:
         return None
+
+
+def nearest_owner(pid: int, owns: Callable[[Path], bool]) -> int | None:
+    """The nearest provider CLI in a hook's or MCP server's same-user ancestry."""
+    try:
+        for _ in range(16):
+            if pid <= 1:
+                break
+            facts = core.process_facts(pid)
+            if facts is None:
+                break
+            executable = _hook_invoker_binary(pid)
+            if executable is not None and owns(executable):
+                return pid
+            pid = facts.ppid
+    except (ChatError, OSError):
+        pass  # an unreadable ancestor means this is not a session we can prove
+    return None
 
 
 def _environment_alias(root: Path, pid: int) -> str | None:
@@ -602,5 +629,10 @@ def authenticate_mcp_sender(
         owner = agy.owner_pid(parent_pid)
         if owner is None:
             raise ChatError("exact Antigravity sender is unavailable")
+        parent_pid = owner
+    if provider == "grok":
+        owner = nearest_owner(parent_pid, grok.is_grok)
+        if owner is None:
+            raise ChatError("exact Grok sender is unavailable")
         parent_pid = owner
     return authenticate_sender(Registry(root).routes(), provider, parent_pid, thread_id)

@@ -147,6 +147,8 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
     if provider == "agy":
         # iTerm2 represents an unoccupied terminal cell with NUL. Keep its column.
         line = line.replace("\x00", " ")
+    if provider == "grok":
+        return _empty_boxed_prompt(line, screen, y)
     glyphs = {"agy": ">", "claude": "❯", "codex": "›", "devin": "❯>"}.get(provider, "")  # noqa: RUF001
     stripped = line.lstrip(" ")
     if not stripped or stripped[0] not in glyphs:
@@ -178,6 +180,16 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
                 "? for shortcuts"
             )
     return False
+
+
+def _empty_boxed_prompt(line: str, screen: Any, y: int) -> bool:
+    """Grok's editor: one row holding only the prompt sign, right above the box's bottom."""
+    row = line.replace("\x00", " ")
+    match = re.fullmatch(r"( *│ ❯ ) *│ *", row)  # noqa: RUF001
+    if match is None or screen.cursor_coord.x != len(match[1]) or y + 1 >= screen.number_of_lines:
+        return False
+    below = str(screen.line(y + 1).string).replace("\x00", " ").strip()
+    return below.startswith("╰─") and below.endswith("╯")
 
 
 def _foreground(pid: int, tty: object) -> bool:

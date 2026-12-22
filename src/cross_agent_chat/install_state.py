@@ -34,6 +34,7 @@ from cross_agent_chat.config_files import (
 )
 from cross_agent_chat.core import ensure_private_dir, require_private_file, valid_device
 from cross_agent_chat.devin import devin_profile_root
+from cross_agent_chat.grok import HOOK_OPERATIONS as GROK_HOOK_OPERATIONS
 from cross_agent_chat.iterm2_bridge import MARKER as ITERM2_MARKER
 from cross_agent_chat.native_helper import (
     native_helper_create_hook_group,
@@ -47,6 +48,7 @@ from cross_agent_chat.provider_config import (
     _agy_hook_group,
     _codex_owned_toml,
     _enable_hooks_feature,
+    _grok_config,
     _hook_group,
     _mcp_route,
     _merge_devin_hook,
@@ -58,13 +60,14 @@ from cross_agent_chat.provider_config import (
     _remove_owned_codex_tool_approval_overrides,
     _retain_matching_owned_command_hook_trust,
     _strip_owned_toml_block,
+    _toml_servers,
 )
 from cross_agent_chat.tailnet import valid_tailnet_address
 
 LAUNCH_AGENT_LABEL: Final = "io.github.kwonsyup.cross-agent-chat"
 
 
-SUPPORTED_PROVIDERS: Final = ("claude", "codex", "devin", "agy")
+SUPPORTED_PROVIDERS: Final = ("claude", "codex", "devin", "agy", "grok")
 
 
 DEVIN_HOOK_EVENTS: Final = (
@@ -82,6 +85,7 @@ _PROVIDER_PATH_NAMES: Final[dict[str, tuple[str, ...]]] = {
     "codex": ("codex_config", "codex_hooks"),
     "devin": ("devin_mcp", "devin_hooks"),
     "agy": ("agy_mcp", "agy_hooks"),
+    "grok": ("grok_config", "grok_hooks"),
 }
 
 
@@ -151,6 +155,15 @@ def _installed_mcp_device(server: object, provider: str) -> str:
         return valid_device(arguments[4])
     except RuntimeError as error:
         raise SettingsError("installed Cross Agent Chat device identity is invalid") from error
+
+
+def _text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as error:
+        raise SettingsError(f"provider configuration is unreadable: {path}") from error
 
 
 def _agy_config_path(home: Path, filename: str) -> Path:
@@ -242,6 +255,10 @@ def installed_device(
 
     if codex_device is not None:
         candidates.add(codex_device)
+    if "grok" in selected:
+        _, grok_servers = _toml_servers(_text(home / ".grok" / "config.toml"), "Grok")
+        if SERVER_NAME in grok_servers:
+            candidates.add(_installed_mcp_device(grok_servers[SERVER_NAME], "grok"))
     if len(candidates) > 1:
         raise SettingsError(
             "installed Cross Agent Chat device identity is ambiguous; pass --device"
@@ -279,7 +296,7 @@ def resolve_providers(
 
     A fresh install selects existing provider roots; an existing one keeps its
     recorded set, so an update never drops an integration. Explicit requests must
-    name supported providers whose roots exist or are recorded, and cannot drop one.
+    name supported providers whose roots exist or are recorded, and only ever add.
     """
     resolved_home = home.resolve()
     if claude_config_dir is None:
@@ -310,6 +327,7 @@ def resolve_providers(
         "codex": selected_codex_home.is_dir()
         or (selected_codex_home / "config.toml").is_file()
         or (selected_codex_home / "hooks.json").is_file(),
+        "grok": (resolved_home / ".grok").is_dir(),
         "devin": devin_global
         and (
             devin_root.is_dir()
@@ -333,12 +351,11 @@ def resolve_providers(
         raise SettingsError(
             "provider selection is invalid; supported providers: " + ", ".join(SUPPORTED_PROVIDERS)
         )
-    selected = tuple(provider for provider in SUPPORTED_PROVIDERS if provider in names)
+    # Naming a provider on an existing install adds it to the ones already connected.
+    kept = recorded or ()
+    selected = tuple(p for p in SUPPORTED_PROVIDERS if p in names or p in kept)
     if "devin" in selected and not devin_global:
         raise SettingsError("provider devin is not enabled for this installation")
-    if recorded is not None and not set(recorded) <= set(selected):
-        dropped = ", ".join(provider for provider in recorded if provider not in selected)
-        raise SettingsError(f"installed providers cannot be dropped: {dropped}")
     absent = [
         provider
         for provider in selected
@@ -425,6 +442,8 @@ class InstallState:
         if "agy" in selected:
             self.agy_hooks = _agy_config_path(self.home, "hooks.json")
             self.agy_mcp = _agy_config_path(self.home, "mcp_config.json")
+        self.grok_config = self.home / ".grok" / "config.toml"
+        self.grok_hooks = self.home / ".grok" / "hooks" / f"{SERVER_NAME}.json"
         self.devin_mcp = devin_profile_root(self.home) / "mcp_config.json"
         self.devin_hooks: Path | None = (
             devin_profile_root(self.home) / "config.json" if "devin" in selected else None
@@ -453,6 +472,8 @@ class InstallState:
             paths += [self.devin_mcp, self.devin_hooks]
         if "agy" in self.providers:
             paths += [self.agy_mcp, self.agy_hooks]
+        if "grok" in self.providers:
+            paths += [self.grok_config, self.grok_hooks]
         return tuple(paths)
 
     def _shared_configuration_paths(self) -> set[Path]:
@@ -467,9 +488,19 @@ class InstallState:
             return self.codex_home
         if provider == "agy":
             return self.home / ".gemini" / "antigravity-cli"
+        if provider == "grok":
+            return self.home / ".grok"
         if provider == "devin":
             return devin_profile_root(self.home)
         raise SettingsError("unsupported provider")
+
+    def unconnected_providers(self) -> tuple[str, ...]:
+        """Supported tools found on this Mac that this installation does not cover."""
+        return tuple(
+            provider
+            for provider in SUPPORTED_PROVIDERS
+            if provider not in self.providers and self.provider_root(provider).is_dir()
+        )
 
     def plan(self, *, staged: bool = False) -> SetupPlan:
         """Read-only setup plan: selected roots and exact effects before any write."""
@@ -495,6 +526,10 @@ class InstallState:
         if "agy" in self.providers:
             effects.append(
                 "Antigravity CLI: register the three eager MCP tools and install inbox hooks."
+            )
+        if "grok" in self.providers:
+            effects.append(
+                "Grok CLI: register the cross-agent-chat MCP server and add its own hooks file."
             )
         if "devin" in self.providers:
             effects.append(
@@ -747,6 +782,9 @@ class InstallState:
             shared = self.home / ".gemini" / "config"
             paths["agy_mcp"] = str((shared / "mcp_config.json").resolve(strict=False))
             paths["agy_hooks"] = str((shared / "hooks.json").resolve(strict=False))
+        if "grok" in self.providers:
+            paths["grok_config"] = str(self.grok_config.resolve(strict=False))
+            paths["grok_hooks"] = str(self.grok_hooks.resolve(strict=False))
         return paths
 
     def _require_recorded_provider_paths(self, recorded: dict[str, str]) -> None:
@@ -967,6 +1005,12 @@ class InstallState:
             ] = self.tailnet_address
         return plistlib.dumps(payload, sort_keys=True)
 
+    def _grok_server(self) -> dict[str, object]:
+        return {
+            "command": str(self.executable),
+            "args": ["_mcp", "--provider", "grok", "--device", self.device],
+        }
+
     def _codex_config_text(self) -> str | None:
         if not self.codex_config.exists():
             return None
@@ -1026,6 +1070,17 @@ class InstallState:
                     raise SettingsError("Antigravity hook group cross-agent-chat is already in use")
             hooks[SERVER_NAME] = expected
             payloads[self.agy_hooks] = _json_bytes(hooks)
+
+        if "grok" in self.providers:
+            payloads[self.grok_config] = _grok_config(
+                _text(self.grok_config), self._grok_server()
+            ).encode()
+            grok_hooks = config_files._json_object(self.grok_hooks)
+            for event in GROK_HOOK_OPERATIONS:
+                _merge_hook(
+                    grok_hooks, event, _hook_group(self.executable, "grok", self.device, event)
+                )
+            payloads[self.grok_hooks] = _json_bytes(grok_hooks)
 
         if "codex" in self.providers:
             codex_hooks = config_files._json_object(self.codex_hooks)
@@ -1306,6 +1361,18 @@ class InstallState:
                 if launch_agent != expected_launch_agent:
                     return False
             self._install_metadata(settings)
+            if "grok" in self.providers:
+                _, grok_servers = _toml_servers(_text(self.grok_config), "Grok")
+                if grok_servers.get(SERVER_NAME) != self._grok_server():
+                    return False
+                hook_expectations.append(
+                    (
+                        config_files._json_object(self.grok_hooks),
+                        "grok",
+                        tuple(GROK_HOOK_OPERATIONS),
+                        False,
+                    )
+                )
             for config, provider, events, native_queue in hook_expectations:
                 raw_hooks = config.get("hooks")
                 if not isinstance(raw_hooks, dict):

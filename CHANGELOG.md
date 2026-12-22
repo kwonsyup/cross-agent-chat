@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0 - 2026-12-21
+
+- Grok CLI sessions can send and receive. Verified with Grok 1.0.116.
+- From this version on, an update reaches sessions that are already open.
+- `doctor` and the installer say when a supported tool is not connected yet and
+  print the command. `setup --provider NAME` now adds to the connected tools.
+- Grok reads Claude's hooks, so an open Grok session used to be listed as a
+  Claude session that never answers, which blocked sending by name.
+
 ## 0.7.2 - 2026-12-21
 
 - A session's address survives a restart or resume. Replying to a session that

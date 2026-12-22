@@ -21,6 +21,7 @@ from cross_agent_chat.core import SCHEMA_VERSION, ChatError
 from cross_agent_chat.receiving import authorize_remote, receive_remote
 from cross_agent_chat.roster import (
     BROKER_CAPACITY_REFUSAL,
+    FIRST_PROVIDERS,
     PEER_PROVIDERS,
     PEERS_REQUEST,
     broker_roster,
@@ -175,13 +176,16 @@ def handle_broker_request(root: Path, raw: object, peer_address: str) -> dict[st
         ):
             raise ChatError("Tailnet broker request is invalid")
         valid_tailnet_address(peer_address)
+        current = set(PEERS_REQUEST) <= set(request)
         providers = PEER_PROVIDERS - {
             name for name in ("devin", "agy", "external") if f"include_{name}" not in flags
         }
+        if not current:
+            providers &= FIRST_PROVIDERS
         roster = broker_roster(
             root, handle=handle, titles="include_title" in flags, providers=providers
         )
-        return roster if set(PEERS_REQUEST) <= set(request) else _roster_for_0_6(roster, flags)
+        return roster if current else _roster_for_0_6(roster, flags)
     inspect_fields = {
         "schema_version",
         "operation",

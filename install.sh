@@ -31,7 +31,7 @@ if [ -n "${CROSS_AGENT_CHAT_PROVIDERS:-}" ]; then
     IFS=,
     for provider in $CROSS_AGENT_CHAT_PROVIDERS; do
         case "$provider" in
-            claude|codex|devin|agy)
+            claude|codex|devin|agy|grok)
                 provider_args="$provider_args --provider $provider"
                 ;;
             *)
@@ -50,11 +50,11 @@ if [ "${CROSS_AGENT_CHAT_APPROVE:-0}" != "1" ]; then
     plan=$(cat <<'EOF'
 Cross Agent Chat setup will:
 - integrate the installed provider roots (or those named by
-  CROSS_AGENT_CHAT_PROVIDERS=claude,codex,devin,agy)
+  CROSS_AGENT_CHAT_PROVIDERS=claude,codex,devin,agy,grok)
 - Claude: accept inbound cross-session messages, add owned session hooks,
   and register the cross-agent-chat MCP server
 - Codex: enable hooks and auto-approve only the cross-agent-chat tools
-- Register the MCP server and session hooks for Devin and Antigravity
+- Register the MCP server and session hooks for Devin, Antigravity and Grok
 - write full local configuration backups under
   ~/.cache/cross-agent-chat/backups (backup files may contain secrets)
 - install a runtime under ~/.local/share/cross-agent-chat-runtime, repoint the

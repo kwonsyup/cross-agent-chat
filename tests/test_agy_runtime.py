@@ -12,6 +12,7 @@ import pytest
 
 from cross_agent_chat import (
     agy,
+    core,
     couriers,
     devin,
     devin_acp,
@@ -136,7 +137,7 @@ def test_cli_ancestry_and_ambiguous_engine_refusal(
     pid = os.getpid()
     monkeypatch.setattr(agy, "binary", lambda: exe)
     monkeypatch.setattr(
-        agy, "process_facts", lambda child: ProcessFacts(pid if child == 700001 else 1, 1, 0)
+        core, "process_facts", lambda child: ProcessFacts(pid if child == 700001 else 1, 1, 0)
     )
     monkeypatch.setattr(
         ownership, "_hook_invoker_binary", lambda child: exe if child == pid else tmp_path / "other"

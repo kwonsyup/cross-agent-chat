@@ -233,16 +233,16 @@ def test_schema4_installation_retains_recorded_provider_set(tmp_path: Path) -> N
     assert not (home / ".config" / "devin" / "mcp_config.json").exists()
 
 
-def test_explicit_selection_cannot_drop_recorded_providers(tmp_path: Path) -> None:
+def test_naming_a_provider_adds_it_to_the_recorded_ones(tmp_path: Path) -> None:
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     (home / ".codex").mkdir()
     seeded = _installer(home, providers=("claude", "codex"))
     seeded.setup()
 
-    with pytest.raises(SettingsError, match="cannot be dropped"):
-        resolve_providers(home=home, requested=("claude",))
-    assert resolve_providers(home=home, requested=("claude", "codex")) == ("claude", "codex")
+    (home / ".grok").mkdir()
+
+    assert resolve_providers(home=home, requested=("grok",)) == ("claude", "codex", "grok")
 
 
 def test_constructor_rejects_inconsistent_provider_requests(tmp_path: Path) -> None:
@@ -604,7 +604,7 @@ def test_setup_cli_prints_plan_then_threads_provider_selection(
     assert f"claude at {(home / '.claude').resolve()}" in plan
     assert "codex at" not in plan
     assert completion.startswith(" Claude Code on")
-    assert "Codex" not in completion
+    assert "Codex not connected yet" in completion and "setup --provider codex" in completion
     assert installed == [("claude",)]
 
 

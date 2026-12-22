@@ -9,6 +9,7 @@ from enum import Enum, auto
 from typing import IO, Final, NamedTuple, TextIO, cast
 
 from cross_agent_chat.core import ChatError, bounded_message
+from cross_agent_chat.mcp_update import Updater, take_over
 
 TARGET_FIELDS = ("to", "recipient", "destination")
 REPLY_HINTS = ("wait_for_reply", "request_reply")
@@ -124,6 +125,19 @@ class _Session:
         self._phase = _Phase.AWAIT_INITIALIZE
         self._seen_ids: set[object] = set()
 
+    @property
+    def operational(self) -> bool:
+        return self._phase is _Phase.OPERATIONAL
+
+    @property
+    def seen_ids(self) -> set[object]:
+        return self._seen_ids
+
+    def resume(self, seen_ids: set[object]) -> None:
+        """Carry on a session whose handshake an earlier version completed."""
+        self._phase = _Phase.OPERATIONAL
+        self._seen_ids = seen_ids
+
     def handle(self, message: object) -> None:
         if isinstance(message, list):
             if not message:
@@ -204,6 +218,8 @@ def serve(
     emit: Callable[[object], None],
     initialize_result: Callable[[], dict[str, object]],
     dispatch: Callable[[str, dict[str, object]], object],
+    updater: Updater | None = None,
+    continue_fd: int | None = None,
 ) -> None:
     """Run one stdio JSON-RPC session until the input stream ends.
 
@@ -215,10 +231,15 @@ def serve(
     # Reading bytes keeps each malformed UTF-8 frame to one dropped line; already
     # decoded text streams work too.
     source: IO[str] | IO[bytes] = stream.buffer if isinstance(stream, io.TextIOWrapper) else stream
+    if continue_fd is not None:
+        source, seen = take_over(continue_fd)
+        session.resume(seen)
     for frame in read_frames(source):
         if isinstance(frame, DroppedFrame):
             emit(_error(None, PARSE_ERROR, frame.message))
             continue
+        if updater is not None and session.operational:
+            updater.hand_over(frame, source, session.seen_ids)
         try:
             message = json.loads(frame)
         except (json.JSONDecodeError, UnicodeDecodeError):

@@ -26,6 +26,7 @@ from cross_agent_chat.claude_runtime import AGENTS_TIMEOUT_SECONDS
 from cross_agent_chat.codex import CodexConsumerKind
 from cross_agent_chat.core import (
     CODEX_ALIAS_DIGEST_LENGTH,
+    PROVIDERS,
     SCHEMA_VERSION,
     ChatError,
     KnownBrokers,
@@ -75,7 +76,10 @@ LOCAL_DISCOVERY_WORKERS: Final = 32
 LOCAL_DISCOVERY_TIMEOUT_SECONDS: Final = HEALTH_TIMEOUT_SECONDS
 
 
-PEER_PROVIDERS: Final = frozenset({"claude", "codex", "devin", "agy", "external"})
+PEER_PROVIDERS: Final = PROVIDERS | {"external"}
+# Providers 0.7.1 and older know. Rows for any other go in a separate list, which those
+# versions ignore, rather than make their whole listing incomplete.
+FIRST_PROVIDERS: Final = frozenset({"claude", "codex", "devin", "agy", "external"})
 
 
 # Every broker since 0.6.0 answers this request. New roster fields need no new flag:
@@ -442,11 +446,12 @@ def _targets_from_tailnet(
     this version cannot address still counts: it may share a name with one it can.
     """
     items = raw.get("peers") if isinstance(raw, dict) else None
-    if not isinstance(raw, dict) or not isinstance(items, list):
+    more = raw.get("more_peers", []) if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(items, list) or not isinstance(more, list):
         raise ChatError("Tailnet peer returned invalid discovery")
     targets: list[Target] = []
     understood = True
-    for raw_item in cast(list[object], items):
+    for raw_item in cast(list[object], [*items, *more]):
         if not isinstance(raw_item, dict):
             raise ChatError("Tailnet peer returned invalid discovery")
         item = cast(dict[str, object], raw_item)
@@ -671,6 +676,8 @@ def _receiving_qualification(
     deferred = mode in {"codex_stop_bound", "devin_stop_or_prompt_bound"}
     if mode == "agy_acp_hosted" and mechanism == "agy_hook":
         return True, True, "while_idle"
+    if mode == "grok_hook_bound" and mechanism == "grok_hook":
+        return False, True, "next_turn"
     if mode == "agy_invocation_bound" and mechanism == "agy_hook":
         return False, True, "next_turn"
     if owning_daemon:
@@ -900,14 +907,18 @@ def broker_roster(
     if titles:
         targets = _sorted_with_titles(root, targets, deadline)
     rows: list[dict[str, str]] = []
+    more: list[dict[str, str]] = []
     for target in targets:
         row = target.public()
         if not titles:
             row.pop("title", None)
-        rows.append({**row, "generation": target.generation, "session_key": target.session_key})
+        (rows if target.provider in FIRST_PROVIDERS else more).append(
+            {**row, "generation": target.generation, "session_key": target.session_key}
+        )
     return {
         "schema_version": SCHEMA_VERSION,
         "peers": rows,
+        **({"more_peers": more} if more else {}),
         "local_discovery": "complete" if complete else "incomplete",
     }
 

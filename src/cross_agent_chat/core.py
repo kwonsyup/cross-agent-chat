@@ -20,10 +20,11 @@ from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, Literal, NoReturn, cast
+from typing import Any, Final, Literal, NoReturn, cast, get_args
 from uuid import UUID, uuid4
 
-Provider = Literal["claude", "codex", "devin", "agy"]
+Provider = Literal["claude", "codex", "devin", "agy", "grok"]
+PROVIDERS: Final = frozenset(get_args(Provider))
 
 
 SCHEMA_VERSION: Final = 1
@@ -369,7 +370,7 @@ class Route:
             fail("logical alias is not canonical")
         if self.schema_version != SCHEMA_VERSION:
             fail("route schema is unsupported")
-        if self.provider not in {"claude", "codex", "devin", "agy"}:
+        if self.provider not in PROVIDERS:
             fail("route provider is invalid")
         valid_session_id(self.provider, self.session_id)
         valid_uuid(self.generation, "route generation")
@@ -407,7 +408,7 @@ class Route:
         owner_identity: str | None = None,
         profile_root: str | None = None,
     ) -> Route:
-        if provider not in {"claude", "codex", "devin", "agy"}:
+        if provider not in PROVIDERS:
             fail("route provider is invalid")
         typed_provider = cast(Provider, provider)
         canonical = canonical_cwd(cwd)
@@ -457,7 +458,7 @@ class Route:
         if (
             not isinstance(values["schema_version"], int)
             or isinstance(values["schema_version"], bool)
-            or values["provider"] not in {"claude", "codex", "devin", "agy"}
+            or values["provider"] not in PROVIDERS
             or not all(
                 isinstance(values[key], str)
                 for key in (
@@ -479,7 +480,7 @@ class Route:
             fail("route schema is unsupported")
         return cls(
             schema_version=values["schema_version"],
-            provider=values["provider"],
+            provider=cast(Provider, values["provider"]),
             session_id=cast(str, values["session_id"]),
             device=cast(str, values["device"]),
             cwd=cast(str, values["cwd"]),
@@ -665,12 +666,13 @@ class Registry:
         self.root = root
         ensure_private_dir(root)
         self.path = root / "routes.json"
-        self.devin_path = root / "devin-routes.json"
+        # A version that predates a provider never opens that provider's file.
+        self.own_paths = {name: root / f"{name}-routes.json" for name in ("devin", "agy", "grok")}
 
     def routes(self) -> list[Route]:
         routes = self._read(self.path, expected_provider="legacy")
-        routes.extend(self._read(self.devin_path, expected_provider="devin"))
-        routes.extend(self._read(self.root / "agy-routes.json", expected_provider="agy"))
+        for provider, own_path in self.own_paths.items():
+            routes.extend(self._read(own_path, expected_provider=provider))
         for path in (self.root / "aliases").glob("*.json"):
             route, active = self._binding(path)
             if active:
@@ -688,9 +690,7 @@ class Registry:
             fail("route registry contains duplicate identities")
         return routes
 
-    def _read(
-        self, path: Path, *, expected_provider: Literal["legacy", "devin", "agy"]
-    ) -> list[Route]:
+    def _read(self, path: Path, *, expected_provider: str) -> list[Route]:
         if not path.exists():
             return []
         require_private_file(path)
@@ -727,7 +727,7 @@ class Registry:
         unaliased = [item for item in routes if not item.logical_alias]
         legacy = [item.to_dict() for item in unaliased if item.provider in {"claude", "codex"}]
         atomic_json(self.path, legacy)
-        for provider, path in (("devin", self.devin_path), ("agy", self.root / "agy-routes.json")):
+        for provider, path in self.own_paths.items():
             records = [item.to_dict() for item in unaliased if item.provider == provider]
             if records:
                 atomic_json(path, records)
@@ -1101,7 +1101,7 @@ class Inbox:
 def authenticate_sender(
     routes: list[Route], provider: str, parent_pid: int, host_thread_id: str | None
 ) -> Route:
-    if provider in {"claude", "devin", "agy"}:
+    if provider in {"claude", "devin", "agy", "grok"}:
         matches = [item for item in routes if item.provider == provider and item.pid == parent_pid]
         if len(matches) != 1:
             hint = (

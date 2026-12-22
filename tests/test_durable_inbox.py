@@ -146,7 +146,7 @@ def test_child_chat_send_and_return_to_parent(
     )
     child = route(tmp_path, "claude", None, child_pid)
     monkeypatch.setenv("CAC_ALIAS", "editor")
-    monkeypatch.setattr(hook_io, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(hook_io, "_borrowed_claude_hook", lambda pid: False)
     monkeypatch.setattr(
         hook_io, "hook_input", lambda _: {"session_id": child.session_id, "cwd": child.cwd}
     )
@@ -347,7 +347,7 @@ def test_registration_flag_overrides_environment_without_stealing_parent(
 ) -> None:
     root = tmp_path / "state"
     monkeypatch.setenv("CAC_ALIAS", "shell")
-    monkeypatch.setattr(hook_io, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(hook_io, "_borrowed_claude_hook", lambda pid: False)
     monkeypatch.setattr(couriers, "_spawn_courier", lambda *args: None)
     monkeypatch.setattr(ownership, "_owner_anchor_document", lambda *args: None)
     monkeypatch.setattr(ownership, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))

@@ -21,8 +21,10 @@ from cross_agent_chat.config_files import (
     _snapshot_path,
 )
 from cross_agent_chat.core import ChatError
+from cross_agent_chat.install_state import _text
 from cross_agent_chat.provider_config import (
     SERVER_NAME,
+    _grok_config,
     _is_owned_agy_hook_group,
     _owned_hook_trust_keys,
     _remove_devin_hooks,
@@ -51,12 +53,28 @@ class Installer(StagedInstall):
         recorded_paths: dict[str, str] | None,
         writes: dict[Path, tuple[PathSnapshot, bytes]],
     ) -> bytes:
+        def transformed(_current: bytes) -> bytes:
+            value = config_files._json_object(path)
+            transform(value)
+            return _json_bytes(value)
+
+        return self._update_for_uninstall(
+            path, transformed, recorded_paths=recorded_paths, writes=writes
+        )
+
+    def _update_for_uninstall(
+        self,
+        path: Path,
+        transform: Callable[[bytes], bytes],
+        *,
+        recorded_paths: dict[str, str] | None,
+        writes: dict[Path, tuple[PathSnapshot, bytes]],
+    ) -> bytes:
         for attempt in range(5):
             if recorded_paths is not None:
                 self._require_recorded_provider_paths(recorded_paths)
             before = path.read_bytes() if path.exists() else None
-            value = config_files._json_object(path)
-            transform(value)
+            payload = transform(before or b"")
             if recorded_paths is not None:
                 self._require_recorded_provider_paths(recorded_paths)
             current = path.read_bytes() if path.exists() else None
@@ -65,7 +83,6 @@ class Installer(StagedInstall):
                     time.sleep(0.05)
                     continue
                 break
-            payload = _json_bytes(value)
             writes[path] = (_snapshot_path(path), payload)
             config_files._atomic_write(path, payload, mode=_shared_path_mode(path))
             return payload
@@ -315,6 +332,9 @@ class Installer(StagedInstall):
         if "agy" in self.providers:
             config_files._json_object(destinations[self.agy_mcp])
             config_files._json_object(destinations[self.agy_hooks])
+        if "grok" in self.providers:
+            _grok_config(_text(destinations[self.grok_config]), None)
+            config_files._json_object(destinations[self.grok_hooks])
         uninstall_writes: dict[Path, tuple[PathSnapshot, bytes]] = {}
         stable_entrypoint = self.home / cast(str, metadata["stable_entrypoint"])
         managed_entrypoints = tuple(
@@ -448,6 +468,21 @@ class Installer(StagedInstall):
                 self._update_json_for_uninstall(
                     current_destinations[self.agy_hooks],
                     remove_agy_hooks,
+                    recorded_paths=recorded_paths,
+                    writes=uninstall_writes,
+                )
+            if "grok" in self.providers and not self._provider_path_has_remaining_owner(
+                "grok_hooks", remaining_profiles
+            ):
+                self._update_json_for_uninstall(
+                    current_destinations[self.grok_hooks],
+                    _remove_hooks,
+                    recorded_paths=recorded_paths,
+                    writes=uninstall_writes,
+                )
+                self._update_for_uninstall(
+                    current_destinations[self.grok_config],
+                    lambda text: _grok_config(text.decode(), None).encode(),
                     recorded_paths=recorded_paths,
                     writes=uninstall_writes,
                 )

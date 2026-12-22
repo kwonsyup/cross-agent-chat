@@ -186,7 +186,7 @@ class _CourierServer:
         self.daemon_ingress: CodexDaemonIngress | None = None
         if route.provider == "codex":
             self.courier, self.consumer_kind, self.daemon_ingress = _codex_paths(root, route)
-        elif route.provider in {"devin", "agy"}:
+        elif route.provider in {"devin", "agy", "grok"}:
             self.courier = CodexCourier(
                 alias=route.logical_alias or route.alias,
                 generation=route.generation,
