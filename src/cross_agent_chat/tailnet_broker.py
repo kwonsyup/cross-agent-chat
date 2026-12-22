@@ -18,8 +18,8 @@ from typing import cast
 
 from cross_agent_chat import __version__
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError
+from cross_agent_chat.receiving import authorize_remote, receive_remote
 from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL, PEERS_REQUEST, broker_roster
-from cross_agent_chat.sending import authorize_remote, receive_remote
 from cross_agent_chat.tailnet import (
     LOCAL_BROKER_HOST,
     LOCAL_BROKER_PORT,

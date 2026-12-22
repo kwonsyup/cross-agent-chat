@@ -30,12 +30,12 @@ from cross_agent_chat import roster, tailnet, wire
 from cross_agent_chat.core import (
     SCHEMA_VERSION,
     ChatError,
-    IntentStore,
     Registry,
     Route,
     UnknownDeliveryError,
     session_key,
 )
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.recipient import remote_token
 from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL, Target
 from cross_agent_chat.sending import send

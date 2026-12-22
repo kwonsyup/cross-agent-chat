@@ -18,13 +18,12 @@ from uuid import uuid4
 import pytest
 
 import cross_agent_chat.tailnet_broker as tailnet_broker_module
-from cross_agent_chat import __version__, roster, sending, tailnet
+from cross_agent_chat import __version__, receiving, roster, sending, tailnet
 from cross_agent_chat import wire as wire_module
 from cross_agent_chat.cli import parser
 from cross_agent_chat.core import (
     MAX_MESSAGE_BYTES,
     ChatError,
-    IntentStore,
     Registry,
     Route,
     UnknownDeliveryError,
@@ -32,15 +31,12 @@ from cross_agent_chat.core import (
     session_key,
 )
 from cross_agent_chat.couriers import ACCEPT_TIMEOUT_SECONDS
+from cross_agent_chat.envelope import wrapped_message
+from cross_agent_chat.intents import IntentStore
+from cross_agent_chat.receiving import AUTHORIZE_TIMEOUT_SECONDS, authorize_remote, receive_remote
 from cross_agent_chat.recipient import remote_token
 from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL, Target
-from cross_agent_chat.sending import (
-    AUTHORIZE_TIMEOUT_SECONDS,
-    authorize_remote,
-    receive_remote,
-    send,
-    wrapped_message,
-)
+from cross_agent_chat.sending import send
 from cross_agent_chat.tailnet import (
     TailnetIdentity,
     local_tailnet_address,
@@ -1940,7 +1936,7 @@ def test_remote_receiver_sanitizes_pre_effect_provider_error(
         "event_id": event_id,
         "status": "PRE_EFFECT_REJECTED",
         "provider": "codex",
-        "error": sending.REMOTE_COURIER_REFUSAL,
+        "error": receiving.REMOTE_COURIER_REFUSAL,
     }
 
 
@@ -2661,9 +2657,9 @@ def test_broker_receive_preserves_proven_rejection_and_post_write_uncertainty(
                 "status": "PRE_EFFECT_REJECTED",
                 "provider": "codex",
                 "error": (
-                    sending.REMOTE_SOURCE_AUTHORIZATION_FAILURE
+                    receiving.REMOTE_SOURCE_AUTHORIZATION_FAILURE
                     if stage == "authorize_pre"
-                    else sending.REMOTE_COURIER_ADMISSION_FAILURE
+                    else receiving.REMOTE_COURIER_ADMISSION_FAILURE
                 ),
             }
         ]

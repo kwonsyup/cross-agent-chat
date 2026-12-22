@@ -21,7 +21,8 @@ from cross_agent_chat.codex import (
     queue_native_input,
 )
 from cross_agent_chat.codex_hooks import codex_stop
-from cross_agent_chat.core import ChatError, IntentStore, Registry, Route, UnknownDeliveryError
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.registration import register, unregister
 from cross_agent_chat.wire import MAX_FRAME_BYTES
 

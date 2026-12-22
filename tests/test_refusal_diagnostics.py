@@ -8,7 +8,8 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import couriers, roster, sending, wire
+from cross_agent_chat import couriers, receiving, roster, wire
+from cross_agent_chat import envelope as envelope_module
 from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
 from cross_agent_chat.recipient import RecipientToken
 from cross_agent_chat.transport import remote_envelope
@@ -42,7 +43,7 @@ class Receiver:
             raise self.failure
 
     def receive(self) -> dict[str, object]:
-        return sending.receive_remote(self.root, self.envelope, "100.64.0.11")
+        return receiving.receive_remote(self.root, self.envelope, "100.64.0.11")
 
 
 def receiver(root: Path, monkeypatch: pytest.MonkeyPatch, *, external: bool = False) -> Receiver:
@@ -133,11 +134,11 @@ def receiver(root: Path, monkeypatch: pytest.MonkeyPatch, *, external: bool = Fa
     monkeypatch.setattr(roster, "local_targets", targets)
     monkeypatch.setattr(roster, "external_targets", targets)
     monkeypatch.setattr(wire, "request_tailnet", authorize)
-    monkeypatch.setattr(sending, "_envelope_reply_token", reply_token)
-    monkeypatch.setattr(sending, "_verify_remote_reply_token", verify_reply)
+    monkeypatch.setattr(envelope_module, "_envelope_reply_token", reply_token)
+    monkeypatch.setattr(envelope_module, "_verify_remote_reply_token", verify_reply)
     monkeypatch.setattr(Registry, "routes", routes)
     monkeypatch.setattr(wire, "request_socket", courier)
-    monkeypatch.setattr(sending, "_accept_external", endpoint)
+    monkeypatch.setattr(receiving, "_accept_external", endpoint)
     return state
 
 
@@ -169,13 +170,13 @@ def legacy_pre_effect_error(
 @pytest.mark.parametrize(
     ("phase", "expected", "external"),
     [
-        ("target", sending.REMOTE_TARGET_VALIDATION_FAILURE, False),
-        ("authorization", sending.REMOTE_SOURCE_AUTHORIZATION_FAILURE, False),
+        ("target", receiving.REMOTE_TARGET_VALIDATION_FAILURE, False),
+        ("authorization", receiving.REMOTE_SOURCE_AUTHORIZATION_FAILURE, False),
         ("reply_header", "reply token is invalid", False),
-        ("reply_binding", sending.REMOTE_REPLY_BINDING_FAILURE, False),
-        ("revalidation", sending.REMOTE_TARGET_VALIDATION_FAILURE, False),
-        ("courier", sending.REMOTE_COURIER_ADMISSION_FAILURE, False),
-        ("external", sending.REMOTE_EXTERNAL_ADMISSION_FAILURE, True),
+        ("reply_binding", receiving.REMOTE_REPLY_BINDING_FAILURE, False),
+        ("revalidation", receiving.REMOTE_TARGET_VALIDATION_FAILURE, False),
+        ("courier", receiving.REMOTE_COURIER_ADMISSION_FAILURE, False),
+        ("external", receiving.REMOTE_EXTERNAL_ADMISSION_FAILURE, True),
     ],
 )
 def test_private_error_is_replaced_at_its_actual_callsite_without_later_calls(

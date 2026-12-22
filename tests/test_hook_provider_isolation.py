@@ -26,13 +26,10 @@ from cross_agent_chat import (
     sending,
     wire,
 )
+from cross_agent_chat.config_files import SettingsError
 from cross_agent_chat.core import ChatError, Registry, Route
-from cross_agent_chat.install import (
-    Installer,
-    SettingsError,
-    _hook_group,
-    _owned_hook,
-)
+from cross_agent_chat.install import Installer
+from cross_agent_chat.provider_config import _hook_group, _owned_hook
 
 OWNER = "a" * 64
 DEVIN_BINARY = Path("/opt/devin/bin/devin")

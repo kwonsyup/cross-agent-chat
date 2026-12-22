@@ -14,16 +14,13 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import codex, ownership, roster, sending, tailnet
+from cross_agent_chat import codex, ownership, receiving, roster, sending, tailnet
+from cross_agent_chat import envelope as envelope_module
 from cross_agent_chat import wire as wire_module
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.envelope import wrapped_message
+from cross_agent_chat.intents import IntentStore
+from cross_agent_chat.receiving import receive_remote
 from cross_agent_chat.recipient import (
     RecipientToken,
     local_origin,
@@ -32,7 +29,7 @@ from cross_agent_chat.recipient import (
     remote_token,
 )
 from cross_agent_chat.roster import Target, peers
-from cross_agent_chat.sending import receive_remote, send, wrapped_message
+from cross_agent_chat.sending import send
 from cross_agent_chat.tailnet import TailnetIdentity
 from cross_agent_chat.tailnet_broker import handle_broker_request
 from cross_agent_chat.transport import remote_envelope
@@ -751,7 +748,9 @@ def test_local_send_wires_exact_original_title_into_advisory(
     body = str(accepted["message"])
     assert "Peer title (advisory): D project review\n" in body
     assert body.endswith("Keep the original.\n\nReturn its finding.")
-    reply = sending._envelope_reply_token(body, source.alias, str(accepted["event_id"]), "claude")
+    reply = envelope_module._envelope_reply_token(
+        body, source.alias, str(accepted["event_id"]), "claude"
+    )
     assert reply is not None and reply.handle == session_key("codex", source.session_id)
 
 
@@ -1289,9 +1288,9 @@ def test_v2_advisory_keeps_retained_header_reader_and_body_bytes() -> None:
         alias, token, message, event_id, "claude", source_title="D project review"
     )
     # This is the same exact-header reader retained by older v2 receivers.
-    parsed = sending._envelope_reply_token(wrapped, alias, event_id, "claude")
+    parsed = envelope_module._envelope_reply_token(wrapped, alias, event_id, "claude")
     assert parsed is not None and parsed == parse_recipient_token(token)
-    head = sending._wrapped_head_v2(alias, token, event_id, "claude")
+    head = envelope_module._wrapped_head_v2(alias, token, event_id, "claude")
     assert wrapped.startswith(head + "Peer title (advisory): D project review\n")
     assert wrapped.endswith(message)
     assert "chat_send with the Reply handle above" in wrapped
@@ -1468,7 +1467,7 @@ def test_remote_receive_rejects_every_truncated_v2_prefix(
     full = wrapped_message(source_alias, token, "ping", event_id, "claude")
     # Advisory text is content after the verified header. Every truncated
     # header remains invalid; arbitrary complete-header content remains valid.
-    head = sending._wrapped_head_v2(source_alias, token, event_id, "claude")
+    head = envelope_module._wrapped_head_v2(source_alias, token, event_id, "claude")
 
     rejections = 0
     for cut in range(len(marker), len(head)):
@@ -1614,7 +1613,7 @@ def test_remote_receive_never_reclassifies_an_unknown_reply_check_outcome(
     def unresolved(*_args: object, **_kwargs: object) -> NoReturn:
         raise unknown
 
-    monkeypatch.setattr(sending, boundary, unresolved)
+    monkeypatch.setattr(envelope_module, boundary, unresolved)
     with pytest.raises(UnknownDeliveryError) as caught:
         receive_remote(tmp_path, envelope, OWNER)
     assert caught.value is unknown
@@ -1633,11 +1632,11 @@ def test_remote_receive_keeps_an_unrecognized_reply_verifier_failure_private(
     def failed(*_args: object, **_kwargs: object) -> NoReturn:
         raise ChatError("fixture-private read failure")
 
-    monkeypatch.setattr(sending, "_verify_remote_reply_token", failed)
+    monkeypatch.setattr(envelope_module, "_verify_remote_reply_token", failed)
     response = receive_remote(tmp_path, envelope, OWNER)
     assert set(response) == {"schema_version", "event_id", "status", "provider", "error"}
     assert response["status"] == "PRE_EFFECT_REJECTED"
-    assert response["error"] == sending.REMOTE_REPLY_BINDING_FAILURE
+    assert response["error"] == receiving.REMOTE_REPLY_BINDING_FAILURE
     assert "fixture-private" not in str(response)
     assert accepts == []
 

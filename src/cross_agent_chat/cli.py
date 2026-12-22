@@ -21,13 +21,7 @@ from cross_agent_chat.codex_desktop import (
     native_startup,
 )
 from cross_agent_chat.codex_hooks import codex_stop, drain_hook
-from cross_agent_chat.core import (
-    ChatError,
-    Inbox,
-    IntentStore,
-    valid_name,
-    valid_uuid,
-)
+from cross_agent_chat.core import ChatError, Inbox, valid_name, valid_uuid
 from cross_agent_chat.courier_server import courier_server
 from cross_agent_chat.devin import DevinCapabilityExpiredError
 from cross_agent_chat.devin_hooks import (
@@ -46,6 +40,7 @@ from cross_agent_chat.external import (
     write_credential,
 )
 from cross_agent_chat.hook_io import emit_inbox_hook
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.mcp_server import (
     MethodNotFound,
     normalize_send_arguments,
@@ -117,12 +112,8 @@ def _installer(
     codex_native_queue: bool | None = None,
     requested: Iterable[str] | None = None,
 ) -> Installer:
-    from cross_agent_chat.install import (
-        Installer,
-        default_device,
-        installed_device,
-        resolve_providers,
-    )
+    from cross_agent_chat.install import Installer
+    from cross_agent_chat.install_state import default_device, installed_device, resolve_providers
 
     home = Path.home()
     raw_codex_home = os.environ.get("CODEX_HOME")
@@ -162,7 +153,7 @@ def _installer(
 
 
 def _doctor_installer(device: str | None) -> Installer | None:
-    from cross_agent_chat.install import NoProviderRootsError
+    from cross_agent_chat.config_files import NoProviderRootsError
 
     try:
         return _installer(device)
@@ -953,7 +944,7 @@ def run(arguments: argparse.Namespace) -> int:
     command = cast(str, arguments.command)
     if command == "codex-bind":
         from cross_agent_chat.core import session_key
-        from cross_agent_chat.install import installed_device
+        from cross_agent_chat.install_state import installed_device
         from cross_agent_chat.ownership import recipient_profile_root
         from cross_agent_chat.registration import bind_codex_client
 
@@ -1324,8 +1315,8 @@ def run(arguments: argparse.Namespace) -> int:
         # run; the approval is a hard requirement, not a parsed courtesy.
         if not arguments.yes:
             _fail("_install-staged requires --yes")
-        from cross_agent_chat.install import (
-            Installer,
+        from cross_agent_chat.install import Installer
+        from cross_agent_chat.install_state import (
             default_device,
             installed_device,
             resolve_providers,

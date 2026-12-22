@@ -14,8 +14,9 @@ import pytest
 from cross_agent_chat import couriers, devin_hooks, ownership, roster, sending, tailnet, tracking
 from cross_agent_chat import wire as wire_module
 from cross_agent_chat.codex import CodexCourier
-from cross_agent_chat.core import ChatError, IntentStatus, IntentStore, Registry, Route, session_key
+from cross_agent_chat.core import ChatError, Registry, Route, session_key
 from cross_agent_chat.devin import DevinCurrentBoundary
+from cross_agent_chat.intents import IntentStatus, IntentStore
 from cross_agent_chat.native_helper import NativeDispatchStore, NativeHelperStore
 from cross_agent_chat.recipient import local_token, remote_token
 from cross_agent_chat.tailnet import TailnetIdentity

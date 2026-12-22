@@ -25,22 +25,31 @@ import pytest
 import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
-from cross_agent_chat import __version__, cli, couriers
-from cross_agent_chat.cli import parser
-from cross_agent_chat.codex import CodexCourier
-from cross_agent_chat.core import ChatError, Registry, Route
-from cross_agent_chat.install import (
+from cross_agent_chat import __version__, cli, config_files, couriers
+from cross_agent_chat.broker_control import (
     BROKER_HEALTH_REQUEST_TIMEOUT_SECONDS,
     BROKER_HEALTH_WAIT_SECONDS,
-    OWNED_TOML_START,
-    REGISTRATION_HOOK_TIMEOUT_SECONDS,
     BrokerService,
+    _process_identity_digest,
+)
+from cross_agent_chat.cli import parser
+from cross_agent_chat.codex import CodexCourier
+from cross_agent_chat.config_files import (
     ConfigurationChangedError,
-    Installer,
-    InstallReport,
     PathSnapshot,
     SettingsError,
-    SetupRollbackError,
+    _restore_path,
+    _snapshot_path,
+)
+from cross_agent_chat.core import ChatError, Registry, Route
+from cross_agent_chat.install import Installer, discover_executable
+from cross_agent_chat.install_state import InstallReport, installed_device
+from cross_agent_chat.native_helper import (
+    native_helper_create_hook_group,
+)
+from cross_agent_chat.provider_config import (
+    OWNED_TOML_START,
+    REGISTRATION_HOOK_TIMEOUT_SECONDS,
     _hook_command,
     _hook_event_name,
     _hook_group,
@@ -48,16 +57,8 @@ from cross_agent_chat.install import (
     _hook_trust_hash,
     _owned_hook,
     _owned_hook_native_queue,
-    _package_tree_digest,
-    _process_identity_digest,
-    _restore_path,
-    _snapshot_path,
-    discover_executable,
-    installed_device,
 )
-from cross_agent_chat.native_helper import (
-    native_helper_create_hook_group,
-)
+from cross_agent_chat.staged_install import SetupRollbackError, _package_tree_digest
 
 
 def test_codex_session_start_keeps_provider_hook_output() -> None:
@@ -2465,7 +2466,6 @@ def test_setup_rejects_provider_change_after_payload_preparation(tmp_path: Path)
 def test_setup_rechecks_later_provider_destination_after_prior_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cross_agent_chat import install
 
     home = tmp_path / "home"
     claude_config = home / ".claude.json"
@@ -2475,14 +2475,14 @@ def test_setup_rechecks_later_provider_destination_after_prior_write(
     prepared = installer._prepare_setup()
     concurrent = json.dumps({"mcpServers": {"concurrent-user": {}}})
     first_destination = prepared.destinations[installer.claude_settings]
-    real_write = install._atomic_write
+    real_write = config_files._atomic_write
 
     def write(path: Path, payload: bytes, mode: int = 0o600) -> None:
         real_write(path, payload, mode)
         if path == first_destination:
             claude_config.write_text(concurrent)
 
-    monkeypatch.setattr(install, "_atomic_write", write)
+    monkeypatch.setattr(config_files, "_atomic_write", write)
 
     with pytest.raises(ConfigurationChangedError, match="changed before setup write"):
         installer.setup(prepared=prepared)
@@ -2694,7 +2694,7 @@ def test_activate_starts_only_owned_launch_agent(
             return subprocess.CompletedProcess(command, 113, "", "not found")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
 
     installer.activate()
@@ -2755,7 +2755,7 @@ def test_activate_reloads_existing_owned_launch_agent(
             return subprocess.CompletedProcess(command, 113, "", "not found")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
 
     installer.activate()
@@ -2792,9 +2792,9 @@ def test_activate_waits_for_existing_broker_to_stop_before_bootstrap(
             bootstrap_print_count = print_after_bootout
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", lambda _: None)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", lambda _: None)
 
     installer.activate()
 
@@ -2819,9 +2819,9 @@ def test_activate_retries_transient_launchd_bootstrap_once(
             return subprocess.CompletedProcess(command, code, "", "transient")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", lambda _: None)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", lambda _: None)
 
     installer.activate()
 
@@ -2859,11 +2859,11 @@ def test_activate_stops_only_verified_owner_local_orphan_broker(
             return subprocess.CompletedProcess(command, 0, "", "")
         return subprocess.CompletedProcess(command, 113, "", "not found")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: False)
     monkeypatch.setattr(installer, "_wait_for_broker_port_release", lambda: next(released))
     monkeypatch.setattr(
-        "cross_agent_chat.install.os.kill",
+        "cross_agent_chat.config_files.os.kill",
         lambda pid, sent_signal: killed.append((pid, sent_signal)),
     )
 
@@ -2896,12 +2896,14 @@ def test_orphan_stop_rejects_process_incarnation_change_before_signal(
             return subprocess.CompletedProcess(command, 0, "cross-agent-chat 0.1.1\n", "")
         return subprocess.CompletedProcess(command, 113, "", "not found")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: False)
     monkeypatch.setattr(
-        "cross_agent_chat.install._process_identity_digest", lambda _pid: next(identities)
+        "cross_agent_chat.broker_control._process_identity_digest", lambda _pid: next(identities)
     )
-    monkeypatch.setattr("cross_agent_chat.install.os.kill", lambda pid, _signal: killed.append(pid))
+    monkeypatch.setattr(
+        "cross_agent_chat.config_files.os.kill", lambda pid, _signal: killed.append(pid)
+    )
 
     with pytest.raises(SettingsError, match="process changed before termination"):
         installer._stop_owned_orphan_broker()
@@ -2932,11 +2934,13 @@ def test_orphan_stop_accepts_process_exit_at_signal_when_port_is_free(
             return subprocess.CompletedProcess(command, 0, "cross-agent-chat 0.1.1\n", "")
         return subprocess.CompletedProcess(command, 113, "", "not found")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: next(port_checks))
-    monkeypatch.setattr("cross_agent_chat.install._process_identity_digest", lambda _pid: "a" * 64)
     monkeypatch.setattr(
-        "cross_agent_chat.install.os.kill",
+        "cross_agent_chat.broker_control._process_identity_digest", lambda _pid: "a" * 64
+    )
+    monkeypatch.setattr(
+        "cross_agent_chat.config_files.os.kill",
         lambda _pid, _signal: (_ for _ in ()).throw(ProcessLookupError()),
     )
 
@@ -2955,7 +2959,7 @@ def test_bootout_failure_is_not_reported_as_success(
             return subprocess.CompletedProcess(command, 5, "", "failed")
         return subprocess.CompletedProcess(command, 0, "state = running\n", "")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
 
     with pytest.raises(SettingsError, match="could not stop"):
         installer._bootout()
@@ -3002,9 +3006,9 @@ def test_broker_port_probe_uses_broker_reuse_semantics(
             calls.append("close")
 
     probe = ProbeSocket()
-    monkeypatch.setattr("cross_agent_chat.install.socket.socket", lambda *_args: probe)
+    monkeypatch.setattr("cross_agent_chat.broker_control.socket.socket", lambda *_args: probe)
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(
             command,
             0,
@@ -3039,9 +3043,11 @@ def test_broker_port_probe_rejects_second_wildcard_listener_readback(
         def close(self) -> None:
             return
 
-    monkeypatch.setattr("cross_agent_chat.install.socket.socket", lambda *_args: ProbeSocket())
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.socket.socket", lambda *_args: ProbeSocket()
+    )
+    monkeypatch.setattr(
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(
             command,
             0,
@@ -3077,9 +3083,11 @@ def test_broker_port_probe_timeout_returns_false_and_closes_socket(
             nonlocal closed
             closed = True
 
-    monkeypatch.setattr("cross_agent_chat.install.socket.socket", lambda *_args: ProbeSocket())
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.socket.socket", lambda *_args: ProbeSocket()
+    )
+    monkeypatch.setattr(
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired(["lsof"], 5)),
     )
 
@@ -3096,7 +3104,7 @@ def test_orphan_probe_accepts_port_released_before_listener_readback(
     port_checks = iter((False, True))
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: next(port_checks))
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(command, 1, "", "not found"),
     )
 
@@ -3112,10 +3120,12 @@ def test_orphan_probe_accepts_port_released_after_listener_disappears(
     port_checks = iter((False, True))
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: next(port_checks))
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(command, 0, "4242\n", ""),
     )
-    monkeypatch.setattr("cross_agent_chat.install._process_identity_digest", lambda _pid: None)
+    monkeypatch.setattr(
+        "cross_agent_chat.broker_control._process_identity_digest", lambda _pid: None
+    )
 
     installer._stop_owned_orphan_broker()
 
@@ -3129,7 +3139,7 @@ def test_orphan_probe_accepts_port_release_after_lsof_timeout(
     port_checks = iter((False, True))
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: next(port_checks))
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired(["lsof"], 5)),
     )
 
@@ -3144,7 +3154,7 @@ def test_orphan_probe_timeout_remains_fail_closed_when_port_is_occupied(
     )
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: False)
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired(["lsof"], 5)),
     )
 
@@ -3286,7 +3296,7 @@ def test_install_restores_and_restarts_healthy_broker_after_candidate_health_fai
     monkeypatch.setattr(installer, "activate", activate)
     monkeypatch.setattr(installer, "verify", lambda **_kwargs: False)
     monkeypatch.setattr(installer, "_stop_broker", lambda: None)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", lambda _: None)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", lambda _: None)
 
     with pytest.raises(SettingsError, match="background broker did not become healthy"):
         installer.install()
@@ -3355,7 +3365,7 @@ def test_restore_absent_path_fsyncs_parent_after_removal(
     pointer.symlink_to("candidate")
     fsynced: list[Path] = []
     monkeypatch.setattr(
-        "cross_agent_chat.install._fsync_directory", lambda path: fsynced.append(path)
+        "cross_agent_chat.config_files._fsync_directory", lambda path: fsynced.append(path)
     )
 
     _restore_path(PathSnapshot(path=pointer, kind="absent"))
@@ -3396,7 +3406,6 @@ def test_staged_install_commits_stable_runtime_and_provider_paths(
 def test_staged_install_snapshots_provider_config_after_runtime_durability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cross_agent_chat import install as install_module
 
     home = tmp_path / "home"
     stable = home / "custom-tools" / "cross-agent-chat"
@@ -3418,7 +3427,7 @@ def test_staged_install_snapshots_provider_config_after_runtime_durability(
     monkeypatch.setattr(installer, "_remove_runtime_state", lambda: None)
     monkeypatch.setattr(installer, "activate", lambda: None)
     monkeypatch.setattr(installer, "verify", lambda **_kwargs: True)
-    monkeypatch.setattr(install_module, "_fsync_tree", fsync_staged)
+    monkeypatch.setattr(config_files, "_fsync_tree", fsync_staged)
 
     installer.install_staged(stage, stable)
 
@@ -3510,7 +3519,7 @@ def test_successive_staged_upgrades_and_rollback_preserve_live_courier_state(
 
     # A session still runs its courier from the original release.
     running = f"python {original_executable} _courier\n"
-    monkeypatch.setattr("cross_agent_chat.install._running_commands", lambda: running)
+    monkeypatch.setattr("cross_agent_chat.staged_install._running_commands", lambda: running)
     first = _staged_runtime(installer, "upgrade one", name="one")
     installer.install_staged(first, stable)
     second = _staged_runtime(installer, "upgrade two", name="two")
@@ -3765,7 +3774,6 @@ def test_staged_upgrade_persists_entrypoint_selected_for_transition(
 def test_staged_install_fsyncs_backup_and_journal_parents_before_first_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cross_agent_chat import install as install_module
 
     home = tmp_path / "home"
     stable = home / ".local/bin/cross-agent-chat"
@@ -3776,16 +3784,16 @@ def test_staged_install_fsyncs_backup_and_journal_parents_before_first_effect(
     monkeypatch.setattr(installer, "broker_is_loaded", lambda: False)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
     monkeypatch.setattr(
-        "cross_agent_chat.install._fsync_directory",
+        "cross_agent_chat.config_files._fsync_directory",
         lambda path: events.append(f"fsync:{path}"),
     )
-    original_symlink = install_module._atomic_symlink
+    original_symlink = config_files._atomic_symlink
 
     def runtime_switch(target: str, destination: Path) -> None:
         events.append("first-effect")
         original_symlink(target, destination)
 
-    monkeypatch.setattr(install_module, "_atomic_symlink", runtime_switch)
+    monkeypatch.setattr(config_files, "_atomic_symlink", runtime_switch)
     monkeypatch.setattr(
         installer,
         "_stop_couriers",
@@ -3820,7 +3828,6 @@ def test_staged_install_fsyncs_backup_and_journal_parents_before_first_effect(
 def test_staged_install_fsyncs_retargeted_provider_parent_before_runtime_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cross_agent_chat import install as install_module
 
     home = tmp_path / "home"
     home.mkdir()
@@ -3845,7 +3852,7 @@ def test_staged_install_fsyncs_retargeted_provider_parent_before_runtime_switch(
     def fsync_directory(path: Path) -> None:
         events.append(f"fsync:{path}")
 
-    original_symlink = install_module._atomic_symlink
+    original_symlink = config_files._atomic_symlink
 
     def runtime_switch(target: str, destination: Path) -> None:
         events.append("first-effect")
@@ -3858,9 +3865,9 @@ def test_staged_install_fsyncs_retargeted_provider_parent_before_runtime_switch(
     monkeypatch.setattr(installer, "_remove_runtime_state", lambda: None)
     monkeypatch.setattr(installer, "activate", lambda: None)
     monkeypatch.setattr(installer, "verify", lambda **_kwargs: True)
-    monkeypatch.setattr(install_module, "_fsync_tree", fsync_staged)
-    monkeypatch.setattr(install_module, "_fsync_directory", fsync_directory)
-    monkeypatch.setattr(install_module, "_atomic_symlink", runtime_switch)
+    monkeypatch.setattr(config_files, "_fsync_tree", fsync_staged)
+    monkeypatch.setattr(config_files, "_fsync_directory", fsync_directory)
+    monkeypatch.setattr(config_files, "_atomic_symlink", runtime_switch)
 
     installer.install_staged(stage, stable)
 
@@ -4815,7 +4822,7 @@ def test_setup_retains_backup_and_reports_compound_rollback_failure(
             raise OSError("candidate config write failed")
         raise OSError("provider rollback write failed")
 
-    monkeypatch.setattr("cross_agent_chat.install._atomic_write", fail_write)
+    monkeypatch.setattr("cross_agent_chat.config_files._atomic_write", fail_write)
 
     with pytest.raises(SetupRollbackError) as captured:
         installer.setup(prepared=prepared)
@@ -4891,7 +4898,6 @@ def test_staged_install_health_rollback_keeps_live_courier_state(
 def test_staged_install_does_not_restore_config_before_config_phase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cross_agent_chat import install as install_module
 
     home = tmp_path / "home"
     stable = home / "bin/cross-agent-chat"
@@ -4910,7 +4916,7 @@ def test_staged_install_does_not_restore_config_before_config_phase(
     monkeypatch.setattr(installer, "_validate_staged_runtime", lambda _: stage.resolve())
     monkeypatch.setattr(installer, "broker_is_loaded", lambda: False)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
-    monkeypatch.setattr(install_module, "_atomic_symlink", fail_runtime_switch)
+    monkeypatch.setattr(config_files, "_atomic_symlink", fail_runtime_switch)
     monkeypatch.setattr(
         installer,
         "_stop_couriers",
@@ -4949,7 +4955,7 @@ def test_staged_install_health_failure_restores_predecessor(
     monkeypatch.setattr(installer, "activate", activate)
     monkeypatch.setattr(installer, "verify", lambda **_kwargs: False)
     monkeypatch.setattr(installer, "_stop_broker", lambda: None)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", lambda _: None)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", lambda _: None)
 
     with pytest.raises(SettingsError, match="background broker did not become healthy"):
         installer.install_staged(stage, stable)
@@ -5128,7 +5134,7 @@ def test_loaded_predecessor_health_snapshot_retries_transient_failure(
     monkeypatch.setattr(installer, "_remove_runtime_state", lambda: None)
     monkeypatch.setattr(installer, "activate", lambda: None)
     monkeypatch.setattr(installer, "verify", lambda **_kwargs: True)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", lambda _: None)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", lambda _: None)
 
     installer.install()
 
@@ -5152,7 +5158,7 @@ def test_install_allows_bounded_launchd_throttle_recovery(
     monkeypatch.setattr(installer, "_remove_runtime_state", lambda: None)
     monkeypatch.setattr(installer, "activate", lambda: None)
     monkeypatch.setattr(installer, "verify", verify)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", lambda _: None)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", lambda _: None)
 
     installer.install()
 
@@ -5176,7 +5182,7 @@ def test_install_allows_broker_readiness_after_sixty_seconds(
     monkeypatch.setattr(installer, "_remove_runtime_state", lambda: None)
     monkeypatch.setattr(installer, "activate", lambda: None)
     monkeypatch.setattr(installer, "verify", verify)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", lambda _: None)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", lambda _: None)
 
     installer.install()
 
@@ -5220,7 +5226,7 @@ def test_uninstall_removes_only_owned_background_surfaces(
             return subprocess.CompletedProcess(command, 113, "", "not found")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
 
     installer.uninstall()
@@ -5335,13 +5341,13 @@ def test_verify_requires_loaded_responsive_background_broker(
     installer.setup()
 
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(command, 113, "", "not found"),
     )
     assert not installer.verify()
 
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(
             command,
             0,
@@ -5371,7 +5377,7 @@ def test_broker_health_rejects_spawn_scheduled_job_with_orphan_ready_response(
     executable.write_text("candidate")
     installer = Installer(home=home, executable=executable, device="studio")
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(
             command,
             0,
@@ -5412,7 +5418,7 @@ def test_previous_broker_health_accepts_legacy_response_only_from_launchd_pid(
             "",
         )
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(
         "cross_agent_chat.wire.request_tailnet",
         lambda *_args, **_kwargs: {"schema_version": 1, "status": "READY"},
@@ -5440,7 +5446,7 @@ def test_previous_broker_health_accepts_same_program_legacy_response(
             "",
         )
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(
         "cross_agent_chat.wire.request_tailnet",
         lambda *_args, **_kwargs: {"schema_version": 1, "status": "READY"},
@@ -5483,7 +5489,7 @@ def test_previous_broker_health_binds_rich_version_to_predecessor_program(
             "module_path": str(module),
         }
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
 
     assert installer._previous_broker_is_healthy()
@@ -5498,7 +5504,7 @@ def test_broker_health_reports_timeout_as_unavailable(
         home=tmp_path / "home", executable=Path("/opt/cross-agent-chat"), device="studio"
     )
     monkeypatch.setattr(
-        "cross_agent_chat.install.subprocess.run",
+        "cross_agent_chat.broker_control.subprocess.run",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             subprocess.TimeoutExpired(["launchctl"], 5)
         ),
@@ -5577,8 +5583,8 @@ def test_candidate_health_wait_has_one_monotonic_total_deadline(
         now += timeout
         return False
 
-    monkeypatch.setattr("cross_agent_chat.install.time.monotonic", monotonic)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", sleep)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.monotonic", monotonic)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", sleep)
 
     assert not installer._wait_for_broker_health(unavailable)
     assert now == pytest.approx(BROKER_HEALTH_WAIT_SECONDS)
@@ -5611,8 +5617,8 @@ def test_predecessor_health_wait_uses_one_request_per_iteration_and_total_deadli
         now += timeout
         return {"schema_version": 1, "status": "UNAVAILABLE"}
 
-    monkeypatch.setattr("cross_agent_chat.install.time.monotonic", monotonic)
-    monkeypatch.setattr("cross_agent_chat.install.time.sleep", sleep)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.monotonic", monotonic)
+    monkeypatch.setattr("cross_agent_chat.install_state.time.sleep", sleep)
     monkeypatch.setattr(
         installer,
         "_broker_service",
@@ -6105,10 +6111,10 @@ def test_uninstall_removes_stable_runtime_but_not_legacy_predecessor(
             return subprocess.CompletedProcess(command, 113, "", "not found")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
+    monkeypatch.setattr("cross_agent_chat.broker_control.subprocess.run", run)
     monkeypatch.setattr(installer, "_broker_port_is_available", lambda: True)
     monkeypatch.setattr(
-        "cross_agent_chat.install._process_identity_digest",
+        "cross_agent_chat.broker_control._process_identity_digest",
         lambda pid: identity if pid == os.getpid() else None,
     )
 

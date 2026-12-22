@@ -12,15 +12,13 @@ from cross_agent_chat import couriers, ownership, tailnet, wire
 from cross_agent_chat.core import (
     SCHEMA_VERSION,
     ChatError,
-    DeliveryReceiptStore,
     Inbox,
-    Intent,
-    IntentStore,
     Registry,
     Route,
     session_key,
     valid_uuid,
 )
+from cross_agent_chat.intents import DeliveryReceiptStore, Intent, IntentStore
 from cross_agent_chat.native_helper import NativeDispatchStore, NativeHelperStore
 from cross_agent_chat.recipient import parse_recipient_token
 

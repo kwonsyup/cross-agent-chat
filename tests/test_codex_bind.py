@@ -21,6 +21,7 @@ from cross_agent_chat import (
     core,
     couriers,
     hook_io,
+    install_state,
     iterm2_bridge,
     ownership,
     registration,
@@ -293,11 +294,9 @@ def test_bound_cli_returns_exact_generation(
 ) -> None:
     import json
 
-    from cross_agent_chat import install
-
     tid = str(uuid4())
     launch.select(41, tid)
-    monkeypatch.setattr(install, "installed_device", lambda **kw: "device")
+    monkeypatch.setattr(install_state, "installed_device", lambda **kw: "device")
     monkeypatch.setattr(cli, "state_root", lambda: launch.root)
     assert cli.main(["codex-bind", "--thread-id", tid, "--client-pid", "41"]) == 0
     receipt = json.loads(capsys.readouterr().out)

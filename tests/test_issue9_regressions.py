@@ -11,10 +11,11 @@ from uuid import uuid4
 
 import pytest
 
-import cross_agent_chat.install as install_module
-from cross_agent_chat import roster, sending, tailnet, wire
-from cross_agent_chat.core import ChatError, IntentStore, Route
-from cross_agent_chat.install import Installer, SettingsError
+from cross_agent_chat import config_files, provider_config, roster, sending, tailnet, wire
+from cross_agent_chat.config_files import SettingsError
+from cross_agent_chat.core import ChatError, Route
+from cross_agent_chat.install import Installer
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.recipient import local_token, remote_token
 from cross_agent_chat.tailnet import TailnetIdentity
 
@@ -460,7 +461,7 @@ def test_uninstall_retries_json_cleanup_without_losing_concurrent_user_key(
     )
     installer.setup()
     selected = getattr(installer, path_name)
-    original_json_object = install_module._json_object
+    original_json_object = config_files._json_object
     calls = 0
     inject_on_read = 1 if path_name == "claude_config" else 2
 
@@ -475,7 +476,7 @@ def test_uninstall_retries_json_cleanup_without_losing_concurrent_user_key(
                 path.write_text(json.dumps(concurrent))
         return value
 
-    monkeypatch.setattr(install_module, "_json_object", read_then_user_writes)
+    monkeypatch.setattr(config_files, "_json_object", read_then_user_writes)
     _safe_uninstall(installer, monkeypatch)
 
     installer.uninstall()
@@ -777,7 +778,7 @@ def test_uninstall_reactivates_for_post_stop_errors(
     monkeypatch.setattr(installer, "_stop_couriers", stop_couriers)
     monkeypatch.setattr(installer, "activate", lambda: events.append("activate"))
     if failure_point == "transform":
-        monkeypatch.setattr(install_module, "_remove_owned_hook_trust", fail_transform)
+        monkeypatch.setattr(provider_config, "_remove_owned_hook_trust", fail_transform)
 
     with pytest.raises(SettingsError):
         installer.uninstall()
@@ -803,7 +804,7 @@ def test_uninstall_rolls_back_owned_writes_after_later_json_write_failure(
         installer.codex_hooks,
     )
     before = {path: path.read_bytes() for path in surfaces}
-    original_atomic_write = install_module._atomic_write
+    original_atomic_write = config_files._atomic_write
     reactivated: list[bool] = []
 
     def fail_claude_settings(path: Path, payload: bytes, mode: int = 0o600) -> None:
@@ -811,7 +812,7 @@ def test_uninstall_rolls_back_owned_writes_after_later_json_write_failure(
             raise OSError("injected Claude settings write failure")
         original_atomic_write(path, payload, mode)
 
-    monkeypatch.setattr(install_module, "_atomic_write", fail_claude_settings)
+    monkeypatch.setattr(config_files, "_atomic_write", fail_claude_settings)
     monkeypatch.setattr(installer, "broker_is_loaded", lambda: True)
     monkeypatch.setattr(installer, "_stop_broker", lambda: None)
     monkeypatch.setattr(installer, "_stop_couriers", lambda: None)

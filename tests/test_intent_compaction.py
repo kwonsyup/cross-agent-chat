@@ -20,15 +20,9 @@ from uuid import uuid4
 import pytest
 
 from cross_agent_chat import core
-from cross_agent_chat.core import (
-    ChatError,
-    DeliveryReceiptStore,
-    Intent,
-    IntentStatus,
-    IntentStore,
-    Route,
-    session_key,
-)
+from cross_agent_chat import intents as intents_module
+from cross_agent_chat.core import ChatError, Route, session_key
+from cross_agent_chat.intents import DeliveryReceiptStore, Intent, IntentStatus, IntentStore
 from cross_agent_chat.tracking import owner_event_status
 
 
@@ -73,7 +67,7 @@ def small_compaction(monkeypatch: pytest.MonkeyPatch) -> None:
         "INTENT_COMPACTION_MIN_ARCHIVED": 2,
         "INTENT_ARCHIVE_AGE_SECONDS": 3600.0,
     }.items():
-        monkeypatch.setattr(core, name, value, raising=False)
+        monkeypatch.setattr(intents_module, name, value)
 
 
 def test_decided_rows_archive_while_undecided_stay_and_custody_is_intact(

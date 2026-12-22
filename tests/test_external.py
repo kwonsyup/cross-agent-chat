@@ -25,21 +25,16 @@ from cross_agent_chat import (
     external,
     external_callback,
     ownership,
+    receiving,
     roster,
     sending,
     tailnet,
     wire,
 )
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStatus,
-    IntentStore,
-    Registry,
-    Route,
-    atomic_json,
-    session_key,
-)
+from cross_agent_chat import envelope as envelope_module
+from cross_agent_chat.core import ChatError, Registry, Route, atomic_json, session_key
 from cross_agent_chat.external import ExternalEndpoint, ExternalEndpointStore, endpoint_effect_lock
+from cross_agent_chat.intents import IntentStatus, IntentStore
 from cross_agent_chat.recipient import local_token, parse_recipient_token, remote_token
 from cross_agent_chat.tailnet import TailnetIdentity
 from cross_agent_chat.tailnet_broker import handle_broker_request
@@ -824,7 +819,7 @@ def test_remote_external_receive_requires_exact_reverse_authorization_once(
     target, _ = _enroll(receiver_root)
     target = _callback(receiver_root, target)
     event = str(uuid4())
-    body = sending.wrapped_message(
+    body = envelope_module.wrapped_message(
         source.alias,
         remote_token("nSource", source.key, source.generation),
         "new authorized remote work",
@@ -874,10 +869,10 @@ def test_remote_external_receive_requires_exact_reverse_authorization_once(
         lambda: TailnetIdentity(self_node_id="nReceiver", peers={"nSource": "100.64.0.1"}),
     )
     monkeypatch.setattr(external_callback, "post_callback", receiver)
-    received = sending.receive_remote(receiver_root, envelope, "100.64.0.1")
+    received = receiving.receive_remote(receiver_root, envelope, "100.64.0.1")
     assert received["status"] == "TRANSPORT_ACCEPTED"
     assert len(calls) == 1 and calls[0]["message"] == body
-    replay = sending.receive_remote(receiver_root, envelope, "100.64.0.1")
+    replay = receiving.receive_remote(receiver_root, envelope, "100.64.0.1")
     assert replay["status"] == "PRE_EFFECT_REJECTED" and len(calls) == 1
     assert IntentStore(sender_root).intents()[0].status == "REMOTE_AUTHORIZED"
 

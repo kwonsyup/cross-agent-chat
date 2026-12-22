@@ -18,14 +18,8 @@ from cross_agent_chat.claude_runtime import (
     AGENTS_TIMEOUT_SECONDS,
     ClaudeAgentsPreflightTimeout,
 )
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.native_helper import NativeHelperStore
 from cross_agent_chat.recipient import remote_token
 from cross_agent_chat.roster import Target

@@ -1148,7 +1148,8 @@ def test_pretool_capability_reaches_public_chat_peers_authentication(
 def test_devin_originates_local_send_with_exact_source_alias(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from cross_agent_chat.core import IntentStore, Registry, Route, session_key
+    from cross_agent_chat.core import Registry, Route, session_key
+    from cross_agent_chat.intents import IntentStore
     from cross_agent_chat.roster import Target
 
     root = tmp_path / "state"
@@ -1205,7 +1206,8 @@ def test_devin_originates_local_send_with_exact_source_alias(
 def test_devin_originates_remote_send_with_exact_source_alias_and_intent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from cross_agent_chat.core import IntentStore, Registry, Route
+    from cross_agent_chat.core import Registry, Route
+    from cross_agent_chat.intents import IntentStore
     from cross_agent_chat.roster import Target
 
     root = tmp_path / "state"

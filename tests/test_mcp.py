@@ -9,17 +9,11 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import cli, ownership, roster, sending, tailnet
+from cross_agent_chat import cli, ownership, receiving, roster, sending, tailnet
 from cross_agent_chat import wire as wire_module
 from cross_agent_chat.cli import mcp
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.mcp_server import normalize_send_arguments
 from cross_agent_chat.recipient import local_token, remote_token
 from cross_agent_chat.roster import Target
@@ -747,7 +741,7 @@ def test_remote_refusal_event_is_visible_on_mcp_and_readable_without_settling_un
         assert payload["operation"] == "receive"
         if fault == "unknown":
             raise UnknownDeliveryError("fixture remote receipt missing")
-        response = sending.receive_remote(receiver, str(payload["envelope"]), "100.64.0.1")
+        response = receiving.receive_remote(receiver, str(payload["envelope"]), "100.64.0.1")
         assert set(response) == {"schema_version", "event_id", "status", "provider", "error"}
         assert response["error"] == "remote envelope is not authorized"
         frames.append(dict(response))

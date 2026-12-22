@@ -10,16 +10,9 @@ from uuid import uuid4
 import pytest
 
 from cross_agent_chat import tailnet, wire
-from cross_agent_chat.core import (
-    DeliveryReceiptStore,
-    Intent,
-    IntentStatus,
-    IntentStore,
-    Registry,
-    Route,
-    session_key,
-)
+from cross_agent_chat.core import Registry, Route, session_key
 from cross_agent_chat.couriers import _record_transport_receipt
+from cross_agent_chat.intents import DeliveryReceiptStore, Intent, IntentStatus, IntentStore
 from cross_agent_chat.native_helper import NativeHelperStore
 from cross_agent_chat.recipient import remote_token
 from cross_agent_chat.tailnet import TailnetIdentity

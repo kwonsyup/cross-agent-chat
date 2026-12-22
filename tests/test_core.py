@@ -35,11 +35,7 @@ from cross_agent_chat import (
 )
 from cross_agent_chat.codex import CodexCourier
 from cross_agent_chat.core import (
-    ABANDONED_INTENT_SECONDS,
     ChatError,
-    Intent,
-    IntentStatus,
-    IntentStore,
     Registry,
     Route,
     UnknownDeliveryError,
@@ -50,6 +46,8 @@ from cross_agent_chat.core import (
 )
 from cross_agent_chat.courier_server import courier_server
 from cross_agent_chat.couriers import courier_health, pre_effect_error
+from cross_agent_chat.envelope import wrapped_message
+from cross_agent_chat.intents import ABANDONED_INTENT_SECONDS, Intent, IntentStatus, IntentStore
 from cross_agent_chat.recipient import (
     local_token,
     parse_recipient_token,
@@ -72,7 +70,6 @@ from cross_agent_chat.sending import (
     REMOTE_TIMEOUT_SECONDS,
     canonical_source_alias,
     send,
-    wrapped_message,
 )
 from cross_agent_chat.tailnet import TailnetIdentity
 from cross_agent_chat.tracking import event_status

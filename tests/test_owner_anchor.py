@@ -36,7 +36,6 @@ from cross_agent_chat import (
 )
 from cross_agent_chat.core import (
     ChatError,
-    IntentStore,
     Registry,
     Route,
     atomic_json,
@@ -44,6 +43,7 @@ from cross_agent_chat.core import (
     session_key,
 )
 from cross_agent_chat.devin import DevinHookEvent
+from cross_agent_chat.intents import IntentStore
 
 # Captured at import, before conftest's per-test subprocess guard is installed;
 # the guard rightly refuses non-fixture binaries, and cc is only ever asked to

@@ -9,8 +9,9 @@ from uuid import uuid4
 import pytest
 
 from cross_agent_chat import couriers, devin, roster, wire
-from cross_agent_chat.core import IntentStore, Route
+from cross_agent_chat.core import Route
 from cross_agent_chat.devin import DevinCurrentBoundary
+from cross_agent_chat.intents import IntentStore
 
 
 def _devin_route(cwd: Path) -> Route:

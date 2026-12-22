@@ -10,14 +10,8 @@ from uuid import uuid4
 import pytest
 
 from cross_agent_chat import claude_runtime, couriers, hook_io, ownership, registration, wire
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.recipient import local_token, parse_recipient_token
 
 OWNER = "a" * 64

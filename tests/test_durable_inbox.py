@@ -19,8 +19,10 @@ from cross_agent_chat import (
     cli,
     core,
     couriers,
+    envelope,
     hook_io,
     ownership,
+    receiving,
     registration,
     roster,
     sending,
@@ -290,7 +292,7 @@ def test_remote_envelope_can_target_a_bound_alias(
         "nSender", session_key(peer.provider, peer.session_id), peer.generation
     )
     event = str(uuid4())
-    message = sending.wrapped_message("editor", peer_token, "question", event, owner.provider)
+    message = envelope.wrapped_message("editor", peer_token, "question", event, owner.provider)
     target = roster.Target(
         alias="reader",
         provider="codex",
@@ -325,7 +327,7 @@ def test_remote_envelope_can_target_a_bound_alias(
 
     monkeypatch.setattr(wire, "request_tailnet", authorize)
     monkeypatch.setattr(wire, "request_socket", accept)
-    received = sending.receive_remote(
+    received = receiving.receive_remote(
         root,
         remote_envelope(
             event_id=event,

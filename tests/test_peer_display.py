@@ -12,13 +12,7 @@ from uuid import uuid4
 import pytest
 
 from cross_agent_chat import roster, sending, tailnet, wire
-from cross_agent_chat.core import (
-    CODEX_ALIAS_DIGEST_LENGTH,
-    ChatError,
-    Registry,
-    Route,
-    session_key,
-)
+from cross_agent_chat.core import CODEX_ALIAS_DIGEST_LENGTH, ChatError, Registry, Route, session_key
 from cross_agent_chat.recipient import local_token, parse_recipient_token
 
 

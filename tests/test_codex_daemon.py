@@ -26,13 +26,13 @@ from cross_agent_chat.codex import CodexCourier
 from cross_agent_chat.codex_daemon import CodexDaemonIngress
 from cross_agent_chat.core import (
     ChatError,
-    DeliveryReceiptStore,
     Inbox,
     Registry,
     Route,
     UnknownDeliveryError,
     session_key,
 )
+from cross_agent_chat.intents import DeliveryReceiptStore
 from cross_agent_chat.native_helper import (
     NATIVE_QUEUE_BINARY_ENV_VAR,
     NATIVE_QUEUE_ENV_VALUE,

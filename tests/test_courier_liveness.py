@@ -28,20 +28,14 @@ from cross_agent_chat import (
     codex_desktop,
     couriers,
     ownership,
+    receiving,
     roster,
     sending,
     wire,
 )
-from cross_agent_chat.core import (
-    ChatError,
-    Intent,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
 from cross_agent_chat.courier_server import courier_server
+from cross_agent_chat.intents import Intent, IntentStore
 from cross_agent_chat.native_helper import (
     NATIVE_QUEUE_BINARY_ENV_VAR,
     NATIVE_QUEUE_ENV_VALUE,
@@ -359,7 +353,7 @@ def test_second_accept_is_rejected_while_one_delivery_is_in_flight(
         # The precise reason may cross the tailnet to a remote sender.
         assert (
             "session courier is busy with another delivery"
-            in sending.FORWARDABLE_PRE_EFFECT_REASONS
+            in receiving.FORWARDABLE_PRE_EFFECT_REASONS
         )
         # Exactly one provider effect ran; the second send never reached it.
         assert send_calls == ["API A [ref]"]
@@ -604,7 +598,9 @@ def test_remote_receive_retries_busy_courier_with_one_authorization(
         )
         responses: list[dict[str, object]] = []
         receiver = threading.Thread(
-            target=lambda: responses.append(sending.receive_remote(root, envelope, "100.64.0.11")),
+            target=lambda: responses.append(
+                receiving.receive_remote(root, envelope, "100.64.0.11")
+            ),
             daemon=True,
         )
         receiver.start()

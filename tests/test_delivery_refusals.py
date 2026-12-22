@@ -11,6 +11,7 @@ from cross_agent_chat import (
     claude_runtime,
     couriers,
     hook_io,
+    receiving,
     roster,
     sending,
     tailnet,
@@ -95,7 +96,7 @@ def _remote_delivery(
     monkeypatch.setattr(
         roster, "_local_discovery", lambda *_args, **_kwargs: ([runtime_target], True)
     )
-    return sending.receive_remote(tmp_path, envelope, "100.64.0.11")
+    return receiving.receive_remote(tmp_path, envelope, "100.64.0.11")
 
 
 def test_provider_refusal_keeps_safe_reason_through_remote_consumer(
@@ -166,7 +167,7 @@ def test_remote_consumer_suppresses_unrecognized_secret_reason(
     )
 
     assert response["status"] == "PRE_EFFECT_REJECTED"
-    assert response["error"] == sending.REMOTE_COURIER_REFUSAL
+    assert response["error"] == receiving.REMOTE_COURIER_REFUSAL
     assert reason not in str(response)
     assert "fixture-secret" not in str(response)
 
@@ -183,7 +184,7 @@ def test_remote_consumer_exposes_exact_cac_route_reason(
     assert response["error"] == "remote target changed before transport acceptance"
 
 
-@pytest.mark.parametrize("reason", sorted(sending.CLAUDE_INBOX_REASONS))
+@pytest.mark.parametrize("reason", sorted(receiving.CLAUDE_INBOX_REASONS))
 def test_remote_native_miss_reaches_exact_claude_hook_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], reason: str
 ) -> None:

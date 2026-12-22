@@ -41,19 +41,13 @@ from cross_agent_chat.claude_runtime import (
     run_pretool_gate,
     sendmessage,
 )
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
 from cross_agent_chat.couriers import (
     ACCEPT_TIMEOUT_SECONDS,
     courier_accept,
     unknown_delivery_diagnostic,
 )
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.remote import parse_remote_envelope
 from cross_agent_chat.roster import Target
 from cross_agent_chat.sending import REMOTE_TIMEOUT_SECONDS, _send_local_target
