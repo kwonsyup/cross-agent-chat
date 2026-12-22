@@ -399,6 +399,23 @@ def _send_local_target(
     }
 
 
+def _names_target(
+    token: RecipientToken, target: roster.Target, source: ownership.SourceIdentity
+) -> bool:
+    """Whether this live session is the one the handle was issued for.
+
+    The handle names a conversation, so it still does after that conversation is
+    restarted or resumed in a new process. An external endpoint's generation is part of
+    its authorization, and a scoped client is allowed only the exact handles it was given.
+    """
+    if target.session_key != token.handle:
+        return False
+    if target.generation == token.generation:
+        return True
+    scoped = isinstance(source, ExternalEndpoint) and source.allowed_recipients is not None
+    return target.provider != "external" and not scoped
+
+
 def _send_local_token_target(
     root: Path,
     source: ownership.SourceIdentity,
@@ -417,7 +434,7 @@ def _send_local_token_target(
     matches = [
         target
         for target in (roster._local_endpoint_targets(root, handle=token.handle))
-        if target.session_key == token.handle and target.generation == token.generation
+        if _names_target(token, target, source)
     ]
     if len(matches) != 1:
         raise ChatError(
@@ -494,11 +511,7 @@ def _send_remote_token_target(
         node_id=token.node_id,
         known=KnownBrokers(root),
     )
-    claimants = [
-        target
-        for target in attested
-        if target.session_key == token.handle and target.generation == token.generation
-    ]
+    claimants = [target for target in attested if _names_target(token, target, source)]
     if len(claimants) != 1:
         reason = (
             "recipient is unavailable or changed"

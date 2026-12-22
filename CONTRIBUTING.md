@@ -32,7 +32,8 @@ mean to change that Mac's provider configuration. `doctor` is read-only.
 - **No replay.** `TRANSPORT_ACCEPTED` and `UNKNOWN_DELIVERY` are never retried
   by the product.
 - **Exact recipients.** Ambiguous names, names resolved against an incomplete
-  peer list, and stale handles are refused before anything is sent.
+  peer list, and handles of a conversation that is not running are refused
+  before anything is sent.
 - **Bound sender identity.** The sender is established by the provider
   integration (Codex thread metadata, the Claude process, Devin's single-use
   hook capability), never named by the model.

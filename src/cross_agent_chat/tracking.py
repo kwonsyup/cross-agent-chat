@@ -397,7 +397,9 @@ def _remote_receiving_observation(intent: Intent, recipient: str) -> dict[str, o
             "recipient must be an exact remote recipient handle presented for "
             "this event's recorded target"
         )
-    if token.handle != intent.target_key or token.generation != intent.target_generation:
+    # The handle may be from before the conversation restarted; the probe below asks about
+    # the exact run this event recorded.
+    if token.handle != intent.target_key:
         raise ChatError(
             "recipient does not match this event's recorded target; refusing before any probe"
         )

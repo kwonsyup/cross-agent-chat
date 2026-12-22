@@ -555,10 +555,10 @@ def test_token_send_refuses_when_the_node_stopped_claiming_the_handle(
     assert [str(payload.get("operation")) for _a, payload in calls] == ["peers"]
 
 
-def test_stale_generation_is_refused_before_effect(
+def test_an_address_follows_its_conversation_through_a_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    handle, generation = _remote_selection()
+    handle, before = _remote_selection()
     source, calls = _remote_send_fixture(
         tmp_path,
         monkeypatch,
@@ -566,10 +566,14 @@ def test_stale_generation_is_refused_before_effect(
         rosters={OWNER: [_peer(REMOTE_ALIAS, "studio", handle, str(uuid4()))]},
     )
 
-    with pytest.raises(ChatError, match="unavailable or changed; nothing was delivered"):
-        send(tmp_path, source, remote_token(OWNER_NODE, handle, generation), "hi")
+    result = send(tmp_path, source, remote_token(OWNER_NODE, handle, before), "hi")
 
-    assert [str(payload.get("operation")) for _a, payload in calls] == ["peers"]
+    assert result["status"] == "TRANSPORT_ACCEPTED"
+    another = session_key("claude", str(uuid4()))
+    with pytest.raises(ChatError, match="nothing was delivered"):
+        send(tmp_path, source, remote_token(OWNER_NODE, another, before), "hi")
+    received = [payload for _a, payload in calls if payload.get("operation") == "receive"]
+    assert len(received) == 1
 
 
 def test_token_send_survives_another_callers_incomplete_discovery(
@@ -963,13 +967,12 @@ def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
     )
     with pytest.raises(ChatError, match="unavailable or changed"):
         send(tmp_path, first, missing_token, "fixture only")
-    # A successor at the same session key never inherits the old generation.
+    # The same conversation in a new process keeps its address.
     successor = replace(first, generation=str(uuid4()))
     Registry(tmp_path).upsert(successor)
     routes[successor.generation] = successor
-    with pytest.raises(ChatError, match="unavailable or changed"):
-        send(tmp_path, successor, healthy["handle"], "fixture only")
-    assert selected == [session_key("devin", first.session_id)] * 2
+    send(tmp_path, successor, healthy["handle"], "fixture only")
+    assert selected == [session_key("devin", first.session_id)] * 3
     assert IntentStore(tmp_path).intents() == []
     filtered = peers(tmp_path, include_remote=False, query="absent label")
     assert filtered["peers"] == []
@@ -1193,41 +1196,6 @@ def test_alias_send_refuses_when_the_selected_node_left_the_tailnet(
     assert [(address, str(payload.get("operation"))) for address, payload in calls] == [
         (OWNER, "peers"),
     ]
-
-
-def test_alias_send_refuses_when_the_generation_changed_after_selection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    handle, generation = _remote_selection()
-    source, calls = _alias_send_fixture(
-        tmp_path,
-        monkeypatch,
-        identities=[_identity(peers={OWNER_NODE: OWNER}), _identity(peers={OWNER_NODE: OWNER})],
-        rosters={},
-    )
-    # Dispatch asks a second time and sees the changed generation.
-    rosters_seen = iter(
-        [
-            [_peer(REMOTE_ALIAS, "studio", handle, generation)],
-            [_peer(REMOTE_ALIAS, "studio", handle, str(uuid4()))],
-        ]
-    )
-
-    def wire(address: str, payload: dict[str, object], **_: object) -> dict[str, object]:
-        calls.append((address, dict(payload)))
-        if payload.get("operation") == "peers":
-            response: dict[str, object] = {"schema_version": 1, "peers": next(rosters_seen)}
-            if payload.get("include_local_discovery") is True:
-                response["local_discovery"] = "complete"
-            return response
-        if payload.get("operation") == "receive":
-            pytest.fail("receive ran after a stale generation")
-        raise ChatError("unexpected wire operation")
-
-    monkeypatch.setattr(wire_module, "request_tailnet", wire)
-
-    with pytest.raises(ChatError, match="unavailable or changed; nothing was delivered"):
-        send(tmp_path, source, REMOTE_ALIAS, "hello")
 
 
 # --- Wrappers ---------------------------------------------------------------

@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import roster, sending, tailnet, wire
+from cross_agent_chat import roster, tailnet, wire
 from cross_agent_chat.core import CODEX_ALIAS_DIGEST_LENGTH, ChatError, Registry, Route, session_key
 from cross_agent_chat.recipient import local_token, parse_recipient_token
 
@@ -152,44 +151,6 @@ def test_codex_discovery_exposes_exec_consumer_kind(
     assert token is not None
     assert token.handle == target.session_key
     assert token.generation == target.generation
-
-
-def test_identical_devin_aliases_stay_unselectable_and_tokens_stay_pinned(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A display label never becomes a selector; a stale generation never sends."""
-    root = tmp_path / "state"
-    routes = _devin_routes(root, tmp_path / "shared", 2)
-    _courier_stub(monkeypatch, routes)
-    source = routes[0]
-    target = routes[1]
-
-    token = parse_recipient_token(
-        local_token(root, session_key("devin", target.session_id), target.generation)
-    )
-    assert token is not None
-    assert token.handle == session_key("devin", target.session_id)
-    assert token.generation == target.generation
-
-    # A successor registration rotates the generation; the pinned token must
-    # keep refusing rather than silently delivering to the replacement.
-    successor = Route.create(
-        provider="devin",
-        session_id=target.session_id,
-        device="studio",
-        cwd=target.cwd,
-        pid=target.pid,
-    )
-    Registry(root).upsert(successor)
-    _courier_stub(monkeypatch, [*routes, successor])
-    with pytest.raises(ChatError, match="unavailable or changed"):
-        sending._send_local_token_target(
-            root,
-            source,
-            token,
-            "must not reach the successor",
-            deadline=time.monotonic() + 5.0,
-        )
 
 
 def test_human_peers_rows_distinguish_same_alias_sessions(

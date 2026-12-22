@@ -1751,57 +1751,6 @@ def test_alias_send_still_waits_on_silent_unrelated_peer(
     assert time.monotonic() - started >= 3.5
 
 
-def test_exact_token_send_is_refused_when_attested_generation_is_stale(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The pinned node re-attests handle+generation at dispatch; a stale
-    generation refuses before an intent exists or a receive byte is sent."""
-    owner = "100.64.0.11"
-    stale = str(uuid4())
-    live = str(uuid4())
-    handle = session_key("claude", str(uuid4()))
-    peer = {
-        "alias": "claude@studio:api:api-a1",
-        "provider": "claude",
-        "device": "studio",
-        "project": "api",
-        "status": "available",
-        "generation": live,
-        "session_key": handle,
-    }
-    contacted: list[str] = []
-
-    def request(
-        address: str, payload: dict[str, object], *, timeout: float = 2.0
-    ) -> dict[str, object]:
-        contacted.append(str(payload.get("operation")))
-        if payload.get("operation") == "peers":
-            return {"schema_version": 1, "peers": [peer]}
-        pytest.fail("a stale selection must not reach the receive boundary")
-
-    monkeypatch.setattr(
-        "cross_agent_chat.tailnet.tailnet_identity",
-        lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": owner}),
-    )
-    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
-    source = Route.create(
-        provider="codex",
-        session_id=str(uuid4()),
-        device="imac",
-        cwd=str(tmp_path),
-        pid=os.getpid(),
-    )
-    Registry(tmp_path).upsert(source)
-
-    with pytest.raises(
-        ChatError, match="selected recipient could not be verified; nothing was delivered"
-    ):
-        send(tmp_path, source, remote_token("nOwner", handle, stale), "hello")
-
-    assert contacted == ["peers"]
-    assert IntentStore(tmp_path).intents() == []
-
-
 def test_remote_claude_diagnostic_is_body_free_and_marks_one_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
