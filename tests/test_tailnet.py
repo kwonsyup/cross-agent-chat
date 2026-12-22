@@ -308,6 +308,26 @@ def test_a_failed_contact_record_never_breaks_an_exact_lookup(
         KnownBrokers(tmp_path).nodes()
 
 
+@pytest.mark.parametrize(
+    ("installed", "known", "complete"),
+    [(False, False, True), (False, True, False), (True, False, False)],
+)
+def test_one_mac_without_tailscale_can_send_by_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    installed: bool,
+    known: bool,
+    complete: bool,
+) -> None:
+    binary = Path("/fixture/tailscale") if installed else None
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: None)
+    monkeypatch.setattr(tailnet, "tailscale_binary", lambda: binary)
+    if known:
+        KnownBrokers(tmp_path).add("nMac")
+
+    assert roster._remote_discovery(tmp_path) == ([], complete)
+
+
 def test_contact_by_another_session_during_discovery_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

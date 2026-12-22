@@ -83,6 +83,8 @@ class TailnetIdentity:
 def parse_tailnet_identity(text: str) -> TailnetIdentity:
     """Read self and peer stable node identities from a status response."""
     status = _parse_status(text)
+    if status.get("BackendState") not in (None, "Running"):
+        raise ChatError("Tailscale is not running")
     self_value = status.get("Self")
     self_node_id: str | None = None
     if self_value is not None:

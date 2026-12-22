@@ -51,7 +51,8 @@ jobs:
           cp "$HOME/.claude/settings.json" before.json
           CROSS_AGENT_CHAT_SOURCE=$(echo "$PWD"/dist/*.whl) CROSS_AGENT_CHAT_APPROVE=1 sh install.sh
           "$HOME/.local/bin/cross-agent-chat" doctor
-          "$HOME/.local/bin/cross-agent-chat" peers --json
+          "$HOME/.local/bin/cross-agent-chat" peers --json | tee peers.json
+          grep -q '"remote_discovery": "complete"' peers.json  # one Mac, no Tailscale
           "$HOME/.local/bin/cross-agent-chat" uninstall
           python -c 'import json, os; assert json.load(open(os.path.expanduser("~/.claude/settings.json"))) == json.load(open("before.json"))'
           test ! -e "$HOME/.local/bin/cross-agent-chat"
