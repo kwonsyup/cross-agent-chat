@@ -14,7 +14,7 @@ conversation.
 
 ## Requirements
 
-- macOS with Git, and at least one of Claude Code, Codex, Antigravity CLI or
+- macOS, and at least one of Claude Code, Codex, Antigravity CLI or
   Devin already installed and signed in.
 - Python 3.11+ or [`uv`](https://docs.astral.sh/uv/). If neither is present,
   the installer bootstraps `uv`.
@@ -23,19 +23,14 @@ conversation.
 
 ## Install
 
-Preview what will change (this writes nothing):
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh | sh
 ```
 
-Then install:
+It lists what it will change and asks before changing anything. Without a
+terminal, for example in a script, set `CROSS_AGENT_CHAT_APPROVE=1`.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
-```
-
-The installer picks the latest release, installs the `cross-agent-chat`
+The installer downloads the latest release, checks it, installs the `cross-agent-chat`
 command in `~/.local/bin`, adds hooks and the MCP server to each provider that
 is installed, and starts a small background broker. It backs up every file it
 edits first. Run it on each Mac that should take part.
