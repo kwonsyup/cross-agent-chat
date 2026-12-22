@@ -40,6 +40,7 @@ from cross_agent_chat.iterm2_bridge import CUE
 # What each provider's shared service is started as.
 _SERVICES = {"agy": ("server", "run"), "devin": ("daemon", "run"), "grok": ("agent", "leader")}
 _TIMEOUT = 30.0
+_MODULE = "cross_agent_chat.wake"  # the helper runs as __main__ and may start another
 
 
 def runs_in_shared_service(route: Route) -> bool:
@@ -76,7 +77,8 @@ def _state(root: Path, route: Route) -> dict[str, object]:
 def set_parked(root: Path, route: Route, parked: bool) -> None:
     """Record whether the session just went idle; only an idle one is ever woken."""
     iterm2_bridge.set_parked(root, route, parked)
-    if in_shared_service(route):
+    # A session once seen in a service keeps its mark, so a wake can always be cancelled.
+    if _state_path(root, route).exists() or in_shared_service(route):
         _mark(root, route, parked)
 
 
@@ -138,7 +140,7 @@ def wake_if_parked(root: Path, route: Route, *, native_wake: bool) -> bool:
         try:
             worker = subprocess.Popen(
                 # -P: never import from the folder a session happens to work in.
-                [sys.executable, "-P", "-m", __name__, str(root), route.generation, event_id],
+                [sys.executable, "-P", "-m", _MODULE, str(root), route.generation, event_id],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

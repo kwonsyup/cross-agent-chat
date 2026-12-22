@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from uuid import uuid4
 
@@ -37,17 +38,21 @@ for line in sys.stdin:
 """
 
 
-def _route(root: Path, provider: Provider = "devin") -> Route:
+def _route(root: Path, provider: Provider = "devin", pid: int | None = None) -> Route:
     route = Route.create(
-        provider=provider, session_id=str(uuid4()), device="node", pid=os.getpid(), cwd=str(root)
+        provider=provider,
+        session_id=str(uuid4()),
+        device="node",
+        pid=pid or os.getpid(),
+        cwd=str(root),
     )
     Registry(root).upsert(route)
     return route
 
 
 @pytest.fixture
-def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    """The state folder and the call log of a stand-in service, seen from a hostile project."""
+def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Path, Route, Path]]:
+    """State folder, session and call log of a stand-in service, seen from a hostile project."""
     root, log, tools = tmp_path / "state", tmp_path / "log", tmp_path / "bin"
     root.mkdir(mode=0o700)
     tools.mkdir()
@@ -56,13 +61,19 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path
     (tools / "devin").chmod(0o755)
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     monkeypatch.setenv("PYTHONPATH", str(SOURCE))
-    monkeypatch.setattr(wake, "in_shared_service", lambda _route: True)
     project = tmp_path / "project"
     project.mkdir()
     for module in ("pty", "asyncio"):
         (project / f"{module}.py").write_text(f"open({str(tmp_path / 'ran')!r}, 'w')\n")
     monkeypatch.chdir(project)
-    return root, log
+    daemon = subprocess.Popen(
+        [sys.executable, "-P", "-c", "import time; time.sleep(90)", "daemon", "run"]
+    )
+    try:
+        yield root, _route(root, pid=daemon.pid), log
+    finally:
+        daemon.kill()
+        daemon.wait()
 
 
 def _until(done: Callable[[], bool]) -> None:
@@ -73,10 +84,9 @@ def _until(done: Callable[[], bool]) -> None:
 
 
 def test_an_idle_session_is_prompted_once_and_only_when_idle(
-    tmp_path: Path, service: tuple[Path, Path]
+    tmp_path: Path, service: tuple[Path, Route, Path]
 ) -> None:
-    root, log = service
-    route = _route(root)
+    root, route, log = service
     inbox = Inbox(root, route)
 
     wake.set_parked(root, route, True)
@@ -104,10 +114,9 @@ def test_an_idle_session_is_prompted_once_and_only_when_idle(
 
 
 def test_a_wake_that_certainly_failed_is_tried_again_for_the_next_message(
-    service: tuple[Path, Path],
+    service: tuple[Path, Route, Path],
 ) -> None:
-    root, _log = service
-    route = _route(root)
+    root, route, _log = service
     (Path(os.environ["PATH"].split(":")[0]) / "devin").write_text("#!/bin/sh\nexit 1\n")
     Inbox(root, route).put(str(uuid4()), "first")
     wake.set_parked(root, route, True)
@@ -119,9 +128,8 @@ def test_a_wake_that_certainly_failed_is_tried_again_for_the_next_message(
     _until(lambda: wake._state(root, route)["parked"] is True)
 
 
-def test_a_turn_that_starts_meanwhile_cancels_the_wake(service: tuple[Path, Path]) -> None:
-    root, log = service
-    route = _route(root)
+def test_a_turn_that_starts_meanwhile_cancels_the_wake(service: tuple[Path, Route, Path]) -> None:
+    root, route, log = service
     tool = Path(os.environ["PATH"].split(":")[0]) / "devin"
     answering = tool.with_name("answering")
     tool.rename(answering)
@@ -141,11 +149,34 @@ def test_a_turn_that_starts_meanwhile_cancels_the_wake(service: tuple[Path, Path
     assert wake._state(root, route)["parked"] is False
 
 
-def test_the_iterm2_helper_never_imports_from_the_project(
-    tmp_path: Path, service: tuple[Path, Path]
+def test_a_message_that_arrives_during_a_failing_wake_gets_its_own(
+    service: tuple[Path, Route, Path],
 ) -> None:
-    root, _log = service
-    assert not iterm2_bridge._call(root, _route(root), "wake", str(uuid4()))
+    root, route, log = service
+    tool = Path(os.environ["PATH"].split(":")[0]) / "devin"
+    answering = tool.with_name("answering")
+    tool.rename(answering)
+    go = root.parent / "go"
+    waiting = f"touch {go}ing\nwhile [ ! -e {go} ]; do sleep 0.05; done"
+    fail_once = f'[ -e {go}ing ] && exec {answering} "$@"\n{waiting}\nexit 1'
+    tool.write_text(f"#!/bin/sh\n{fail_once}\n")
+    tool.chmod(0o755)
+    inbox = Inbox(root, route)
+    inbox.put(str(uuid4()), "first")
+    wake.set_parked(root, route, True)
+    assert wake.wake_if_parked(root, route, native_wake=False)
+    _until(Path(f"{go}ing").exists)
+    inbox.put(str(uuid4()), "second")
+    assert not wake.wake_if_parked(root, route, native_wake=False)
+    go.touch()
+    _until(lambda: log.exists() and "session/prompt" in log.read_text())
+
+
+def test_the_iterm2_helper_never_imports_from_the_project(
+    tmp_path: Path, service: tuple[Path, Route, Path]
+) -> None:
+    root, route, _log = service
+    assert not iterm2_bridge._call(root, route, "wake", str(uuid4()))
     assert not (tmp_path / "ran").exists()
 
 

@@ -111,7 +111,9 @@ def _feed(proc: subprocess.Popen[bytes], payload: bytes) -> None:
 
 
 def _engine_pid(path: Path, timeout: float = 15.0) -> int:
-    assert _until(path.exists, timeout), "fixture engine did not report its pid"
+    # The file exists a moment before its content does.
+    written = _until(lambda: path.exists() and bool(path.read_text().strip()), timeout)
+    assert written, "fixture engine did not report its pid"
     return int(path.read_text().strip())
 
 
