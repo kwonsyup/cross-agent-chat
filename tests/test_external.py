@@ -147,7 +147,7 @@ def test_external_send_reaches_real_native_courier_once_and_preserves_old_intent
         body = messages[0]["message"]
         assert body.startswith("Cross Agent Chat transport envelope v2\nFrom: " + endpoint.alias)
         assert body.endswith("\n\nindependent new fixture work")
-        assert "Reply action: use chat_send with the exact Reply handle above." in body
+        assert "To answer, call chat_send with the Reply handle above." in body
         reply = parse_recipient_token(body.split("\n")[2].removeprefix("Reply via CAC to handle: "))
         assert (
             reply is not None
@@ -504,11 +504,10 @@ def test_configured_scope_filters_and_dispatches_only_exact_tokens(
         *,
         event_id: str | None = None,
         source_lock_fd: int | None = None,
-        include_external: bool = False,
     ) -> dict[str, object]:
         assert isinstance(source, ExternalEndpoint)
         assert source.endpoint_id == endpoint.endpoint_id
-        assert source_lock_fd is not None and include_external
+        assert source_lock_fd is not None
         calls.append((target, message, event_id or ""))
         return {
             "schema_version": 1,
@@ -554,35 +553,11 @@ def test_configured_scope_filters_and_dispatches_only_exact_tokens(
             native_source,
             old_target_handle,
             "stale handle must refuse",
-            include_external=True,
         )
     targets = runtime.external_targets(root, handle=updated.key)
     assert len(targets) == 1 and targets[0].generation == updated.generation
     assert all(target.generation != endpoint.generation for target in targets)
     assert IntentStore(root).intents() == prior_intents
-
-
-def test_native_roster_remains_usable_until_external_opt_in(tmp_path: Path) -> None:
-    root = tmp_path / "state"
-    endpoint, _ = _enroll(root)
-    configured = _callback(root, endpoint)
-    with _native_courier(root, tmp_path) as native:
-        legacy = handle_broker_request(
-            root, {"schema_version": 1, "operation": "peers"}, "100.64.0.2"
-        )
-        rows = cast(list[dict[str, str]], legacy["peers"])
-        assert [row["provider"] for row in rows] == ["codex"]
-        runtime._targets_from_tailnet("100.64.0.2", legacy)
-        extended = handle_broker_request(
-            root,
-            {"schema_version": 1, "operation": "peers", "include_external": True},
-            "100.64.0.2",
-        )
-        targets = runtime._targets_from_tailnet("100.64.0.2", extended, include_external=True)
-        assert {item.session_key for item in targets} == {
-            session_key(native.provider, native.session_id),
-            configured.key,
-        }
 
 
 def test_callback_unknown_is_recorded_once_without_replay(
@@ -998,7 +973,10 @@ def test_corrupt_external_state_does_not_break_native_exact_token_or_roster(
     monkeypatch.setattr(runtime, "native_thread_titles", lambda **_kwargs: {})
     with _native_courier(root, tmp_path) as native:
         (root / "external-endpoints-v1.json").write_text("invalid")
-        listing = runtime.peers(root, include_remote=False, include_external=True)
+        listing = runtime.peers(
+            root,
+            include_remote=False,
+        )
         assert listing["external_discovery"] == "unavailable"
         assert [row["provider"] for row in cast(list[dict[str, str]], listing["peers"])] == [
             "codex"
@@ -1020,51 +998,6 @@ def test_revoke_removes_owned_callback_copy(tmp_path: Path) -> None:
     assert not callback.exists()
     with pytest.raises(ChatError, match="credential is unavailable"):
         ExternalEndpointStore(root).authenticate(credential)
-
-
-@pytest.mark.parametrize("modern", [False, True])
-def test_remote_titles_use_only_the_negotiated_external_capability(
-    monkeypatch: pytest.MonkeyPatch, modern: bool
-) -> None:
-    calls: list[dict[str, object]] = []
-    peer = {
-        "alias": "external@fixture:owned:123456789abc"
-        if modern
-        else "codex@fixture:owned:123456789abc",
-        "provider": "external" if modern else "codex",
-        "device": "fixture",
-        "project": "owned",
-        "status": "available",
-        "generation": str(uuid4()),
-        "session_key": "a" * 64,
-    }
-
-    def discovery(
-        _address: str, payload: dict[str, object], *, timeout: float
-    ) -> dict[str, object]:
-        assert timeout > 0
-        calls.append(payload)
-        if not modern and "include_external" in payload:
-            raise ChatError("old broker rejected external capability")
-        rows = [] if modern and "include_external" not in payload else [dict(peer)]
-        for row in rows:
-            if payload.get("include_delivery_mode"):
-                row["delivery_mode"] = "unknown"
-            if payload.get("include_title"):
-                row["title"] = "qualified display title"
-        response: dict[str, object] = {"schema_version": 1, "peers": rows}
-        if modern and payload.get("include_local_discovery") is True:
-            response["local_discovery"] = "complete"
-        return response
-
-    monkeypatch.setattr(runtime, "request_tailnet", discovery)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.2", include_external=True, include_title=True, node_id="nSelected"
-    )
-    assert complete is modern
-    assert len(targets) == 1 and targets[0].title == "qualified display title"
-    rich = [request for request in calls if request.get("include_title")]
-    assert len(rich) == 1 and ("include_external" in rich[0]) is modern
 
 
 def test_stale_target_retry_reports_old_custody_without_replay_advice(tmp_path: Path) -> None:
@@ -1428,7 +1361,6 @@ def _delivered_urls(
         local_token(root, endpoint.key, generation),
         "callback binding fixture",
         event_id=str(uuid4()),
-        include_external=True,
     )
     return urls
 
@@ -1686,7 +1618,6 @@ def test_callback_reconfigure_between_match_and_effect_refuses_stale_snapshot(
             local_token(root, endpoint.key, endpoint.generation),
             "stale snapshot fixture",
             event_id=str(uuid4()),
-            include_external=True,
         )
     assert reconfigured
 
@@ -1868,7 +1799,7 @@ def test_local_enrolled_name_survives_codex_title_enrichment_and_selects_its_cal
     # Real enrollment, binding publication, authentication, title selection and
     # callback readback run; the final HTTP boundary stays wholly contained.
     monkeypatch.setattr(external_callback, "post_callback", callback)
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
     tool_result = cli._external_call_tool(root, credential, _send(receiver.name, event))
     assert tool_result.get("isError") is not True, tool_result
     result = _result(tool_result)

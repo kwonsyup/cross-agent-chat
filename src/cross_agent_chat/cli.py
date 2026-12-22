@@ -371,9 +371,6 @@ def _mcp_call_tool(
                 valid_name(query, "peer query")
             result = peers(
                 root,
-                include_delivery_mode=True,
-                include_delivery_mechanism=True,
-                include_external=True,
                 query=query,
             )
             result["sender"] = (
@@ -402,7 +399,7 @@ def _mcp_call_tool(
             delivery = reply_delivery(root, source)
             if parent is not None:
                 message = "Sent by a child session through its registered parent.\n\n" + message
-            result = send(root, source, target, message, include_external=True)
+            result = send(root, source, target, message)
             result["reply_delivery"] = delivery
             if parent is not None:
                 result["reply_to"] = local_reply_to(root, parent)
@@ -616,7 +613,7 @@ def _external_call_tool(
         if set(arguments) - {"query"} or ("query" in arguments and not isinstance(query, str)):
             _fail("external MCP tool call is invalid")
         exact_query = None if query is None else valid_name(cast(str, query), "peer query")
-        result = peers(root, include_delivery_mode=True, include_external=True)
+        result = peers(root)
         if source.allowed_recipients is not None:
             rows = cast(list[dict[str, str]], result["peers"])
             rows = [row for row in rows if row["handle"] in source.allowed_recipients]
@@ -694,7 +691,6 @@ def _external_call_tool(
                         target,
                         message,
                         event_id=identifier,
-                        include_external=True,
                         source_lock_fd=source_fd,
                     )
                 except ChatError as error:
@@ -1162,8 +1158,6 @@ def run(arguments: argparse.Namespace) -> int:
             peer_result = peers(
                 state_root(),
                 include_remote=not arguments.local_only,
-                include_delivery_mode=True,
-                include_delivery_mechanism=True,
             )
             for peer_item in cast(list[dict[str, str]], peer_result["peers"]):
                 # One alias can name several live Devin sessions, so the title (or synthetic

@@ -485,7 +485,7 @@ def test_live_unlisted_session_reports_unsupported(
     route = _claude_route(tmp_path, "hidden")
     monkeypatch.setattr(runtime, "exact_agent", _unlisted_exact_agent)
 
-    assert runtime.courier_health(route)["status"] == "UNSUPPORTED"
+    assert runtime.courier_health(tmp_path / "state", route, None)["status"] == "UNSUPPORTED"
 
 
 def test_failed_agents_inventory_stays_unavailable(
@@ -495,7 +495,7 @@ def test_failed_agents_inventory_stays_unavailable(
     route = _claude_route(tmp_path, "project")
     monkeypatch.setattr(runtime, "exact_agent", _no_exact_agent)
 
-    assert runtime.courier_health(route)["status"] == "UNAVAILABLE"
+    assert runtime.courier_health(tmp_path / "state", route, None)["status"] == "UNAVAILABLE"
 
 
 def test_dead_owner_stays_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -503,7 +503,7 @@ def test_dead_owner_stays_unavailable(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(Route, "process_is_live", lambda _self: False)
     monkeypatch.setattr(runtime, "exact_agent", _unlisted_exact_agent)
 
-    assert runtime.courier_health(route)["status"] == "UNAVAILABLE"
+    assert runtime.courier_health(tmp_path / "state", route, None)["status"] == "UNAVAILABLE"
 
 
 def _unsupported_and_healthy_probes(

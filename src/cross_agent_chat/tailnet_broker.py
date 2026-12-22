@@ -14,17 +14,18 @@ from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import cast
 
 from cross_agent_chat import __version__
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError
 from cross_agent_chat.runtime import (
     BROKER_CAPACITY_REFUSAL,
     MAX_FRAME_BYTES,
+    PEERS_REQUEST,
     authorize_remote,
+    broker_roster,
     emit_frame_safely,
     inspect_remote_receiving,
-    peers,
     read_frame,
     receive_remote,
     state_root,
@@ -106,15 +107,48 @@ def bind_broker_listener(
     return server
 
 
-class _ExternalDiscoveryOption(TypedDict, total=False):
-    include_external: bool
-    include_delivery_mechanism: bool
-    include_owning_daemon: bool
-    include_agy: bool
-    include_devin_tool_boundary: bool
-    include_devin_acp_host: bool
-    include_current_boundary: bool
-    include_local_discovery: bool
+def _roster_for_0_6(roster: dict[str, object], flags: set[str]) -> dict[str, object]:
+    """Withhold what a 0.6 reader did not ask for; it refuses the whole roster otherwise.
+
+    Sessions keep the version they loaded until they restart. Delete this once no
+    0.6 session can still be open.
+    """
+    if "include_local_discovery" not in flags and roster["local_discovery"] != "complete":
+        raise ChatError("local peer discovery is incomplete; use an exact recipient handle")
+    codex = ("codex_stop_bound", "stop_bound")
+    devin = ("devin_stop_or_prompt_bound", "devin_prompt_bound")
+    fallbacks = {
+        "codex_daemon_input": ("include_owning_daemon", codex),
+        "devin_tool_boundary": ("include_devin_tool_boundary", devin),
+        "devin_acp_hosted": ("include_devin_acp_host", devin),
+    }
+    fields = {
+        "delivery_mode": "include_delivery_mode",
+        "delivery_mechanism": "include_delivery_mechanism",
+        "consumer_kind": "include_delivery_mechanism",
+        "current_boundary": "include_current_boundary",
+    }
+    peers: list[dict[str, str]] = []
+    for item in cast(list[dict[str, str]], roster["peers"]):
+        row = dict(item)
+        if row["provider"] in {"devin", "agy", "external"} and (
+            f"include_{row['provider']}" not in flags
+        ):
+            continue
+        flag, older = fallbacks.get(row["delivery_mode"], ("include_delivery_mode", None))
+        if older is not None and flag not in flags:
+            row["delivery_mode"], row["delivery_mechanism"] = older
+        peers.append(
+            {
+                key: value
+                for key, value in row.items()
+                if key not in fields or {fields[key], "include_delivery_mode"} <= flags
+            }
+        )
+    view: dict[str, object] = {"schema_version": SCHEMA_VERSION, "peers": peers}
+    if "include_local_discovery" in flags:
+        view["local_discovery"] = roster["local_discovery"]
+    return view
 
 
 def handle_broker_request(root: Path, raw: object, peer_address: str) -> dict[str, object]:
@@ -134,71 +168,16 @@ def handle_broker_request(root: Path, raw: object, peer_address: str) -> dict[st
             "module_path": str(Path(__file__).resolve()),
         }
     if operation == "peers":
-        include_flags = {
-            "include_delivery_mode",
-            "include_delivery_mechanism",
-            "include_owning_daemon",
-            "include_devin_tool_boundary",
-            "include_devin_acp_host",
-            "include_current_boundary",
-            "include_title",
-            "include_devin",
-            "include_agy",
-            "include_external",
-            "include_local_discovery",
-        }
-        optional = set(request) - {"schema_version", "operation"}
+        flags = {key for key in request if isinstance(key, str) and key.startswith("include_")}
         handle = request.get("handle")
-        if (
-            not optional <= (include_flags | {"handle"})
-            or (
-                optional
-                & {
-                    "include_title",
-                    "include_delivery_mechanism",
-                    "include_owning_daemon",
-                    "include_devin_tool_boundary",
-                    "include_devin_acp_host",
-                    "include_current_boundary",
-                }
-                and "include_delivery_mode" not in optional
-            )
-            or request.get("schema_version") != SCHEMA_VERSION
-            or any(request.get(key) is not True for key in optional & include_flags)
-            or (
-                "handle" in optional
-                and (not isinstance(handle, str) or re.fullmatch(r"[0-9a-f]{64}", handle) is None)
-            )
+        if request.get("schema_version") != SCHEMA_VERSION or not (
+            handle is None
+            or (isinstance(handle, str) and re.fullmatch(r"[0-9a-f]{64}", handle) is not None)
         ):
             raise ChatError("Tailnet broker request is invalid")
         valid_tailnet_address(peer_address)
-        extra: _ExternalDiscoveryOption = (
-            {"include_external": True} if "include_external" in optional else {}
-        )
-        if "include_agy" in optional:
-            extra["include_agy"] = True
-        if "include_delivery_mechanism" in optional:
-            extra["include_delivery_mechanism"] = True
-        if "include_owning_daemon" in optional:
-            extra["include_owning_daemon"] = True
-        if "include_devin_tool_boundary" in optional:
-            extra["include_devin_tool_boundary"] = True
-        if "include_devin_acp_host" in optional:
-            extra["include_devin_acp_host"] = True
-        if "include_current_boundary" in optional:
-            extra["include_current_boundary"] = True
-        if "include_local_discovery" in optional:
-            extra["include_local_discovery"] = True
-        return peers(
-            root,
-            include_remote=False,
-            internal=True,
-            include_delivery_mode="include_delivery_mode" in optional,
-            include_title="include_title" in optional,
-            include_devin="include_devin" in optional,
-            handle=cast(str | None, handle if "handle" in optional else None),
-            **extra,
-        )
+        roster = broker_roster(root, handle=handle, titles="include_title" in flags)
+        return roster if set(PEERS_REQUEST) <= set(request) else _roster_for_0_6(roster, flags)
     inspect_fields = {
         "schema_version",
         "operation",

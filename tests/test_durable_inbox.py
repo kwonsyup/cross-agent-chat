@@ -145,7 +145,7 @@ def test_child_chat_send_and_return_to_parent(
     # PID must still be excluded when selecting the Reply handle.
     reg.upsert(child)
     monkeypatch.setattr(Route, "process_is_live", lambda self: True)
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **kw: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **kw: ([], True))
     monkeypatch.setattr(claude_runtime, "claude_agents", lambda *_args, **_kwargs: [])
     # Hook-only routes have no open socket. MCP + transport + registry +
     # disk custody + both provider hooks otherwise run normally.

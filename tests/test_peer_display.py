@@ -118,37 +118,6 @@ def test_devin_sender_readiness_matches_its_own_roster_label(
     assert token.generation == source.generation
 
 
-def test_internal_title_disabled_listing_keeps_the_exact_old_shape(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Old broker readers must see no new key until they ask for titles."""
-    root = tmp_path / "state"
-    routes = _devin_routes(root, tmp_path / "shared", 2)
-    _courier_stub(monkeypatch, routes)
-
-    internal = runtime.peers(root, include_remote=False, internal=True)
-    items = cast(list[dict[str, str]], internal["peers"])
-    assert len(items) == 2
-    for item in items:
-        assert "title" not in item
-        assert "handle" not in item
-        assert set(item) == {
-            "alias",
-            "provider",
-            "device",
-            "project",
-            "status",
-            "generation",
-            "session_key",
-        }
-
-    titled = runtime.peers(root, include_remote=False, internal=True, include_title=True)
-    assert [item["title"] for item in cast(list[dict[str, str]], titled["peers"])] == [
-        _expected_title(route)
-        for route in sorted(routes, key=lambda route: session_key("devin", route.session_id))
-    ]
-
-
 def test_codex_discovery_exposes_exec_consumer_kind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -173,13 +142,11 @@ def test_codex_discovery_exposes_exec_consumer_kind(
         consumer_kind="exec",
     )
     monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: ([target], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_k: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_k: ([], True))
 
     listing = runtime.peers(
         tmp_path / "state",
         include_remote=False,
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
     )
 
     [row] = cast(list[dict[str, str]], listing["peers"])
@@ -283,9 +250,7 @@ def test_human_peers_rows_distinguish_same_alias_sessions(
         "devin_stop_or_prompt_bound",
         "-",
     ]
-    # Human rows request the receiving metadata; they never become selectors.
-    assert requested["include_delivery_mode"] is True
-    assert requested["include_delivery_mechanism"] is True
+    assert requested == {"include_remote": False}
 
 
 def test_peers_json_keeps_the_exact_handle_shape(

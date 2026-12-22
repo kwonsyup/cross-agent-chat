@@ -1170,7 +1170,7 @@ def test_devin_originates_local_send_with_exact_source_alias(
         pid=target.pid,
     )
     monkeypatch.setattr(runtime, "_local_discovery", lambda _root: ([target_view], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
     monkeypatch.setattr(
         runtime,
         "request_socket",

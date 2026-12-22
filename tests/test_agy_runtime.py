@@ -35,9 +35,7 @@ def test_lazy_hook_registration_receive_and_send(
         if frame["operation"] == "bootstrap":
             return {"schema_version": 1, "status": "BOOTSTRAPPED", "generation": route.generation}
         if frame["operation"] == "health":
-            return runtime.courier_health(
-                route, include_delivery_mode=True, include_delivery_mechanism=True
-            )
+            return runtime.courier_health(root, route, None)
         assert frame["operation"] == "accept"
         courier = CodexCourier(
             alias=route.logical_alias or route.alias,
@@ -90,13 +88,16 @@ def test_lazy_hook_registration_receive_and_send(
     legacy = handle_broker_request(root, request, "100.64.0.2")
     assert all(t.provider != "agy" for t in runtime._targets_from_tailnet("100.64.0.2", legacy))
     response = handle_broker_request(root, {**request, "include_agy": True}, "100.64.0.2")
-    targets = runtime._targets_from_tailnet("100.64.0.2", response, include_agy=True)
+    targets = runtime._targets_from_tailnet(
+        "100.64.0.2",
+        response,
+    )
     assert any(t.provider == "agy" and t.generation == agent.generation for t in targets)
-    with pytest.raises(ChatError, match="invalid discovery"):
-        runtime._targets_from_tailnet("100.64.0.2", response)
 
 
-def test_acp_wake_leaves_body_for_restarting_hook(tmp_path: Path) -> None:
+def test_acp_wake_leaves_body_for_restarting_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     route = Route.create(
         provider="agy", session_id=str(uuid4()), device="device", pid=os.getpid(), cwd=str(tmp_path)
     )
@@ -104,12 +105,8 @@ def test_acp_wake_leaves_body_for_restarting_hook(tmp_path: Path) -> None:
     event = str(uuid4())
     inbox = Inbox(tmp_path, route)
     inbox.put(event, "unread body")
-    health = runtime.courier_health(
-        route,
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        agy_acp_host_observed=True,
-    )
+    monkeypatch.setattr(runtime, "acp_host_observed", lambda *_: True)
+    health = runtime.courier_health(tmp_path, route, None)
     assert (
         health["delivery_mode"] == "agy_acp_hosted" and health["delivery_mechanism"] == "agy_hook"
     )

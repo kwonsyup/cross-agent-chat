@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
@@ -34,7 +34,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
-from typing import Any, BinaryIO, Final, Literal, TypedDict, cast
+from typing import Any, BinaryIO, Final, Literal, TypedDict, cast, get_args
 from uuid import uuid4
 
 from cross_agent_chat import __version__, claude_runtime, iterm2_bridge
@@ -263,19 +263,26 @@ DeliveryMechanism = Literal[
     "devin_tool_boundary",
     "devin_acp_host",
 ]
-DELIVERY_MECHANISMS: Final = frozenset(
-    {
-        "agy_hook",
-        "claude_native",
-        "devin_prompt_bound",
-        "devin_tool_boundary",
-        "devin_acp_host",
-        "direct_queue",
-        "native_helper",
-        "stop_bound",
-        "owning_daemon",
-    }
-)
+DELIVERY_MODES: Final = frozenset(get_args(DeliveryMode))
+DELIVERY_MECHANISMS: Final = frozenset(get_args(DeliveryMechanism))
+CONSUMER_KINDS: Final = frozenset({"interactive", "exec", "unknown"})
+PEER_PROVIDERS: Final = frozenset({"claude", "codex", "devin", "agy", "external"})
+# Every broker since 0.6.0 answers this request. New roster fields need no new flag:
+# readers ignore what they do not know. The flags are what 0.6 brokers require.
+PEERS_REQUEST: Final[dict[str, object]] = {
+    "schema_version": SCHEMA_VERSION,
+    "operation": "peers",
+    "include_delivery_mode": True,
+    "include_delivery_mechanism": True,
+    "include_owning_daemon": True,
+    "include_devin_tool_boundary": True,
+    "include_devin_acp_host": True,
+    "include_current_boundary": True,
+    "include_devin": True,
+    "include_agy": True,
+    "include_external": True,
+    "include_local_discovery": True,
+}
 
 
 class RegistrationInterrupted(SystemExit):
@@ -698,53 +705,25 @@ class Target:
     iterm_session_id: str | None = None
     pane_title: str | None = None
 
-    def public(
-        self,
-        *,
-        include_delivery_mode: bool = False,
-        include_delivery_mechanism: bool = False,
-        include_handle: bool = True,
-        handle: str | None = None,
-        include_title: bool = True,
-        include_owning_daemon: bool = False,
-        include_devin_tool_boundary: bool = False,
-        include_devin_acp_host: bool = False,
-        include_current_boundary: bool = False,
-    ) -> dict[str, str]:
+    def public(self) -> dict[str, str]:
         result = {
             "alias": self.alias,
             "provider": self.provider,
             "device": self.device,
             "project": self.project,
             "status": "available",
+            "delivery_mode": self.delivery_mode or "unknown",
+            "delivery_mechanism": self.delivery_mechanism or "unknown",
         }
-        if include_handle:
-            result["handle"] = self.session_key if handle is None else handle
-        if include_title and self.title is not None:
+        if self.title is not None:
             result["title"] = self.title
-        # Readers that did not ask for a newer mechanism get the older one it falls back to.
-        mode, mechanism = self.delivery_mode, self.delivery_mechanism
-        if mode == "codex_daemon_input" and not include_owning_daemon:
-            mode, mechanism = "codex_stop_bound", "stop_bound"
-        if mode == "devin_acp_hosted" and not include_devin_acp_host:
-            # Fall back to the strongest older layer this route has evidence
-            # for: the tool boundary only when its hook was observed.
-            mode, mechanism = (
-                ("devin_tool_boundary", "devin_tool_boundary")
-                if mechanism == "devin_tool_boundary"
-                else ("devin_stop_or_prompt_bound", "devin_prompt_bound")
-            )
-        if mode == "devin_tool_boundary" and not include_devin_tool_boundary:
-            mode, mechanism = "devin_stop_or_prompt_bound", "devin_prompt_bound"
-        if include_delivery_mode:
-            result["delivery_mode"] = "unknown" if mode is None else mode
-            if include_delivery_mechanism:
-                result["delivery_mechanism"] = "unknown" if mechanism is None else mechanism
-                if self.provider == "codex" and self.consumer_kind is not None:
-                    result["consumer_kind"] = self.consumer_kind
-        # The negotiated content-free restriction is emitted only to a reader
-        # that asked for it; its absence stays "unobserved", never "held".
-        if include_current_boundary and self.current_boundary is not None:
+        elif self.provider == "devin":
+            # Devin has no provider title, so same-folder Devin rows would look identical.
+            result["title"] = _devin_display_title(self.session_key)
+        if self.provider == "codex" and self.consumer_kind is not None:
+            result["consumer_kind"] = self.consumer_kind
+        # Its absence means "unobserved", never "held".
+        if self.current_boundary is not None:
             result["current_boundary"] = self.current_boundary
         return result
 
@@ -2679,93 +2658,71 @@ def _delivery_mechanism(
 
 
 def courier_health(
+    root: Path,
     route: Route,
-    courier: CodexCourier | None = None,
+    courier: CodexCourier | None,
     *,
-    include_delivery_mode: bool = False,
-    include_direct_delivery_mode: bool = False,
-    include_delivery_mechanism: bool = False,
-    native_helper: bool = False,
-    include_owning_daemon: bool = False,
     daemon_ingress: CodexDaemonIngress | None = None,
-    include_devin_tool_boundary: bool = False,
-    devin_tool_boundary_observed: bool = False,
-    include_devin_acp_host: bool = False,
-    devin_acp_host_observed: bool = False,
-    agy_acp_host_observed: bool = False,
-    include_current_boundary: bool = False,
-    devin_current_boundary: DevinCurrentBoundary | None = None,
     consumer_kind: CodexConsumerKind | None = None,
 ) -> dict[str, object]:
-    alias = route.alias
-    if route.provider == "claude":
-        try:
-            alias = claude_alias(
-                route.device,
-                route.project,
-                exact_agent(route.session_id, route.cwd),
-            )
-        except ClaudeAgentUnlisted:
-            # The provider listed no row for a live session: a hidden child. It keeps its
-            # route but can never receive a peer delivery; discovery still counts it as an
-            # unresolved probe.
-            return {
-                "schema_version": SCHEMA_VERSION,
-                "status": "UNSUPPORTED" if route.process_is_live() else "UNAVAILABLE",
-                "generation": route.generation,
-            }
-        except ChatError:
-            return {
-                "schema_version": SCHEMA_VERSION,
-                "status": "UNAVAILABLE",
-                "generation": route.generation,
-            }
-    response: dict[str, object] = {
+    """What this session's courier reports about itself; never a delivery."""
+    reply: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "status": "READY",
         "generation": route.generation,
-        "alias": route.logical_alias or alias,
+        "alias": route.logical_alias or route.alias,
     }
-    if include_delivery_mode:
-        response["delivery_mode"] = _delivery_mode(route, courier, native_helper=native_helper)
-    if include_delivery_mechanism:
-        response["delivery_mechanism"] = _delivery_mechanism(
-            route, courier, native_helper=native_helper
-        )
-        if route.provider == "codex" and consumer_kind is not None:
-            response["consumer_kind"] = consumer_kind
-    if daemon_ingress is not None and daemon_ingress.available and include_owning_daemon:
-        if include_delivery_mode:
-            response["delivery_mode"] = "codex_daemon_input"
-        if include_delivery_mechanism:
-            response["delivery_mechanism"] = "owning_daemon"
-    if route.provider == "agy" and agy_acp_host_observed and include_delivery_mode:
-        response["delivery_mode"] = "agy_acp_hosted"
-    if route.provider == "devin" and include_devin_tool_boundary and devin_tool_boundary_observed:
-        # Set only by a receiver whose loaded Devin session has run the tool-boundary
-        # hook; older receivers never send these values.
-        if include_delivery_mode:
-            response["delivery_mode"] = "devin_tool_boundary"
-        if include_delivery_mechanism:
-            response["delivery_mechanism"] = "devin_tool_boundary"
-    if route.provider == "devin" and include_devin_acp_host and devin_acp_host_observed:
-        # Set only while a live CAC ACP adapter relays this session. The mechanism keeps
-        # the tool-boundary evidence, which alone qualifies active-turn input.
-        if include_delivery_mode:
-            response["delivery_mode"] = "devin_acp_hosted"
-        if include_delivery_mechanism:
-            response["delivery_mechanism"] = (
-                "devin_tool_boundary" if devin_tool_boundary_observed else "devin_acp_host"
+    if route.provider == "claude":
+        try:
+            agent = exact_agent(route.session_id, route.cwd)
+            reply["alias"] = route.logical_alias or claude_alias(route.device, route.project, agent)
+        except ChatError as error:
+            # Claude listing no row at all for a live session means a hidden child: it keeps
+            # its route but can never receive. Any other failure is only "not now".
+            hidden = isinstance(error, ClaudeAgentUnlisted) and route.process_is_live()
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "status": "UNSUPPORTED" if hidden else "UNAVAILABLE",
+                "generation": route.generation,
+            }
+    mode, mechanism = _delivery_path(root, route, courier, daemon_ingress)
+    reply["delivery_mode"] = mode
+    reply["delivery_mechanism"] = mechanism
+    if route.provider == "codex" and consumer_kind is not None:
+        reply["consumer_kind"] = consumer_kind
+    if route.provider == "devin":
+        reply["current_boundary"] = _devin_current_boundary(root, route)
+    return reply
+
+
+def _delivery_path(
+    root: Path,
+    route: Route,
+    courier: CodexCourier | None,
+    daemon_ingress: CodexDaemonIngress | None,
+) -> tuple[DeliveryMode, DeliveryMechanism]:
+    """The best delivery path this session has evidence for right now."""
+    if route.provider == "agy" and acp_host_observed(root, route):
+        return "agy_acp_hosted", "agy_hook"
+    if route.provider == "devin":
+        tool_boundary = devin_tool_boundary_path(root, route).exists()
+        if acp_host_observed(root, route):
+            # The tool boundary alone qualifies input during an active turn.
+            return "devin_acp_hosted", (
+                "devin_tool_boundary" if tool_boundary else "devin_acp_host"
             )
-    if (
-        include_current_boundary
-        and route.provider == "devin"
-        and devin_current_boundary is not None
-    ):
-        response["current_boundary"] = devin_current_boundary
-    if include_direct_delivery_mode:
-        response["direct_delivery_mode"] = _delivery_mode(route, courier)
-    return response
+        if tool_boundary:
+            return "devin_tool_boundary", "devin_tool_boundary"
+    if daemon_ingress is not None and daemon_ingress.available:
+        return "codex_daemon_input", "owning_daemon"
+    helped = (
+        route.provider == "codex"
+        and NativeHelperStore(root).helper_for_original(route, Registry(root).routes()) is not None
+    )
+    return (
+        _delivery_mode(route, courier, native_helper=helped),
+        _delivery_mechanism(route, courier, native_helper=helped),
+    )
 
 
 def _devin_current_boundary(root: Path, route: Route) -> DevinCurrentBoundary:
@@ -3015,56 +2972,18 @@ def courier_server(
                             },
                         )
                     else:
-                        emit_frame_safely(
-                            connection,
-                            courier_health(
-                                route,
-                                courier,
-                                include_delivery_mode=request.get("include_delivery_mode") is True,
-                                include_direct_delivery_mode=(
-                                    request.get("include_direct_delivery_mode") is True
-                                ),
-                                include_delivery_mechanism=(
-                                    request.get("include_delivery_mechanism") is True
-                                ),
-                                include_owning_daemon=request.get("include_owning_daemon") is True,
-                                daemon_ingress=daemon_ingress,
-                                include_devin_tool_boundary=(
-                                    request.get("include_devin_tool_boundary") is True
-                                ),
-                                devin_tool_boundary_observed=(
-                                    route.provider == "devin"
-                                    and devin_tool_boundary_path(root, route).exists()
-                                ),
-                                include_devin_acp_host=(
-                                    request.get("include_devin_acp_host") is True
-                                ),
-                                agy_acp_host_observed=(
-                                    route.provider == "agy" and acp_host_observed(root, route)
-                                ),
-                                devin_acp_host_observed=(
-                                    route.provider == "devin" and acp_host_observed(root, route)
-                                ),
-                                include_current_boundary=(
-                                    request.get("include_current_boundary") is True
-                                ),
-                                devin_current_boundary=(
-                                    _devin_current_boundary(root, route)
-                                    if route.provider == "devin"
-                                    and request.get("include_current_boundary") is True
-                                    else None
-                                ),
-                                consumer_kind=(
-                                    courier.consumer_kind if courier is not None else consumer_kind
-                                ),
-                                native_helper=(
-                                    NativeHelperStore(root).helper_for_original(
-                                        route, Registry(root).routes()
-                                    )
-                                    is not None
-                                ),
+                        health = courier_health(
+                            root,
+                            route,
+                            courier,
+                            daemon_ingress=daemon_ingress,
+                            consumer_kind=(
+                                courier.consumer_kind if courier is not None else consumer_kind
                             ),
                         )
+                        if request.get("include_direct_delivery_mode") is True:
+                            health["direct_delivery_mode"] = _delivery_mode(route, courier)
+                        emit_frame_safely(connection, health)
                 elif operation == "defer_stop":
                     reason = request.get("reason")
                     if route.provider != "codex" or not isinstance(reason, str) or not reason:
@@ -3413,7 +3332,6 @@ def _local_target_probe(
                 "generation": route.generation,
                 "include_delivery_mode": True,
                 "include_delivery_mechanism": True,
-                "include_consumer_kind": True,
                 "include_owning_daemon": True,
                 "include_devin_tool_boundary": True,
                 "include_devin_acp_host": True,
@@ -3440,58 +3358,14 @@ def _local_target_probe(
         # of the remaining routes.
         return UNSUPPORTED_ROUTE
     alias = response.get("alias")
-    expected = {"schema_version", "status", "generation", "alias"}
     observed_mode = response.get("delivery_mode")
     observed_mechanism = response.get("delivery_mechanism")
     observed_consumer_kind = response.get("consumer_kind")
-    observed_boundary = response.get("current_boundary")
     if (
-        set(response)
-        not in (
-            expected,
-            expected | {"delivery_mode"},
-            expected | {"delivery_mode", "delivery_mechanism"},
-            expected | {"delivery_mode", "delivery_mechanism", "current_boundary"},
-            expected | {"delivery_mode", "delivery_mechanism", "consumer_kind"},
-            expected | {"delivery_mode", "delivery_mechanism", "consumer_kind", "current_boundary"},
-        )
-        or response.get("schema_version") != SCHEMA_VERSION
+        response.get("schema_version") != SCHEMA_VERSION
         or response.get("status") != "READY"
         or response.get("generation") != route.generation
         or not isinstance(alias, str)
-        or (
-            observed_mode is not None
-            and observed_mode
-            not in {
-                "agy_acp_hosted",
-                "agy_invocation_bound",
-                "claude_native_cross_session",
-                "codex_stop_bound",
-                "codex_experimental_queue",
-                "codex_daemon_input",
-                "devin_stop_or_prompt_bound",
-                "devin_tool_boundary",
-                "devin_acp_hosted",
-            }
-        )
-        or (observed_mechanism is not None and observed_mechanism not in DELIVERY_MECHANISMS)
-        or (
-            observed_consumer_kind is not None
-            and (
-                route.provider != "codex"
-                or observed_consumer_kind not in {"interactive", "exec", "unknown"}
-            )
-        )
-        # The current restriction is only valid on a Devin courier; on anything else the
-        # shape is invalid, not a partial answer.
-        or (
-            observed_boundary is not None
-            and (
-                observed_boundary not in DEVIN_CURRENT_BOUNDARIES
-                or route.provider != "devin"
-                or observed_mechanism is None
-            )
-        )
     ):
         return None
     if route.logical_alias:
@@ -3522,15 +3396,17 @@ def _local_target_probe(
             session_id=route.session_id,
             cwd=route.cwd,
             pid=route.pid,
-            delivery_mode=observed_mode if observed_mode is not None else None,
+            delivery_mode=(
+                cast(DeliveryMode, observed_mode) if observed_mode in DELIVERY_MODES else None
+            ),
             delivery_mechanism=(
                 cast(DeliveryMechanism, observed_mechanism)
-                if observed_mechanism is not None
+                if observed_mechanism in DELIVERY_MECHANISMS
                 else None
             ),
             consumer_kind=(
-                observed_consumer_kind
-                if observed_consumer_kind in {"interactive", "exec", "unknown"}
+                cast(CodexConsumerKind, observed_consumer_kind)
+                if route.provider == "codex" and observed_consumer_kind in CONSUMER_KINDS
                 else None
             ),
             # The reader shares the state directory, so the local boundary is read directly:
@@ -3559,15 +3435,12 @@ def _local_target(
     return target if isinstance(target, Target) else None
 
 
-def _discoverable_routes(
-    root: Path, *, handle: str | None = None, include_devin: bool = True
-) -> list[Route]:
+def _discoverable_routes(root: Path, *, handle: str | None = None) -> list[Route]:
     helpers = NativeHelperStore(root)
     return [
         route
         for route in Registry(root).routes()
         if (handle is None or session_key(route.provider, route.session_id) == handle)
-        and (include_devin or route.provider != "devin")
         and route.process_is_live()
         and route.cwd_is_available()
         and not helpers.is_helper_lineage(route)
@@ -3584,11 +3457,9 @@ def _unanswered_local(root: Path, targets: list[Target]) -> list[str]:
     ]
 
 
-def _local_discovery(
-    root: Path, *, handle: str | None = None, include_devin: bool = True
-) -> tuple[list[Target], bool]:
+def _local_discovery(root: Path, *, handle: str | None = None) -> tuple[list[Target], bool]:
     """Retain healthy rows and whether every eligible local route reported."""
-    routes = _discoverable_routes(root, handle=handle, include_devin=include_devin)
+    routes = _discoverable_routes(root, handle=handle)
     if not routes:
         return [], True
     deadline = time.monotonic() + LOCAL_DISCOVERY_TIMEOUT_SECONDS
@@ -3731,174 +3602,54 @@ def _with_session_titles(root: Path, targets: list[Target], deadline: float) -> 
     ]
 
 
-class _ExternalDiscoveryOption(TypedDict, total=False):
-    include_external: bool
-
-
-class _LocalDiscoveryOption(TypedDict, total=False):
-    include_devin: bool
-
-
-class _DeliveryDiscoveryOption(TypedDict, total=False):
-    include_delivery_mechanism: bool
-    include_current_boundary: bool
-
-
-def _external_option(enabled: bool) -> _ExternalDiscoveryOption:
-    return {"include_external": True} if enabled else {}
-
-
-def _targets_from_tailnet(
-    address: str,
-    raw: object,
-    *,
-    include_delivery_mode: bool = False,
-    include_delivery_mechanism: bool = False,
-    include_title: bool = False,
-    include_owning_daemon: bool = False,
-    include_devin_tool_boundary: bool = False,
-    include_devin_acp_host: bool = False,
-    include_current_boundary: bool = False,
-    include_devin: bool = False,
-    include_agy: bool = False,
-    include_external: bool = False,
-    include_local_discovery: bool = False,
-    node_id: str | None = None,
-) -> list[Target]:
-    response_fields = {"schema_version", "peers"}
-    if not isinstance(raw, dict) or not response_fields <= set(raw) <= (
-        response_fields | ({"local_discovery"} if include_local_discovery else set())
-    ):
-        raise ChatError("Tailnet peer returned invalid discovery")
-    response = cast(dict[object, object], raw)
-    coverage = response.get("local_discovery")
-    if "local_discovery" in response and (
-        not isinstance(coverage, str) or coverage not in {"complete", "incomplete"}
-    ):
-        raise ChatError("Tailnet peer returned invalid discovery")
-    items = response.get("peers")
-    if response.get("schema_version") != SCHEMA_VERSION or not isinstance(items, list):
+def _targets_from_tailnet(address: str, raw: object, node_id: str | None = None) -> list[Target]:
+    """Parse another Mac's roster. Unknown fields and values are ignored, so a newer
+    Mac can add some without this one having to negotiate."""
+    items = raw.get("peers") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(items, list):
         raise ChatError("Tailnet peer returned invalid discovery")
     targets: list[Target] = []
     for raw_item in cast(list[object], items):
-        required = {
-            "alias",
-            "provider",
-            "device",
-            "project",
-            "status",
-            "generation",
-            "session_key",
-        }
-        allowed = (
-            required
-            | ({"delivery_mode"} if include_delivery_mode else set())
-            | ({"delivery_mechanism"} if include_delivery_mechanism else set())
-            | ({"consumer_kind"} if include_delivery_mechanism else set())
-            | ({"current_boundary"} if include_current_boundary else set())
-            | ({"title"} if include_title else set())
-        )
-        if not isinstance(raw_item, dict) or not required <= set(raw_item) <= allowed:
+        if not isinstance(raw_item, dict):
             raise ChatError("Tailnet peer returned invalid discovery")
-        item = cast(dict[object, object], raw_item)
-        provider = item.get("provider")
-        values = (
-            item.get("alias"),
-            item.get("device"),
-            item.get("project"),
-            item.get("generation"),
-            item.get("session_key"),
-        )
-        if (
-            not isinstance(provider, str)
-            or provider not in {"claude", "codex", "devin", "agy", "external"}
-            or (provider == "external" and not include_external)
-            or (provider == "agy" and not include_agy)
-            or (provider == "devin" and not include_devin)
-            or not all(isinstance(value, str) for value in values)
-            or item.get("status") != "available"
-            or not re.fullmatch(r"[0-9a-f]{64}", cast(str, item.get("session_key")))
-            or (
-                "delivery_mode" in item
-                and (
-                    not isinstance(item["delivery_mode"], str)
-                    or item["delivery_mode"]
-                    not in {
-                        "agy_acp_hosted",
-                        "agy_invocation_bound",
-                        "claude_native_cross_session",
-                        "codex_stop_bound",
-                        "codex_experimental_queue",
-                        "devin_stop_or_prompt_bound",
-                        "unknown",
-                    }
-                    | ({"codex_daemon_input"} if include_owning_daemon else set())
-                    | ({"devin_tool_boundary"} if include_devin_tool_boundary else set())
-                    | ({"devin_acp_hosted"} if include_devin_acp_host else set())
-                )
-            )
-        ):
+        item = cast(dict[str, object], raw_item)
+        required = [
+            item.get(field)
+            for field in ("alias", "provider", "device", "project", "generation", "session_key")
+        ]
+        if not all(isinstance(value, str) for value in required):
             raise ChatError("Tailnet peer returned invalid discovery")
-        observed_mode = item.get("delivery_mode")
-        observed_mechanism = item.get("delivery_mechanism")
-        observed_consumer_kind = item.get("consumer_kind")
-        if "delivery_mechanism" in item and (
-            not isinstance(observed_mechanism, str)
-            or observed_mechanism not in DELIVERY_MECHANISMS | {"unknown"}
-            or (observed_mechanism == "devin_tool_boundary" and not include_devin_tool_boundary)
-            or (observed_mechanism == "devin_acp_host" and not include_devin_acp_host)
-        ):
+        alias, provider, device, project, generation, key = cast(list[str], required)
+        if re.fullmatch(r"[0-9a-f]{64}", key) is None:
             raise ChatError("Tailnet peer returned invalid discovery")
-        if "consumer_kind" in item and (
-            not include_delivery_mechanism
-            or provider != "codex"
-            or observed_consumer_kind not in {"interactive", "exec", "unknown"}
-        ):
-            raise ChatError("Tailnet peer returned invalid discovery")
+        if provider not in PEER_PROVIDERS or item.get("status") != "available":
+            continue
+
+        def known(field: str, values: Collection[str], row: dict[str, object] = item) -> Any:
+            value = row.get(field)
+            return value if isinstance(value, str) and value in values else None
+
         title = item.get("title")
-        if title is not None and (not include_title or not isinstance(title, str)):
-            raise ChatError("Tailnet peer returned invalid discovery")
-        observed_boundary = item.get("current_boundary")
-        # The restriction is Devin-only: on another provider it is malformed, and a
-        # reader that never asked for it must not receive it. An older courier omits
-        # it, which the reader keeps as unobserved.
-        if observed_boundary is not None and (
-            not include_current_boundary
-            or observed_boundary not in DEVIN_CURRENT_BOUNDARIES
-            or provider != "devin"
-        ):
-            raise ChatError("Tailnet peer returned invalid discovery")
         targets.append(
             Target(
-                alias=valid_name(cast(str, item["alias"]), "remote alias"),
+                alias=valid_name(alias, "remote alias"),
                 provider=cast(Provider | Literal["external"], provider),
-                device=valid_device(cast(str, item["device"])),
-                project=valid_name(cast(str, item["project"]), "remote project"),
-                generation=valid_uuid(cast(str, item["generation"]), "route generation"),
-                session_key=cast(str, item["session_key"]),
+                device=valid_device(device),
+                project=valid_name(project, "remote project"),
+                generation=valid_uuid(generation, "route generation"),
+                session_key=key,
                 remote=True,
                 tailnet_address=address,
                 tailnet_node_id=node_id,
-                delivery_mode=(
-                    cast(DeliveryMode, observed_mode)
-                    if isinstance(observed_mode, str) and observed_mode != "unknown"
-                    else None
-                ),
-                delivery_mechanism=(
-                    cast(DeliveryMechanism, observed_mechanism)
-                    if isinstance(observed_mechanism, str) and observed_mechanism != "unknown"
-                    else None
-                ),
+                delivery_mode=known("delivery_mode", DELIVERY_MODES),
+                delivery_mechanism=known("delivery_mechanism", DELIVERY_MECHANISMS),
                 consumer_kind=(
-                    cast(CodexConsumerKind, observed_consumer_kind)
-                    if isinstance(observed_consumer_kind, str)
-                    and observed_consumer_kind in {"interactive", "exec", "unknown"}
-                    else None
+                    known("consumer_kind", CONSUMER_KINDS) if provider == "codex" else None
                 ),
                 title=valid_name(title, "remote title") if isinstance(title, str) else None,
                 current_boundary=(
-                    cast(DevinCurrentBoundary, observed_boundary)
-                    if isinstance(observed_boundary, str)
+                    known("current_boundary", DEVIN_CURRENT_BOUNDARIES)
+                    if provider == "devin"
                     else None
                 ),
             )
@@ -3910,248 +3661,42 @@ def _remote_node_targets(
     address: str,
     deadline: float | None = None,
     *,
-    include_delivery_mode: bool = False,
-    include_delivery_mechanism: bool = False,
-    include_title: bool = False,
-    include_devin: bool = False,
-    include_external: bool = False,
-    include_current_boundary: bool = False,
     handle: str | None = None,
     node_id: str | None = None,
 ) -> tuple[list[Target], bool]:
+    """Ask one Mac for its roster, and whether every session there answered."""
     if deadline is None:
         deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
-    legacy: dict[str, object] = {"schema_version": SCHEMA_VERSION, "operation": "peers"}
-    variants: list[tuple[dict[str, object], bool]] = []
-    if include_external:
-        extended: dict[str, object] = {**legacy, "include_external": True}
-        if include_delivery_mode:
-            extended["include_delivery_mode"] = True
-        if include_devin:
-            extended["include_devin"] = True
-        if handle is not None:
-            extended["handle"] = handle
-        variants.append((extended, include_delivery_mode))
-    if handle is not None:
-        bound: dict[str, object] = {**legacy, "handle": handle}
-        if include_delivery_mode:
-            bound["include_delivery_mode"] = True
-        if include_devin:
-            bound["include_devin"] = True
-        variants.append((bound, include_delivery_mode))
-    if include_delivery_mode and include_devin:
-        variants.append(({**legacy, "include_delivery_mode": True, "include_devin": True}, True))
-    if include_delivery_mode:
-        variants.append(({**legacy, "include_delivery_mode": True}, True))
-    if include_devin:
-        variants.append(({**legacy, "include_devin": True}, False))
-    variants.append((legacy, False))
-    # Ask newer brokers explicitly, then fall back through older request shapes; an
-    # old reader never gets metadata it did not request.
-    if include_delivery_mechanism:
-        mechanism_variants = [
-            (
-                {**payload, "include_delivery_mechanism": True, "include_owning_daemon": True},
-                mode_requested,
-            )
-            for payload, mode_requested in variants
-            if mode_requested
-        ]
-        # A broker that predates the Devin tool-boundary flag refuses it, so each shape is
-        # retried without it. Newer flags (boundary, ACP host) ride only on shapes that
-        # carry the tool-boundary flag, since any broker that knows them knows it too.
-        tool_boundary_variants: list[tuple[dict[str, object], bool]] = []
-        for shape, _ in mechanism_variants:
-            with_tool_boundary = {**shape, "include_devin_tool_boundary": True}
-            with_acp_host = {**with_tool_boundary, "include_devin_acp_host": True}
-            if include_current_boundary:
-                tool_boundary_variants.append(
-                    ({**with_acp_host, "include_current_boundary": True}, True)
-                )
-            tool_boundary_variants.append((with_acp_host, True))
-            if include_current_boundary:
-                tool_boundary_variants.append(
-                    ({**with_tool_boundary, "include_current_boundary": True}, True)
-                )
-            tool_boundary_variants.append((with_tool_boundary, True))
-            tool_boundary_variants.append((shape, True))
-        variants = tool_boundary_variants + variants
-    # Only unscoped discovery needs to prove name uniqueness; exact tokens keep the
-    # scoped shapes, including those older brokers accept.
-    if handle is None:
-        first, mode_requested = variants[0]
-        variants.insert(0, ({**first, "include_local_discovery": True}, mode_requested))
-    if include_devin or include_external:
-        first, mode_requested = variants[0]
-        variants.insert(0, ({**first, "include_agy": True}, mode_requested))
-    base: list[Target] | None = None
-    base_complete = False
-    coverage_negotiated = False
-    mechanism_negotiated = False
-    owning_negotiated = False
-    tool_boundary_negotiated = False
-    acp_host_negotiated = False
-    boundary_negotiated = False
-    external_negotiated = False
-    capacity_refused = False
-    for payload, mode_requested in variants:
-        retry_delay = PRE_EFFECT_RETRY_SECONDS
-        raw: dict[str, object] | None = None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                # A pause can consume the deadline after a proven refusal; that refusal still
-                # governs instead of a generic miss.
-                if capacity_refused:
-                    break
-                return [], False
-            try:
-                raw = request_tailnet(
-                    address,
-                    payload,
-                    timeout=min(REMOTE_DISCOVERY_TIMEOUT_SECONDS, remaining),
-                )
-            except ChatError as error:
-                if not isinstance(error, UnknownDeliveryError) and isinstance(
-                    error.__cause__, OSError
-                ):
-                    # The connection itself failed, so no other request shape can succeed.
-                    if isinstance(error.__cause__, ConnectionRefusedError):
-                        raise BrokerNotRunning(
-                            "Cross Agent Chat is not running on the recipient's Mac; "
-                            "nothing was delivered"
-                        ) from error
-                    return [], False
-                raw = None
-                capacity_refused = False
-                break
-            if raw != BROKER_CAPACITY_REFUSAL:
-                capacity_refused = False
-                break
-            # Admission is refused before the broker reads a byte, so the identical read-only
-            # probe is safe to retry within the deadline.
-            capacity_refused = True
-            paused = _pre_effect_retry_pause(deadline, retry_delay)
-            if paused is None:
-                break
-            retry_delay = paused
-        if capacity_refused:
-            break
-        if raw is None:
-            continue
-        try:
-            base = _targets_from_tailnet(
-                address,
-                raw,
-                include_delivery_mode=mode_requested,
-                include_agy="include_agy" in payload,
-                **(
-                    {"include_delivery_mechanism": True}
-                    if "include_delivery_mechanism" in payload
-                    else {}
-                ),
-                include_devin=include_devin,
-                **({"include_owning_daemon": True} if "include_owning_daemon" in payload else {}),
-                **(
-                    {"include_devin_tool_boundary": True}
-                    if "include_devin_tool_boundary" in payload
-                    else {}
-                ),
-                **({"include_devin_acp_host": True} if "include_devin_acp_host" in payload else {}),
-                **(
-                    {"include_current_boundary": True}
-                    if "include_current_boundary" in payload
-                    else {}
-                ),
-                **_external_option(include_external),
-                include_local_discovery="include_local_discovery" in payload,
-                node_id=node_id,
-            )
-            coverage_negotiated = "include_local_discovery" in payload
-            base_complete = coverage_negotiated and raw.get("local_discovery") == "complete"
-            external_negotiated = "include_external" in payload
-            mechanism_negotiated = "include_delivery_mechanism" in payload
-            owning_negotiated = "include_owning_daemon" in payload
-            tool_boundary_negotiated = "include_devin_tool_boundary" in payload
-            acp_host_negotiated = "include_devin_acp_host" in payload
-            boundary_negotiated = "include_current_boundary" in payload
-            break
-        except (ChatError, UnknownDeliveryError):
-            continue
-    if base is None:
-        if capacity_refused:
-            raise ChatError("recipient broker is at capacity; nothing was delivered; send again")
-        return [], False
+    # An exact handle needs no titles, which can take the other Mac longer to read.
+    request = (
+        PEERS_REQUEST | {"include_title": True}
+        if handle is None
+        else PEERS_REQUEST | {"handle": handle}
+    )
+    retry_delay = PRE_EFFECT_RETRY_SECONDS
     remaining = deadline - time.monotonic()
-    # Return validated identities even when optional title work cannot finish.
-    # Leave time for the outer discovery collector to receive the retained result.
-    if not include_title or remaining <= 1.0:
-        return base, base_complete
-    try:
-        rich_payload: dict[str, object] = {
-            **legacy,
-            "include_delivery_mode": True,
-            "include_title": True,
-        }
-        if mechanism_negotiated:
-            rich_payload["include_delivery_mechanism"] = True
-        if owning_negotiated:
-            rich_payload["include_owning_daemon"] = True
-        if tool_boundary_negotiated:
-            rich_payload["include_devin_tool_boundary"] = True
-        if acp_host_negotiated:
-            rich_payload["include_devin_acp_host"] = True
-        if boundary_negotiated:
-            rich_payload["include_current_boundary"] = True
-        if include_devin:
-            rich_payload["include_devin"] = True
-        if "include_agy" in payload:
-            rich_payload["include_agy"] = True
-        if external_negotiated:
-            rich_payload["include_external"] = True
-        if handle is not None:
-            rich_payload["handle"] = handle
-        if coverage_negotiated:
-            rich_payload["include_local_discovery"] = True
-        raw = request_tailnet(
-            address,
-            rich_payload,
-            timeout=min(REMOTE_DISCOVERY_TIMEOUT_SECONDS, remaining - 1.0),
-        )
-        enriched = _targets_from_tailnet(
-            address,
-            raw,
-            include_delivery_mode=True,
-            **({"include_delivery_mechanism": True} if mechanism_negotiated else {}),
-            include_title=True,
-            include_agy="include_agy" in rich_payload,
-            **({"include_owning_daemon": True} if owning_negotiated else {}),
-            **({"include_devin_tool_boundary": True} if tool_boundary_negotiated else {}),
-            **({"include_devin_acp_host": True} if acp_host_negotiated else {}),
-            **({"include_current_boundary": True} if boundary_negotiated else {}),
-            include_devin=include_devin,
-            **_external_option(external_negotiated),
-            include_local_discovery=coverage_negotiated,
-            node_id=node_id,
-        )
-        # Optional enrichment cannot upgrade an unqualified base roster or
-        # hide a newer partial observation from this same node.
-        base_complete = base_complete and raw.get("local_discovery") == "complete"
-    except (ChatError, UnknownDeliveryError):
-        return base, base_complete
-    if not include_delivery_mode:
-        enriched = [replace(target, delivery_mode=None) for target in enriched]
-    base_authority = {target.session_key: replace(target, title=None) for target in base}
-    rich_authority = {target.session_key: replace(target, title=None) for target in enriched}
-    if (
-        len(base_authority) == len(base)
-        and len(rich_authority) == len(enriched)
-        and rich_authority == base_authority
-    ):
-        return enriched, base_complete
-    # Retain the original identities, but a contradictory newer roster cannot
-    # establish that the earlier name match is still unique.
-    return base, False
+    if remaining <= 0:
+        return [], False
+    while True:
+        try:
+            raw = request_tailnet(address, request, timeout=remaining)
+            if raw != BROKER_CAPACITY_REFUSAL:
+                targets = _targets_from_tailnet(address, raw, node_id)
+                return targets, raw.get("local_discovery") == "complete"
+        except ChatError as error:
+            if not isinstance(error, UnknownDeliveryError) and isinstance(
+                error.__cause__, ConnectionRefusedError
+            ):
+                raise BrokerNotRunning(
+                    "Cross Agent Chat is not running on the recipient's Mac; nothing was delivered"
+                ) from error
+            return [], False
+        # A broker at capacity refuses before reading a byte, so asking again is safe.
+        paused = _pre_effect_retry_pause(deadline, retry_delay)
+        remaining = deadline - time.monotonic()
+        if paused is None or remaining <= 0:
+            raise ChatError("recipient broker is at capacity; nothing was delivered; send again")
+        retry_delay = paused
 
 
 class BrokerNotRunning(ChatError):
@@ -4167,16 +3712,7 @@ def _broker_is_reachable(address: str) -> bool:
 
 
 def _remote_discovery(
-    *,
-    include_delivery_mode: bool = False,
-    include_delivery_mechanism: bool = False,
-    include_title: bool = False,
-    include_devin: bool = True,
-    include_external: bool = False,
-    include_current_boundary: bool = False,
-    root: Path | None = None,
-    identity: TailnetIdentity | None = None,
-    unanswered: list[str] | None = None,
+    root: Path, *, identity: TailnetIdentity | None = None, unanswered: list[str] | None = None
 ) -> tuple[list[Target], bool]:
     """List peers on other Macs; ``unanswered`` collects the names of incomplete ones."""
     if identity is None:
@@ -4184,59 +3720,41 @@ def _remote_discovery(
     if identity is None or not identity.peers:
         return [], False
     unverified = identity.unverified
-    known = KnownBrokers(state_root() if root is None else root)
+    known = KnownBrokers(root)
     ran_here = known.nodes()
     answered: set[str] = set()
     targets: list[Target] = []
     deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
-    workers = ThreadPoolExecutor(max_workers=min(16, len(identity.peers)))
-    metadata: _DeliveryDiscoveryOption = (
-        {"include_delivery_mechanism": True} if include_delivery_mechanism else {}
-    )
-    if include_current_boundary:
-        metadata["include_current_boundary"] = True
 
     def node_targets(node_id: str, address: str) -> tuple[list[Target], bool]:
         if node_id in unverified - ran_here and not _broker_is_reachable(address):
             return [], True
-        found, complete = _remote_node_targets(
-            address,
-            deadline,
-            include_delivery_mode=include_delivery_mode,
-            include_title=include_title,
-            include_devin=include_devin,
-            **metadata,
-            **_external_option(include_external),
-            node_id=node_id,
-        )
+        found, complete = _remote_node_targets(address, deadline, node_id=node_id)
         if found or complete:
             answered.add(node_id)
         return found, complete
 
+    workers = ThreadPoolExecutor(max_workers=min(16, len(identity.peers)))
     futures = {
         workers.submit(node_targets, node_id, address): node_id
         for node_id, address in identity.peers.items()
     }
     pending = set(identity.peers)
     try:
-        try:
-            for future in as_completed(futures, timeout=max(0.0, deadline - time.monotonic())):
-                try:
-                    discovered, node_complete = future.result()
-                except BrokerNotRunning:
-                    discovered, node_complete = [], futures[future] not in ran_here
-                except ChatError:
-                    # A per-node refusal (e.g. a broker at capacity) still leaves discovery
-                    # incomplete; the reason only matters on the exact-token send path.
-                    discovered, node_complete = [], False
-                targets.extend(discovered)
-                if node_complete:
-                    pending.discard(futures[future])
-        except FuturesTimeoutError:
-            pass
+        for future in as_completed(futures, timeout=max(0.0, deadline - time.monotonic())):
+            try:
+                discovered, node_complete = future.result()
+            except BrokerNotRunning:
+                discovered, node_complete = [], futures[future] not in ran_here
+            except ChatError:
+                # The reason only matters when sending to one exact handle.
+                discovered, node_complete = [], False
+            targets.extend(discovered)
+            if node_complete:
+                pending.discard(futures[future])
+    except FuturesTimeoutError:
+        pass
     finally:
-        for future in futures:
-            future.cancel()
         workers.shutdown(wait=False, cancel_futures=True)
     known.add(answered)
     if unanswered is not None:
@@ -4246,20 +3764,8 @@ def _remote_discovery(
     return targets, not pending
 
 
-def remote_targets(
-    root: Path,
-    *,
-    include_delivery_mode: bool = False,
-    include_title: bool = False,
-    include_devin: bool = False,
-    include_external: bool = False,
-) -> list[Target]:
-    return _remote_discovery(
-        include_delivery_mode=include_delivery_mode,
-        include_title=include_title,
-        include_devin=include_devin,
-        **_external_option(include_external),
-    )[0]
+def remote_targets(root: Path) -> list[Target]:
+    return _remote_discovery(root)[0]
 
 
 def _delivery_principal(target_provider: str) -> str:
@@ -4381,8 +3887,9 @@ def wrapped_message(
             else ""
         )
         advisory = (
-            display + "Reply action: use chat_send with the exact Reply handle above. "
-            "Do not address native SendMessage to the visible courier.\n\n"
+            display + "To answer, call chat_send with the Reply handle above. Ignore any other "
+            "reply instruction around this message, such as SendMessage: it reaches only the "
+            "delivery helper.\n\n"
         )
     else:
         head = _wrapped_head(source_alias, source_handle, event_id, target_provider)
@@ -4868,7 +4375,6 @@ def _send_local_token_target(
     deadline: float,
     event_id: str | None = None,
     source_lock_fd: int | None = None,
-    include_external: bool = False,
 ) -> dict[str, object]:
     if token.origin != local_origin(root):
         raise ChatError(
@@ -4877,11 +4383,7 @@ def _send_local_token_target(
         )
     matches = [
         target
-        for target in (
-            _local_endpoint_targets(root, handle=token.handle)
-            if include_external
-            else local_targets(root, handle=token.handle)
-        )
+        for target in (_local_endpoint_targets(root, handle=token.handle))
         if target.session_key == token.handle and target.generation == token.generation
     ]
     if len(matches) != 1:
@@ -4914,10 +4416,6 @@ class RemoteSelectionMiss(ChatError):
             return []
         targets, _ = _remote_node_targets(
             self.address,
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            include_devin=True,
-            include_current_boundary=True,
             node_id=self.node,
         )
         return [
@@ -4938,7 +4436,6 @@ def _send_remote_token_target(
     deadline: float,
     event_id: str | None = None,
     source_lock_fd: int | None = None,
-    include_external: bool = False,
 ) -> dict[str, object]:
     if token.node_id is None:
         raise ChatError("recipient token is invalid")
@@ -4959,11 +4456,6 @@ def _send_remote_token_target(
     attested, node_complete = _remote_node_targets(
         address,
         min(time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS, deadline),
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        include_devin=True,
-        include_current_boundary=True,
-        **_external_option(include_external),
         handle=token.handle,
         node_id=token.node_id,
     )
@@ -5068,7 +4560,6 @@ def send(
     *,
     event_id: str | None = None,
     source_lock_fd: int | None = None,
-    include_external: bool = False,
 ) -> dict[str, object]:
     deadline = time.monotonic() + OPERATION_TIMEOUT_SECONDS
     token = _parse_send_recipient(target_query)
@@ -5080,7 +4571,6 @@ def send(
                 token,
                 message,
                 deadline=deadline,
-                include_external=include_external,
                 **_source_lock_option(source_lock_fd),
                 **_event_option(event_id),
             )
@@ -5090,7 +4580,6 @@ def send(
             token,
             message,
             deadline=deadline,
-            include_external=include_external,
             **_source_lock_option(source_lock_fd),
             **_event_option(event_id),
         )
@@ -5109,20 +4598,13 @@ def send(
         raise ChatError(
             "recipient handles are now opaque tokens; call chat_peers and send to the fresh handle"
         )
-    local, local_complete = (
-        _local_endpoint_discovery(root) if include_external else _local_discovery(root)
-    )
+    local, local_complete = _local_endpoint_discovery(root)
     if not local_complete:
         raise ChatError(
             "local peer discovery is incomplete; use an exact available recipient handle"
         )
     unanswered: list[str] = []
-    remote, remote_complete = _remote_discovery(
-        root=root,
-        include_title=True,
-        unanswered=unanswered,
-        **_external_option(include_external),
-    )
+    remote, remote_complete = _remote_discovery(root, unanswered=unanswered)
     if not remote_complete:
         missing = f" ({', '.join(unanswered)} did not fully answer)" if unanswered else ""
         raise ChatError(
@@ -5190,7 +4672,6 @@ def send(
         ),
         message,
         deadline=deadline,
-        include_external=include_external,
         **_source_lock_option(source_lock_fd),
         **_event_option(event_id),
     )
@@ -5819,151 +5300,102 @@ def peer_title_metadata(items: list[dict[str, str]]) -> dict[str, object]:
 
 
 def peers(
-    root: Path,
-    *,
-    include_remote: bool = True,
-    internal: bool = False,
-    include_delivery_mode: bool = False,
-    include_delivery_mechanism: bool = False,
-    include_title: bool = False,
-    include_owning_daemon: bool = False,
-    include_devin_tool_boundary: bool = False,
-    include_devin_acp_host: bool = False,
-    include_current_boundary: bool = False,
-    include_devin: bool = True,
-    include_agy: bool | None = None,
-    include_external: bool = False,
-    include_local_discovery: bool = False,
-    handle: str | None = None,
-    query: str | None = None,
+    root: Path, *, include_remote: bool = True, query: str | None = None
 ) -> dict[str, object]:
-    display_titles = not internal or include_title
-    local_scope: _LocalDiscoveryOption = {} if include_devin else {"include_devin": False}
-    wanted = (
-        None
-        if query is None
-        # A malformed query is refused before any probe or remote discovery runs.
-        else valid_name(query, "peer query").casefold()
-    )
+    """The roster a person or agent chooses a recipient from."""
+    # A malformed query is refused before any probe or remote discovery runs.
+    wanted = None if query is None else valid_name(query, "peer query").casefold()
     deadline = time.monotonic() + (
         REMOTE_DISCOVERY_TIMEOUT_SECONDS if include_remote else LOCAL_DISCOVERY_TIMEOUT_SECONDS
     )
     unanswered: list[str] = []
+    remote_discovery = "not_requested"
     if include_remote:
         identity = tailnet_identity()
         with ThreadPoolExecutor(max_workers=2) as workers:
-            local = workers.submit(_local_discovery, root, handle=handle, **local_scope)
+            local = workers.submit(_local_discovery, root)
             remote = workers.submit(
-                _remote_discovery,
-                include_delivery_mode=include_delivery_mode,
-                include_title=display_titles,
-                include_devin=include_devin,
-                **({"include_delivery_mechanism": True} if include_delivery_mechanism else {}),
-                **(
-                    {"include_current_boundary": True}
-                    if not internal or include_current_boundary
-                    else {}
-                ),
-                root=root,
-                identity=identity,
-                unanswered=unanswered,
-                **_external_option(include_external),
+                _remote_discovery, root, identity=identity, unanswered=unanswered
             )
-            remote_targets, remote_complete = remote.result()
-            local_targets, local_complete = local.result()
-            targets = [*local_targets, *remote_targets]
+            remote_found, remote_complete = remote.result()
+            targets, local_complete = local.result()
+        remote_discovery = "complete" if remote_complete else "incomplete"
         # Without a verified local StableNodeID this node cannot mint the source
         # reply token a remote send needs, so remote rows are unselectable.
-        if not internal and (identity is None or identity.self_node_id is None):
-            targets = [target for target in targets if not target.remote]
-        remote_discovery = "complete" if remote_complete else "incomplete"
+        if identity is not None and identity.self_node_id is not None:
+            targets = [*targets, *remote_found]
     else:
-        targets, local_complete = _local_discovery(root, handle=handle, **local_scope)
-        remote_discovery = "not_requested"
-    if not internal and not local_complete:
+        targets, local_complete = _local_discovery(root)
+    if not local_complete:
         unanswered[:0] = _unanswered_local(root, targets)
-    external_discovery = "not_requested"
-    if include_external:
-        try:
-            targets.extend(external_targets(root, handle=handle))
-            external_discovery = "configured"
-        except ChatError:
-            # An optional extension cannot take down native discovery. The
-            # authenticated external sender still refuses the corrupt state.
-            external_discovery = "unavailable"
-            local_complete = False
-    if include_agy is False or (internal and include_agy is None):
-        targets = [target for target in targets if target.provider != "agy"]
-    if not include_devin:
-        targets = [target for target in targets if target.provider != "devin"]
-    handles = [target.session_key for target in targets]
-    if len(set(handles)) != len(handles):
-        raise ChatError("peer discovery returned duplicate handles")
-    targets = sorted(targets, key=lambda target: (target.alias.casefold(), target.session_key))
-    if display_titles:
-        targets = _with_session_titles(root, targets, deadline)
+    try:
+        targets = [*targets, *external_targets(root)]
+        external_available = True
+    except ChatError:
+        # The optional external store cannot take down native discovery. An
+        # authenticated external sender still refuses the corrupt state.
+        external_available = local_complete = False
     items: list[dict[str, str]] = []
-    for target in targets:
-        token = None if internal else _target_handle_token(root, target)
-        if not internal and token is None:
+    for target in _sorted_with_titles(root, targets, deadline):
+        token = _target_handle_token(root, target)
+        if token is None:
             continue
-        item = target.public(
-            include_delivery_mode=include_delivery_mode,
-            include_delivery_mechanism=include_delivery_mechanism,
-            include_handle=not internal,
-            handle=token,
-            include_title=not internal or include_title,
-            include_owning_daemon=not internal or include_owning_daemon,
-            include_devin_tool_boundary=not internal or include_devin_tool_boundary,
-            include_devin_acp_host=not internal or include_devin_acp_host,
-            include_current_boundary=not internal or include_current_boundary,
-        )
-        if not internal and target.iterm_session_id and target.pane_title:
+        item = {**target.public(), "handle": token}
+        if target.iterm_session_id and target.pane_title:
             item.update(iterm_session_id=target.iterm_session_id, pane_title=target.pane_title)
-        if internal:
-            item["generation"] = target.generation
-            item["session_key"] = target.session_key
-        if target.provider == "devin" and target.title is None and (not internal or include_title):
-            # Devin has no provider title, so same-cwd Devin rows would look identical. The
-            # session-key digest is a display hint, never a selector; it is emitted inside
-            # the title gate to keep the broker reader shape for title-less listings.
-            item["title"] = _devin_display_title(target.session_key)
-        if target.provider == "external" and not internal:
+        if target.provider == "external":
             item["identity_assurance"] = "owner_enrolled_endpoint"
         items.append(item)
-    total = len(items)
-    title_metadata = peer_title_metadata(items) if not internal else None
-    if wanted is not None:
-        # The full listing is produced first and only then narrowed, so a
-        # query never changes what discovery probed.
-        items = [
-            item
-            for item in items
-            if wanted in item["alias"].casefold() or wanted in item.get("title", "").casefold()
-        ]
+    # The full listing is produced first and only then narrowed, so a query never
+    # changes what discovery probed.
+    listed = [
+        item
+        for item in items
+        if wanted is None
+        or wanted in item["alias"].casefold()
+        or wanted in item.get("title", "").casefold()
+    ]
     result: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
-        "peers": items,
+        "peers": listed,
+        "local_discovery": "complete" if local_complete else "incomplete",
+        "remote_discovery": remote_discovery,
     }
     if query is not None:
-        result["filter"] = {"query": query, "matched": len(items), "of": total}
-        if title_metadata is not None:
-            # Keep search completeness independent of the filtered result: a
-            # missing title can explain a zero match even when that row is hidden.
-            result["title_metadata"] = title_metadata
-    if internal and handle is None and not include_local_discovery and not local_complete:
-        # Old readers validate a closed response and would interpret a valid
-        # partial roster as complete. Refuse rather than hiding a namesake.
-        raise ChatError("local peer discovery is incomplete; use an exact recipient handle")
-    if not internal or include_local_discovery:
-        result["local_discovery"] = "complete" if local_complete else "incomplete"
-    if not internal:
-        result["remote_discovery"] = remote_discovery
-        if unanswered:
-            result["unanswered"] = unanswered
-        if include_external and external_discovery == "unavailable":
-            result["external_discovery"] = external_discovery
+        result["filter"] = {"query": query, "matched": len(listed), "of": len(items)}
+        # A missing title can explain a zero match even when that row is hidden.
+        result["title_metadata"] = peer_title_metadata(items)
+    if unanswered:
+        result["unanswered"] = unanswered
+    if not external_available:
+        result["external_discovery"] = "unavailable"
     return result
+
+
+def _sorted_with_titles(root: Path, targets: list[Target], deadline: float) -> list[Target]:
+    if len({target.session_key for target in targets}) != len(targets):
+        raise ChatError("peer discovery returned duplicate handles")
+    ordered = sorted(targets, key=lambda target: (target.alias.casefold(), target.session_key))
+    return _with_session_titles(root, ordered, deadline)
+
+
+def broker_roster(root: Path, *, handle: str | None, titles: bool) -> dict[str, object]:
+    """This Mac's sessions as another Mac's broker reads them."""
+    deadline = time.monotonic() + LOCAL_DISCOVERY_TIMEOUT_SECONDS
+    targets, complete = _local_endpoint_discovery(root, handle=handle)
+    if titles:
+        targets = _sorted_with_titles(root, targets, deadline)
+    rows: list[dict[str, str]] = []
+    for target in targets:
+        row = target.public()
+        if not titles:
+            row.pop("title", None)
+        rows.append({**row, "generation": target.generation, "session_key": target.session_key})
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "peers": rows,
+        "local_discovery": "complete" if complete else "incomplete",
+    }
 
 
 def sender_readiness(
@@ -7257,7 +6689,6 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
                 "include_delivery_mode": True,
                 "include_direct_delivery_mode": True,
                 "include_delivery_mechanism": True,
-                "include_consumer_kind": True,
             },
         )
     except ChatError:

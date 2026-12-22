@@ -336,7 +336,7 @@ def test_target_handle_selects_one_duplicate_display_alias(tmp_path: Path) -> No
     )
 
     assert first.alias == second.alias
-    assert first.public()["handle"] == first.session_key
+    assert first.session_key != second.session_key
 
 
 def test_transport_envelope_distinguishes_delivery_principal_from_original_source(
@@ -1175,7 +1175,7 @@ def test_peers_reports_remote_discovery_completeness(
         lambda *args, **kwargs: ([local] if not complete else [], True),
     )
     monkeypatch.setattr(
-        runtime, "_remote_discovery", lambda **_: ([remote] if not complete else [], complete)
+        runtime, "_remote_discovery", lambda *_, **__: ([remote] if not complete else [], complete)
     )
     monkeypatch.setattr(
         runtime,
@@ -1188,8 +1188,14 @@ def test_peers_reports_remote_discovery_completeness(
     assert result["remote_discovery"] == expected
     if not complete:
         assert result["peers"] == [
-            remote.public(handle=remote_token("nRemote", remote.session_key, remote.generation)),
-            local.public(handle=local_token(root, local.session_key, local.generation)),
+            {
+                **remote.public(),
+                "handle": remote_token("nRemote", remote.session_key, remote.generation),
+            },
+            {
+                **local.public(),
+                "handle": local_token(root, local.session_key, local.generation),
+            },
         ]
 
 
@@ -1365,7 +1371,7 @@ def test_alias_send_rejects_incomplete_global_discovery(
         remote=False,
     )
     monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([local], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], False))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], False))
 
     with pytest.raises(ChatError, match="discovery is incomplete"):
         send(tmp_path / "state", source, target.alias, "hello")
@@ -1390,7 +1396,7 @@ def test_duplicate_codex_aliases_are_ambiguous_after_complete_discovery(
         for _ in range(2)
     ]
     monkeypatch.setattr(runtime, "_local_discovery", lambda _: (aliases, True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
 
     with pytest.raises(ChatError, match="ambiguous"):
         send(tmp_path / "state", source, aliases[0].alias, "hello")
@@ -2734,17 +2740,6 @@ def test_local_discovery_returns_completed_targets_before_deadline(
     assert all(future.cancelled() for future in workers[0].futures[1:])
 
 
-def test_courier_health_emits_exact_ready_contract(tmp_path: Path) -> None:
-    item = route(tmp_path, pid=os.getpid())
-
-    assert courier_health(item) == {
-        "schema_version": 1,
-        "status": "READY",
-        "generation": item.generation,
-        "alias": item.alias,
-    }
-
-
 @pytest.mark.parametrize(
     ("provider", "queued", "helper_backed", "mode", "mechanism"),
     [
@@ -2784,31 +2779,14 @@ def test_courier_health_reports_the_exact_mechanism_behind_each_mode(
         else None
     )
 
-    health = courier_health(
-        item,
-        courier,
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        native_helper=helper_backed,
+    monkeypatch.setattr(
+        "cross_agent_chat.runtime.NativeHelperStore.helper_for_original",
+        lambda *_: item if helper_backed else None,
     )
+    health = courier_health(tmp_path / "state", item, courier)
 
     assert health["delivery_mode"] == mode
     assert health["delivery_mechanism"] == mechanism
-
-
-def test_courier_health_without_the_mechanism_flag_keeps_the_legacy_shape(
-    tmp_path: Path,
-) -> None:
-    item = route(tmp_path, pid=os.getpid())
-    courier = CodexCourier(alias=item.alias, generation=item.generation)
-
-    assert courier_health(item, courier, include_delivery_mode=True) == {
-        "schema_version": 1,
-        "status": "READY",
-        "generation": item.generation,
-        "alias": item.alias,
-        "delivery_mode": "codex_stop_bound",
-    }
 
 
 def test_local_target_keeps_the_observed_delivery_mechanism(
@@ -2830,20 +2808,12 @@ def test_local_target_keeps_the_observed_delivery_mechanism(
     assert target is not None
     assert target.delivery_mode == "codex_experimental_queue"
     assert target.delivery_mechanism == "native_helper"
-    assert "delivery_mechanism" not in target.public(include_delivery_mode=True)
-    assert (
-        target.public(include_delivery_mode=True, include_delivery_mechanism=True)[
-            "delivery_mechanism"
-        ]
-        == "native_helper"
-    )
+    assert target.public()["delivery_mechanism"] == "native_helper"
 
 
-def test_local_target_lists_an_old_courier_without_mechanism(
+def test_local_target_reads_an_unrecognized_delivery_mechanism_as_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A courier that ignores the new request flag still lists with its delivery mode."""
-
     item = route(tmp_path, pid=os.getpid())
     health = {
         "schema_version": 1,
@@ -2851,38 +2821,13 @@ def test_local_target_lists_an_old_courier_without_mechanism(
         "generation": item.generation,
         "alias": item.alias,
         "delivery_mode": "codex_experimental_queue",
+        "delivery_mechanism": "from_a_newer_release",
     }
     monkeypatch.setattr("cross_agent_chat.runtime.request_socket", lambda *_args, **_kwargs: health)
 
     target = _local_target(tmp_path / "state", item)
 
-    assert target is not None
-    assert target.delivery_mode == "codex_experimental_queue"
-    assert target.delivery_mechanism is None
-    assert (
-        target.public(include_delivery_mode=True, include_delivery_mechanism=True)[
-            "delivery_mechanism"
-        ]
-        == "unknown"
-    )
-
-
-@pytest.mark.parametrize("mechanism", ["unknown", "experimental_queue"])
-def test_local_target_drops_an_unrecognized_delivery_mechanism(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mechanism: str
-) -> None:
-    item = route(tmp_path, pid=os.getpid())
-    health = {
-        "schema_version": 1,
-        "status": "READY",
-        "generation": item.generation,
-        "alias": item.alias,
-        "delivery_mode": "codex_experimental_queue",
-        "delivery_mechanism": mechanism,
-    }
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", lambda *_args, **_kwargs: health)
-
-    assert _local_target(tmp_path / "state", item) is None
+    assert target is not None and target.delivery_mechanism is None
 
 
 def test_claude_courier_health_reports_current_alias(
@@ -2897,11 +2842,13 @@ def test_claude_courier_health_reports_current_alias(
     }
     monkeypatch.setattr("cross_agent_chat.runtime.exact_agent", lambda *_: agent)
 
-    assert courier_health(item) == {
+    assert courier_health(tmp_path / "state", item, None) == {
         "schema_version": 1,
         "status": "READY",
         "generation": item.generation,
         "alias": f"claude@{item.device}:{item.project}:Gate Health",
+        "delivery_mode": "claude_native_cross_session",
+        "delivery_mechanism": "claude_native",
     }
 
 
@@ -2914,32 +2861,10 @@ def test_claude_courier_health_reports_unavailable(
         lambda *_: (_ for _ in ()).throw(ChatError("gone")),
     )
 
-    assert courier_health(item) == {
+    assert courier_health(tmp_path / "state", item, None) == {
         "schema_version": 1,
         "status": "UNAVAILABLE",
         "generation": item.generation,
-    }
-
-
-def test_claude_courier_health_keeps_a_deliverability_uncertain_row_ready(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # `claude agents --json` exposes no capability field, so a listed row with unproven
-    # SendMessage reachability stays READY; only the send itself can tell.
-    item = route(tmp_path, provider="claude", pid=os.getpid())
-    agent = {
-        "session_id": item.session_id,
-        "name": "Gate Health",
-        "kind": "interactive",
-        "cwd": item.cwd,
-    }
-    monkeypatch.setattr("cross_agent_chat.runtime.exact_agent", lambda *_: agent)
-
-    assert courier_health(item) == {
-        "schema_version": 1,
-        "status": "READY",
-        "generation": item.generation,
-        "alias": f"claude@{item.device}:{item.project}:Gate Health",
     }
 
 
@@ -3041,7 +2966,7 @@ def test_local_pre_effect_response_closes_intent_and_allows_fresh_send(
         pid=target.pid,
     )
     monkeypatch.setattr("cross_agent_chat.runtime._local_discovery", lambda _: ([resolved], True))
-    monkeypatch.setattr("cross_agent_chat.runtime._remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr("cross_agent_chat.runtime._remote_discovery", lambda *_a, **_k: ([], True))
 
     def reject(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
         return {

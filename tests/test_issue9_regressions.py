@@ -13,7 +13,7 @@ import pytest
 
 import cross_agent_chat.install as install_module
 from cross_agent_chat import runtime
-from cross_agent_chat.core import ChatError, Route
+from cross_agent_chat.core import ChatError, IntentStore, Route
 from cross_agent_chat.install import Installer, SettingsError
 from cross_agent_chat.recipient import local_token, remote_token
 from cross_agent_chat.tailnet import TailnetIdentity
@@ -55,7 +55,7 @@ def test_non_exact_recipient_refuses_before_any_send(
         pid=os.getpid(),
     )
     monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([local], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([remote], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([remote], True))
     monkeypatch.setattr(
         runtime,
         "_send_local_target",
@@ -111,7 +111,7 @@ def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
     )
     root = tmp_path / "state"
     monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([plain, twin], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
     chosen: list[runtime.Target] = []
 
     def deliver(
@@ -258,7 +258,7 @@ def test_exact_local_token_does_not_wait_for_remote_discovery(
     monkeypatch.setattr(
         runtime,
         "_remote_discovery",
-        lambda **_: pytest.fail("exact local delivery queried remote peers"),
+        lambda *_a, **_: pytest.fail("exact local delivery queried remote peers"),
     )
     monkeypatch.setattr(runtime, "_send_local_target", lambda *args, **kwargs: expected)
 
@@ -286,11 +286,11 @@ def test_recipient_refuses_incomplete_remote_discovery_before_intent(
         pid=os.getpid(),
     )
     monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([target], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], False))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], False))
 
     with pytest.raises(ChatError, match="discovery is incomplete"):
         runtime.send(tmp_path / "state", source, "claude parser", "synthetic probe")
-    assert not (tmp_path / "state").exists()
+    assert IntentStore(tmp_path / "state").intents() == []
 
 
 def test_remote_token_send_probes_only_the_pinned_node(
@@ -318,7 +318,7 @@ def test_remote_token_send_probes_only_the_pinned_node(
     monkeypatch.setattr(
         runtime,
         "_remote_discovery",
-        lambda **_: pytest.fail("a token send must never fan out to unrelated nodes"),
+        lambda *_a, **_: pytest.fail("a token send must never fan out to unrelated nodes"),
     )
     monkeypatch.setattr(
         runtime,
@@ -375,7 +375,7 @@ def test_exact_alias_local_target_sends_after_complete_global_resolution(
     )
     expected = {"status": "TRANSPORT_ACCEPTED", "to": target.alias}
     monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([target], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
     monkeypatch.setattr(runtime, "_send_local_target", lambda *args, **kwargs: expected)
 
     assert runtime.send(tmp_path / "state", source, target.alias, "synthetic probe") == expected
@@ -512,73 +512,6 @@ def test_optional_delivery_mode_preserves_legacy_local_health_shape(
 
     assert observed is not None
     assert observed.delivery_mode == "codex_experimental_queue"
-
-
-def test_optional_delivery_mode_preserves_legacy_remote_peer_shape() -> None:
-    peer = {
-        "alias": "claude@m2:parser:beta",
-        "provider": "claude",
-        "device": "m2",
-        "project": "parser",
-        "status": "available",
-        "generation": str(uuid4()),
-        "session_key": "a" * 64,
-    }
-    legacy = runtime._targets_from_tailnet("100.64.0.10", {"schema_version": 1, "peers": [peer]})
-    observed = runtime._targets_from_tailnet(
-        "100.64.0.10",
-        {"schema_version": 1, "peers": [{**peer, "delivery_mode": "claude_native_cross_session"}]},
-        include_delivery_mode=True,
-    )
-
-    assert legacy[0].delivery_mode is None
-    assert observed[0].delivery_mode == "claude_native_cross_session"
-
-    unknown = runtime._targets_from_tailnet(
-        "100.64.0.10",
-        {"schema_version": 1, "peers": [{**peer, "delivery_mode": "unknown"}]},
-        include_delivery_mode=True,
-    )
-    assert unknown[0].delivery_mode is None
-
-
-def test_delivery_mechanism_is_rejected_on_the_remote_peer_wire() -> None:
-    """The local-only key must never appear in a Tailnet peer answer."""
-
-    peer = {
-        "alias": "codex@m2:parser:beta",
-        "provider": "codex",
-        "device": "m2",
-        "project": "parser",
-        "status": "available",
-        "generation": str(uuid4()),
-        "session_key": "a" * 64,
-    }
-
-    with pytest.raises(ChatError, match="invalid discovery"):
-        runtime._targets_from_tailnet(
-            "100.64.0.10",
-            {
-                "schema_version": 1,
-                "peers": [
-                    {
-                        **peer,
-                        "delivery_mode": "codex_experimental_queue",
-                        "delivery_mechanism": "native_helper",
-                    }
-                ],
-            },
-            include_delivery_mode=True,
-        )
-
-    assert (
-        runtime._targets_from_tailnet(
-            "100.64.0.10",
-            {"schema_version": 1, "peers": [{**peer, "delivery_mode": "codex_experimental_queue"}]},
-            include_delivery_mode=True,
-        )[0].delivery_mechanism
-        is None
-    )
 
 
 def test_last_codex_config_owner_restores_prior_hooks_feature(

@@ -10,9 +10,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from dataclasses import replace
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import NoReturn
 from unittest import mock
 from uuid import uuid4
 
@@ -37,11 +36,9 @@ from cross_agent_chat.runtime import (
     AUTHORIZE_TIMEOUT_SECONDS,
     BROKER_CAPACITY_REFUSAL,
     MAX_FRAME_BYTES,
-    REMOTE_DISCOVERY_TIMEOUT_SECONDS,
     Target,
     authorize_remote,
     receive_remote,
-    remote_targets,
     request_tailnet,
     send,
     wrapped_message,
@@ -191,184 +188,6 @@ def test_tailnet_identity_fails_closed_on_a_shared_address() -> None:
         parse_tailnet_identity(payload)
 
 
-def test_legacy_broker_peer_request_filters_new_devin_routes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    calls: list[bool] = []
-
-    def observed_peers(
-        _root: Path,
-        *,
-        include_remote: bool,
-        internal: bool,
-        include_delivery_mode: bool,
-        include_title: bool,
-        include_devin: bool,
-        handle: str | None,
-    ) -> dict[str, object]:
-        assert include_remote is False
-        assert internal is True
-        assert include_delivery_mode is False
-        assert include_title is False
-        assert handle is None
-        calls.append(include_devin)
-        return {"schema_version": 1, "peers": []}
-
-    monkeypatch.setattr(tailnet_broker_module, "peers", observed_peers)
-
-    result = handle_broker_request(
-        tmp_path,
-        {"schema_version": 1, "operation": "peers"},
-        "100.64.0.2",
-    )
-
-    assert result == {"schema_version": 1, "peers": []}
-    assert calls == [False]
-
-
-def test_legacy_roster_coverage_does_not_probe_an_unrequested_devin_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    routes = [
-        Route.create(
-            provider=provider,
-            session_id=str(uuid4()),
-            device="remote",
-            cwd=str(tmp_path),
-            pid=os.getpid(),
-        )
-        for provider in ("codex", "devin")
-    ]
-    for route in routes:
-        Registry(tmp_path).upsert(route)
-    by_generation = {route.generation: route for route in routes}
-    probes: list[str] = []
-    monkeypatch.setattr(Route, "process_is_live", lambda _route: True)
-
-    def health(_path: Path, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
-        route = by_generation[str(payload["generation"])]
-        probes.append(route.provider)
-        if route.provider == "devin":
-            raise ChatError("fixture unobserved Devin courier")
-        return {
-            "schema_version": 1,
-            "status": "READY",
-            "generation": route.generation,
-            "alias": route.alias,
-        }
-
-    monkeypatch.setattr(runtime, "request_socket", health)
-    legacy = {"schema_version": 1, "operation": "peers"}
-    response = handle_broker_request(tmp_path, legacy, "100.64.0.10")
-    assert set(response) == {"schema_version", "peers"}
-    targets = runtime._targets_from_tailnet("100.64.0.2", response)
-    assert [target.provider for target in targets] == ["codex"]
-    assert probes == ["codex"]
-    requested = handle_broker_request(
-        tmp_path,
-        {**legacy, "include_devin": True, "include_local_discovery": True},
-        "100.64.0.10",
-    )
-    assert requested["local_discovery"] == "incomplete"
-    assert "devin" in probes
-
-
-def test_broker_coverage_includes_only_the_requested_external_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    route = Route.create(
-        provider="codex", session_id=str(uuid4()), device="remote", cwd=str(tmp_path), pid=1
-    )
-    handle = session_key(route.provider, route.session_id)
-    target = Target(
-        alias=route.alias,
-        provider=route.provider,
-        device=route.device,
-        project=route.project,
-        generation=route.generation,
-        session_key=handle,
-        remote=False,
-    )
-    external_calls: list[str | None] = []
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: ([target], True))
-    monkeypatch.setattr(runtime, "_with_session_titles", lambda _root, rows, _deadline: rows)
-
-    def unavailable(_root: Path, *, handle: str | None = None) -> list[Target]:
-        external_calls.append(handle)
-        raise ChatError("fixture external extension unavailable")
-
-    monkeypatch.setattr(runtime, "external_targets", unavailable)
-    legacy = {"schema_version": 1, "operation": "peers"}
-    response = handle_broker_request(tmp_path, legacy, "100.64.0.10")
-    assert set(response) == {"schema_version", "peers"}
-    assert len(runtime._targets_from_tailnet("100.64.0.2", response)) == 1
-    complete = handle_broker_request(
-        tmp_path, {**legacy, "include_local_discovery": True}, "100.64.0.10"
-    )
-    assert complete["local_discovery"] == "complete"
-    assert external_calls == []
-
-    partial = handle_broker_request(
-        tmp_path,
-        {**legacy, "include_local_discovery": True, "include_external": True},
-        "100.64.0.10",
-    )
-    assert partial["local_discovery"] == "incomplete"
-    targets = runtime._targets_from_tailnet(
-        "100.64.0.2", partial, include_local_discovery=True, include_external=True
-    )
-    assert len(targets) == 1
-    with pytest.raises(ChatError, match="local peer discovery is incomplete"):
-        handle_broker_request(tmp_path, {**legacy, "include_external": True}, "100.64.0.10")
-    # Scope-filtered exact identity remains usable without certifying names
-    # across the unavailable optional extension.
-    scoped = handle_broker_request(
-        tmp_path, {**legacy, "handle": handle, "include_external": True}, "100.64.0.10"
-    )
-    assert set(scoped) == {"schema_version", "peers"}
-    assert runtime._targets_from_tailnet("100.64.0.2", scoped)[0].session_key == handle
-    assert external_calls == [None, None, handle]
-
-
-def test_node_coverage_field_is_closed_and_negotiated() -> None:
-    raw = {"schema_version": 1, "peers": [], "local_discovery": "incomplete"}
-    with pytest.raises(ChatError, match="invalid discovery"):
-        runtime._targets_from_tailnet("100.64.0.2", raw)
-    assert runtime._targets_from_tailnet("100.64.0.2", raw, include_local_discovery=True) == []
-    for invalid in (True, False, "unknown", None):
-        with pytest.raises(ChatError, match="invalid discovery"):
-            runtime._targets_from_tailnet(
-                "100.64.0.2", {**raw, "local_discovery": invalid}, include_local_discovery=True
-            )
-
-
-@pytest.mark.parametrize("base_coverage", ["complete", "incomplete"])
-@pytest.mark.parametrize("rich_coverage", ["complete", "incomplete"])
-def test_optional_title_work_cannot_upgrade_or_discard_node_coverage(
-    monkeypatch: pytest.MonkeyPatch,
-    base_coverage: Literal["complete", "incomplete"],
-    rich_coverage: Literal["complete", "incomplete"],
-) -> None:
-    row = _remote_peer()
-    calls: list[dict[str, object]] = []
-
-    def wire(_address: str, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
-        calls.append(payload)
-        assert payload["include_local_discovery"] is True
-        rich = payload.get("include_title") is True
-        return {
-            "schema_version": 1,
-            "peers": [{**row, "title": "Fixture title"} if rich else row],
-            "local_discovery": rich_coverage if rich else base_coverage,
-        }
-
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
-    targets, complete = runtime._remote_node_targets("100.64.0.2", include_title=True)
-    assert complete is (base_coverage == rich_coverage == "complete")
-    assert len(targets) == 1 and targets[0].title == "Fixture title"
-    assert len(calls) == 2
-
-
 def _complete_roster(
     payload: dict[str, object], rows: Sequence[Mapping[str, object]]
 ) -> dict[str, object]:
@@ -392,136 +211,6 @@ def _healthy_source_courier(source: Route) -> Callable[..., dict[str, object]]:
         }
 
     return health
-
-
-def test_new_devin_discovery_falls_back_to_legacy_broker_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_id = str(uuid4())
-    peer = {
-        "alias": "codex@remote:api:123456789abc",
-        "provider": "codex",
-        "device": "remote",
-        "project": "api",
-        "status": "available",
-        "generation": str(uuid4()),
-        "session_key": session_key("codex", session_id),
-    }
-    calls: list[dict[str, object]] = []
-
-    def old_broker(
-        _address: str, payload: dict[str, object], *, timeout: float
-    ) -> dict[str, object]:
-        del timeout
-        calls.append(payload)
-        if "include_devin" in payload:
-            raise ChatError("legacy broker rejected unknown field")
-        return {"schema_version": 1, "peers": [peer]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", old_broker)
-
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.2",
-        deadline=time.monotonic() + 2,
-        include_devin=True,
-    )
-
-    assert complete is False
-    assert [target.provider for target in targets] == ["codex"]
-    common = {"schema_version": 1, "operation": "peers", "include_devin": True}
-    assert calls == [
-        {**common, "include_local_discovery": True, "include_agy": True},
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_devin": True,
-            "include_local_discovery": True,
-        },
-        {"schema_version": 1, "operation": "peers", "include_devin": True},
-        {"schema_version": 1, "operation": "peers"},
-    ]
-
-
-def test_negotiated_devin_roster_preserves_delivery_mode_and_title(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_id = str(uuid4())
-    peer = {
-        "alias": "devin@remote:api",
-        "provider": "devin",
-        "device": "remote",
-        "project": "api",
-        "status": "available",
-        "generation": str(uuid4()),
-        "session_key": session_key("devin", session_id),
-        "delivery_mode": "devin_stop_or_prompt_bound",
-        "title": "Devin canary",
-    }
-    codex_peer = {
-        "alias": "codex@remote:api:123456789abc",
-        "provider": "codex",
-        "device": "remote",
-        "project": "api",
-        "status": "available",
-        "generation": str(uuid4()),
-        "session_key": session_key("codex", str(uuid4())),
-        "delivery_mode": "codex_stop_bound",
-        "title": "Codex peer",
-    }
-    calls: list[dict[str, object]] = []
-
-    def new_broker(
-        _address: str, payload: dict[str, object], *, timeout: float
-    ) -> dict[str, object]:
-        del timeout
-        calls.append(payload)
-        items = (
-            [peer, codex_peer]
-            if "include_title" in payload
-            else [
-                {key: value for key, value in peer.items() if key != "title"},
-                {key: value for key, value in codex_peer.items() if key != "title"},
-            ]
-        )
-        return _complete_roster(payload, items)
-
-    monkeypatch.setattr(runtime, "request_tailnet", new_broker)
-
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.2",
-        deadline=time.monotonic() + 2,
-        include_devin=True,
-        include_delivery_mode=True,
-        include_title=True,
-    )
-
-    assert complete is True
-    assert {target.provider for target in targets} == {"devin", "codex"}
-    devin = next(target for target in targets if target.provider == "devin")
-    codex = next(target for target in targets if target.provider == "codex")
-    assert devin.delivery_mode == "devin_stop_or_prompt_bound"
-    assert devin.title == "Devin canary"
-    assert codex.delivery_mode == "codex_stop_bound"
-    assert codex.title == "Codex peer"
-    assert calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-            "include_devin": True,
-            "include_agy": True,
-        },
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-            "include_title": True,
-            "include_devin": True,
-            "include_agy": True,
-        },
-    ]
 
 
 def _remote_peer(*, provider: str = "codex", title: str | None = None) -> dict[str, object]:
@@ -548,536 +237,14 @@ class _FakeClock:
         return self.now
 
 
-def test_remote_node_targets_base_then_rich_success_preserves_identity_and_title(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    base["delivery_mode"] = "codex_stop_bound"
-    rich = {**base, "title": "Remote Canary"}
-    clock = _FakeClock()
-    calls: list[tuple[dict[str, object], float]] = []
-
-    def request(_address: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        calls.append((payload, timeout))
-        return _complete_roster(payload, [base if len(calls) == 1 else rich])
-
-    monkeypatch.setattr(time, "monotonic", clock.monotonic)
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=22.0, include_delivery_mode=True, include_title=True
-    )
-
-    assert complete is True
-    assert [payload for payload, _ in calls] == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-        },
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-            "include_title": True,
-        },
-    ]
-    assert calls[1][1] == pytest.approx(21.0)
-    assert targets[0].alias == base["alias"]
-    assert targets[0].generation == base["generation"]
-    assert targets[0].session_key == base["session_key"]
-    assert targets[0].delivery_mode == "codex_stop_bound"
-    assert targets[0].title == "Remote Canary"
-
-
-def test_remote_node_targets_slow_rich_timeout_retains_valid_base(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    base["delivery_mode"] = "codex_stop_bound"
-    clock = _FakeClock()
-    calls: list[float] = []
-
-    def request(_address: str, _payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        calls.append(timeout)
-        if len(calls) == 1:
-            return _complete_roster(_payload, [base])
-        clock.now += timeout
-        raise ChatError("rich request timed out")
-
-    monkeypatch.setattr(time, "monotonic", clock.monotonic)
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=22.0, include_delivery_mode=True, include_title=True
-    )
-
-    assert complete is True
-    assert targets[0].alias == base["alias"]
-    assert targets[0].title is None
-    assert targets[0].delivery_mode == "codex_stop_bound"
-    assert calls[1] <= 21.0 + 1e-9
-    assert clock.now <= 22.0
-
-
-def test_remote_node_targets_mode_base_prompt_failure_falls_back_to_legacy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        calls.append(payload)
-        if "include_delivery_mode" in payload:
-            raise ChatError("old server")
-        return {"schema_version": 1, "peers": [base]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_delivery_mode=True
-    )
-
-    assert complete is False
-    assert targets[0].alias == base["alias"]
-    assert calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_delivery_mode": True,
-            "include_local_discovery": True,
-        },
-        {"schema_version": 1, "operation": "peers", "include_delivery_mode": True},
-        {"schema_version": 1, "operation": "peers"},
-    ]
-
-
-def test_remote_node_targets_title_only_uses_rich_wire_but_hides_mode_publicly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    rich = {**base, "delivery_mode": "codex_stop_bound", "title": "Title only"}
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        calls.append(payload)
-        return _complete_roster(payload, [base if len(calls) == 1 else rich])
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_title=True
-    )
-
-    assert complete is True
-    assert calls == [
-        {"schema_version": 1, "operation": "peers", "include_local_discovery": True},
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-            "include_title": True,
-        },
-    ]
-    assert targets[0].title == "Title only"
-    assert targets[0].delivery_mode is None
-
-
-def test_remote_node_targets_without_title_uses_one_base_query(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        calls.append(payload)
-        return _complete_roster(payload, [base])
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_delivery_mode=True
-    )
-
-    assert complete is True
-    assert len(targets) == 1
-    assert calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-        }
-    ]
-
-
-def test_remote_node_targets_little_remaining_budget_skips_optional_rich_query(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    clock = _FakeClock(21.5)
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        calls.append(payload)
-        return _complete_roster(payload, [base])
-
-    monkeypatch.setattr(time, "monotonic", clock.monotonic)
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=22.0, include_title=True
-    )
-
-    assert complete is True
-    assert len(targets) == 1
-    assert calls == [{"schema_version": 1, "operation": "peers", "include_local_discovery": True}]
-
-
-def test_remote_node_targets_no_base_response_is_incomplete(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        calls.append(payload)
-        raise ChatError("no response")
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_delivery_mode=True
-    )
-
-    assert targets == []
-    assert complete is False
-    assert calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_delivery_mode": True,
-            "include_local_discovery": True,
-        },
-        {"schema_version": 1, "operation": "peers", "include_delivery_mode": True},
-        {"schema_version": 1, "operation": "peers"},
-    ]
-
-
-@pytest.mark.parametrize(
-    "field",
-    ["alias", "generation", "session_key", "provider", "device", "project", "delivery_mode"],
-)
-def test_remote_node_targets_rich_identity_drift_retains_base(
-    monkeypatch: pytest.MonkeyPatch, field: str
-) -> None:
-    base = _remote_peer()
-    base["delivery_mode"] = "codex_stop_bound"
-    rich = {**base, "title": "Drifted"}
-    if field == "alias":
-        rich["alias"] = "codex@remote:other:123456789abc"
-    elif field == "generation":
-        rich["generation"] = str(uuid4())
-    elif field == "session_key":
-        rich["session_key"] = "b" * 64
-    elif field == "provider":
-        rich["provider"] = "claude"
-    elif field == "device":
-        rich["device"] = "other"
-    elif field == "project":
-        rich["project"] = "other"
-    else:
-        rich["delivery_mode"] = "codex_experimental_queue"
-    calls = 0
-
-    def request(_address: str, _payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        return _complete_roster(_payload, [base if calls == 1 else rich])
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1",
-        deadline=time.monotonic() + 22.0,
-        include_delivery_mode=True,
-        include_title=True,
-    )
-
-    assert complete is False  # Conflicting snapshots cannot establish name uniqueness.
-    assert targets[0].alias == base["alias"]
-    assert targets[0].generation == base["generation"]
-    assert targets[0].delivery_mode == "codex_stop_bound"
-    assert targets[0].title is None
-
-
-def test_remote_node_targets_rich_address_drift_retains_base(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    rich = {**base, "title": "Drifted"}
-    calls = 0
-    original = runtime._targets_from_tailnet
-
-    def parse(
-        address: str,
-        raw: object,
-        *,
-        include_delivery_mode: bool = False,
-        include_title: bool = False,
-        include_devin: bool = False,
-        include_agy: bool = False,
-        include_local_discovery: bool = False,
-        node_id: str | None = None,
-    ) -> list[Target]:
-        nonlocal calls
-        calls += 1
-        targets = original(
-            address,
-            raw,
-            include_delivery_mode=include_delivery_mode,
-            include_title=include_title,
-            include_devin=include_devin,
-            include_agy=include_agy,
-            include_local_discovery=include_local_discovery,
-            node_id=node_id,
-        )
-        if calls == 2:
-            targets[0] = replace(targets[0], tailnet_address="100.64.0.2")
-        return targets
-
-    def request(_address: str, _payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        return _complete_roster(_payload, [base if calls == 0 else rich])
-
-    monkeypatch.setattr(runtime, "_targets_from_tailnet", parse)
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_title=True
-    )
-
-    assert complete is False  # Conflicting snapshots cannot establish name uniqueness.
-    assert targets[0].tailnet_address == "100.64.0.1"
-    assert targets[0].title is None
-
-
-def test_remote_node_targets_malformed_rich_response_retains_base(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    calls = 0
-
-    def request(_address: str, _payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        return _complete_roster(_payload, [base]) if calls == 1 else {"schema_version": 1}
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_title=True
-    )
-
-    assert complete is True
-    assert targets[0].alias == base["alias"]
-    assert targets[0].title is None
-
-
-@pytest.mark.parametrize("field", ["provider", "delivery_mode"])
-def test_remote_node_targets_malformed_rich_metadata_retains_base(
-    monkeypatch: pytest.MonkeyPatch, field: str
-) -> None:
-    base = _remote_peer()
-    rich = {**base, "title": "Malformed"}
-    rich[field] = []
-    calls = 0
-
-    def request(_address: str, _payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        return _complete_roster(_payload, [base if calls == 1 else rich])
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_title=True
-    )
-
-    assert complete is True
-    assert targets[0].alias == base["alias"]
-    assert targets[0].title is None
-
-
-def test_remote_node_targets_duplicate_rich_response_retains_base(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    rich = {**base, "title": "Duplicate"}
-    calls = 0
-
-    def request(_address: str, _payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        return _complete_roster(_payload, [base] if calls == 1 else [rich, rich])
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_title=True
-    )
-
-    assert complete is False  # Conflicting snapshots cannot establish name uniqueness.
-    assert len(targets) == 1
-    assert targets[0].title is None
-
-
-def test_remote_node_targets_missing_rich_peer_snapshot_retains_base(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base = _remote_peer()
-    calls = 0
-
-    def request(_address: str, _payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        return _complete_roster(_payload, [base] if calls == 1 else [])
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", deadline=time.monotonic() + 22.0, include_title=True
-    )
-
-    assert complete is False  # Conflicting snapshots cannot establish name uniqueness.
-    assert len(targets) == 1
-    assert targets[0].alias == base["alias"]
-    assert targets[0].title is None
-
-
-def test_new_remote_title_negotiation_returns_title(monkeypatch: pytest.MonkeyPatch) -> None:
-    base = _remote_peer()
-    peer = {**base, "title": "Remote Canary"}
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
-        calls.append(payload)
-        return _complete_roster(payload, [base if len(calls) == 1 else peer])
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", include_delivery_mode=True, include_title=True
-    )
-
-    assert complete is True
-    assert targets[0].title == "Remote Canary"
-    assert calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-        },
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-            "include_title": True,
-        },
-    ]
-
-
-def test_new_remote_title_negotiation_retries_legacy_peer(monkeypatch: pytest.MonkeyPatch) -> None:
-    peer = _remote_peer()
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
-        calls.append(payload)
-        if "include_title" in payload or "include_delivery_mode" in payload:
-            raise ChatError("old peer")
-        return {"schema_version": 1, "peers": [peer]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", include_delivery_mode=True, include_title=True
-    )
-
-    assert complete is False
-    assert targets[0].title is None
-    assert calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_delivery_mode": True,
-            "include_local_discovery": True,
-        },
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_delivery_mode": True,
-        },
-        {"schema_version": 1, "operation": "peers"},
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_delivery_mode": True,
-            "include_title": True,
-        },
-    ]
-
-
-def test_new_remote_title_negotiation_preserves_mode_from_an_older_mode_peer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    peer = _remote_peer()
-    peer["delivery_mode"] = "codex_stop_bound"
-    calls: list[dict[str, object]] = []
-
-    def request(_address: str, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
-        calls.append(payload)
-        if "include_title" in payload:
-            raise ChatError("peer does not support titles")
-        return {"schema_version": 1, "peers": [peer]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    targets, complete = runtime._remote_node_targets(
-        "100.64.0.1", include_delivery_mode=True, include_title=True
-    )
-
-    assert complete is False
-    assert targets[0].delivery_mode == "codex_stop_bound"
-    assert targets[0].title is None
-    assert calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-        },
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-            "include_delivery_mode": True,
-            "include_title": True,
-        },
-    ]
-
-
 def test_remote_title_must_be_a_valid_name() -> None:
     payload = {"schema_version": 1, "peers": [_remote_peer(title="bad\nname")]}
 
     with pytest.raises(ChatError, match="remote title"):
-        runtime._targets_from_tailnet("100.64.0.1", payload, include_title=True)
-
-
-def test_remote_title_and_delivery_mode_are_independent_negotiated_fields() -> None:
-    claude = _remote_peer(provider="claude", title="Claude plan")
-    codex = _remote_peer(title="Codex plan")
-    codex["delivery_mode"] = "codex_stop_bound"
-
-    targets = runtime._targets_from_tailnet(
-        "100.64.0.1",
-        {"schema_version": 1, "peers": [claude, codex]},
-        include_delivery_mode=True,
-        include_title=True,
-    )
-
-    assert [(target.provider, target.title, target.delivery_mode) for target in targets] == [
-        ("claude", "Claude plan", None),
-        ("codex", "Codex plan", "codex_stop_bound"),
-    ]
+        runtime._targets_from_tailnet(
+            "100.64.0.1",
+            payload,
+        )
 
 
 def test_tailnet_discovery_rejects_malformed_status() -> None:
@@ -1577,15 +744,6 @@ def test_broker_replaces_listener_when_tailnet_address_changes(
     first_tailnet.close.assert_called_once_with()
     local_listener.close.assert_called_once_with()
     second_tailnet.close.assert_called_once_with()
-
-
-def test_tailnet_broker_rejects_extra_request_fields(tmp_path: Path) -> None:
-    with pytest.raises(ChatError, match="broker request"):
-        handle_broker_request(
-            tmp_path,
-            {"schema_version": 1, "operation": "peers", "extra": True},
-            "100.64.0.10",
-        )
 
 
 def test_tailnet_broker_serves_one_framed_request(tmp_path: Path) -> None:
@@ -2168,49 +1326,6 @@ def test_tailnet_client_keeps_write_side_open_for_serve_proxy() -> None:
     assert not thread.is_alive()
 
 
-def test_remote_targets_are_discovered_without_peer_configuration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def identity() -> TailnetIdentity:
-        return TailnetIdentity(self_node_id="nSelf", peers={"nNodeA": "100.64.0.11"})
-
-    def request(address: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
-        assert address == "100.64.0.11"
-        assert payload == {
-            "schema_version": 1,
-            "operation": "peers",
-            "include_local_discovery": True,
-        }
-        assert 0 < timeout <= REMOTE_DISCOVERY_TIMEOUT_SECONDS
-        return _complete_roster(
-            payload,
-            [
-                {
-                    "alias": "claude@studio:api:api-a1",
-                    "provider": "claude",
-                    "device": "studio",
-                    "project": "api",
-                    "status": "available",
-                    "generation": "7d9ae03f-f86c-4c96-a40d-69f37f0a7189",
-                    "session_key": "a" * 64,
-                }
-            ],
-        )
-
-    monkeypatch.setattr("cross_agent_chat.runtime.tailnet_identity", identity)
-    monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
-        request,
-    )
-
-    targets = remote_targets(tmp_path)
-
-    assert len(targets) == 1
-    assert targets[0].alias == "claude@studio:api:api-a1"
-    assert targets[0].tailnet_address == "100.64.0.11"
-    assert targets[0].tailnet_node_id == "nNodeA"
-
-
 def test_remote_send_uses_tailnet_broker_without_ssh_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2444,7 +1559,7 @@ def test_a_node_that_never_answers_marks_discovery_incomplete(
     monkeypatch.setattr("cross_agent_chat.runtime.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 4.0)
 
     try:
-        targets, complete = runtime._remote_discovery()
+        targets, complete = runtime._remote_discovery(tmp_path)
     finally:
         release.set()
 
@@ -3059,13 +2174,14 @@ def test_remote_node_targets_reports_broker_capacity_precisely(
 
 
 def test_remote_discovery_treats_broker_capacity_as_incomplete_not_fatal(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(runtime, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 1.0)
     monkeypatch.setattr(runtime, "request_tailnet", lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL))
 
     assert runtime._remote_discovery(
-        identity=TailnetIdentity(self_node_id="nSelf", peers={"nA": "100.64.0.10"})
+        tmp_path, identity=TailnetIdentity(self_node_id="nSelf", peers={"nA": "100.64.0.10"})
     ) == ([], False)
 
 
@@ -3825,118 +2941,12 @@ def test_send_to_an_exact_handle_does_not_wait_for_a_full_loaded_roster(
 
     assert result["status"] == "TRANSPORT_ACCEPTED"
     peers_calls = [payload for payload in calls if payload.get("operation") == "peers"]
-    assert peers_calls == [
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "handle": handle,
-            "include_devin": True,
-            "include_agy": True,
-            "include_delivery_mode": True,
-            "include_delivery_mechanism": True,
-            "include_owning_daemon": True,
-            "include_devin_tool_boundary": True,
-            "include_devin_acp_host": True,
-            "include_current_boundary": True,
-        }
-    ]
+    assert peers_calls == [{**runtime.PEERS_REQUEST, "handle": handle}]
     # Counterexample on the same fixture: the un-bound roster query still
     # outlives the requester budget and reports incomplete.
-    discovered, complete = runtime._remote_discovery()
+    discovered, complete = runtime._remote_discovery(tmp_path)
     assert discovered == []
     assert complete is False
-
-
-def test_exact_token_send_falls_back_to_a_full_roster_on_an_old_broker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A broker that rejects the unknown variant costs one extra round-trip."""
-    handle = session_key("codex", str(uuid4()))
-    generation = str(uuid4())
-    peer = {
-        "alias": "codex@remote:api:123456789abc",
-        "provider": "codex",
-        "device": "remote",
-        "project": "api",
-        "status": "available",
-        "generation": generation,
-        "session_key": handle,
-    }
-    calls: list[dict[str, object]] = []
-
-    def old_broker(
-        _address: str,
-        payload: dict[str, object],
-        *,
-        port: int = 47071,
-        timeout: float = 2.0,
-    ) -> dict[str, object]:
-        del port, timeout
-        calls.append(payload)
-        if payload.get("operation") == "receive":
-            envelope = json.loads(str(payload["envelope"]))
-            return {
-                "schema_version": 1,
-                "event_id": envelope["event_id"],
-                "status": "TRANSPORT_ACCEPTED",
-                "to": envelope["target_alias"],
-                "provider": "codex",
-            }
-        if "handle" in payload:
-            raise ChatError("legacy broker rejected unknown field")
-        return {"schema_version": 1, "peers": [peer]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", old_broker)
-    monkeypatch.setattr(
-        runtime,
-        "tailnet_identity",
-        lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOld": "100.64.0.2"}),
-    )
-    source = Route.create(
-        provider="codex",
-        session_id=str(uuid4()),
-        device="imac",
-        cwd=str(tmp_path),
-        pid=os.getpid(),
-    )
-    Registry(tmp_path).upsert(source)
-
-    result = send(tmp_path, source, remote_token("nOld", handle, generation), "hello")
-
-    assert result["status"] == "TRANSPORT_ACCEPTED"
-    negotiated = {
-        "schema_version": 1,
-        "operation": "peers",
-        "include_devin": True,
-        "include_delivery_mode": True,
-        "include_delivery_mechanism": True,
-        "include_owning_daemon": True,
-    }
-    acp = {
-        "include_devin_tool_boundary": True,
-        "include_devin_acp_host": True,
-    }
-    assert calls[:7] == [
-        {
-            **negotiated,
-            "handle": handle,
-            **acp,
-            "include_current_boundary": True,
-            "include_agy": True,
-        },
-        {**negotiated, "handle": handle, **acp, "include_current_boundary": True},
-        {**negotiated, "handle": handle, **acp},
-        {
-            **negotiated,
-            "handle": handle,
-            "include_devin_tool_boundary": True,
-            "include_current_boundary": True,
-        },
-        {**negotiated, "handle": handle, "include_devin_tool_boundary": True},
-        {**negotiated, "handle": handle},
-        {**negotiated, **acp, "include_current_boundary": True},
-    ]
-    assert calls[7].get("operation") == "receive"
 
 
 def test_handle_bound_roster_query_is_empty_for_an_unowned_handle(
@@ -3998,87 +3008,12 @@ def test_handle_bound_roster_query_still_drops_a_route_that_fails_validation(
 
     answer = handle_broker_request(
         tmp_path,
-        {"schema_version": 1, "operation": "peers", "handle": handle},
+        {**runtime.PEERS_REQUEST, "handle": handle},
         "100.64.0.10",
     )
 
-    assert answer == {"schema_version": 1, "peers": []}
+    assert answer == {"schema_version": 1, "peers": [], "local_discovery": "incomplete"}
     assert len(probes) == 1
-
-
-def test_handle_bound_roster_variants_carry_the_same_include_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    observed: list[tuple[bool, bool, bool, str | None]] = []
-
-    def observed_peers(
-        _root: Path,
-        *,
-        include_remote: bool,
-        internal: bool,
-        include_delivery_mode: bool,
-        include_title: bool,
-        include_devin: bool,
-        handle: str | None,
-    ) -> dict[str, object]:
-        assert include_remote is False
-        assert internal is True
-        observed.append((include_delivery_mode, include_title, include_devin, handle))
-        return {"schema_version": 1, "peers": []}
-
-    monkeypatch.setattr(tailnet_broker_module, "peers", observed_peers)
-    handle = "e" * 64
-    for extra in (
-        {"handle": handle},
-        {"handle": handle, "include_devin": True},
-        {"handle": handle, "include_delivery_mode": True},
-        {"handle": handle, "include_delivery_mode": True, "include_devin": True},
-        {"handle": handle, "include_delivery_mode": True, "include_title": True},
-        {
-            "handle": handle,
-            "include_delivery_mode": True,
-            "include_title": True,
-            "include_devin": True,
-        },
-    ):
-        request = {"schema_version": 1, "operation": "peers", **extra}
-        assert handle_broker_request(tmp_path, request, "100.64.0.10") == {
-            "schema_version": 1,
-            "peers": [],
-        }
-
-    assert observed == [
-        (False, False, False, handle),
-        (False, False, True, handle),
-        (True, False, False, handle),
-        (True, False, True, handle),
-        (True, True, False, handle),
-        (True, True, True, handle),
-    ]
-
-
-def test_handle_bound_variant_is_rejected_with_any_extra_or_invalid_field(
-    tmp_path: Path,
-) -> None:
-    """Strictness matches the other variants: exact key set, exact values."""
-    handle = "f" * 64
-    for request in (
-        {"schema_version": 1, "operation": "peers", "handle": handle, "extra": True},
-        {"schema_version": 1, "operation": "peers", "handle": "not-a-handle"},
-        {"schema_version": 1, "operation": "peers", "handle": "F" * 64},
-        {"schema_version": 1, "operation": "peers", "handle": handle[:-1]},
-        {"schema_version": 1, "operation": "peers", "handle": 5},
-        {"schema_version": 1, "operation": "peers", "handle": handle, "include_devin": False},
-        {
-            "schema_version": 1,
-            "operation": "peers",
-            "handle": handle,
-            "include_title": True,
-        },
-        {"schema_version": 2, "operation": "peers", "handle": handle},
-    ):
-        with pytest.raises(ChatError, match="broker request"):
-            handle_broker_request(tmp_path, request, "100.64.0.10")
 
 
 def test_exact_token_send_refuses_when_the_handle_moved_to_another_node(
@@ -4161,7 +3096,6 @@ def test_native_revalidation_refusal_does_not_invent_an_external_broker_cause(
             source,
             remote_token("nOwner", "f" * 64, str(uuid4())),
             "new harmless task",
-            include_external=True,
         )
     message = str(caught.value)
     assert "external-aware" not in message
@@ -4243,11 +3177,11 @@ def test_a_silent_mac_that_ran_cac_before_still_blocks_sending_by_name(
     monkeypatch.setattr(runtime, "_broker_is_reachable", lambda _address: False)
     monkeypatch.setattr(runtime, "_remote_node_targets", refused)
     silent: list[str] = []
-    assert runtime._remote_discovery(root=tmp_path, identity=identity, unanswered=silent)[1]
+    assert runtime._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
     assert silent == []
 
     monkeypatch.setattr(runtime, "_remote_node_targets", lambda *_a, **_k: ([], True))
-    runtime._remote_discovery(root=tmp_path, identity=identity)
+    runtime._remote_discovery(tmp_path, identity=identity)
     monkeypatch.setattr(runtime, "_remote_node_targets", refused)
-    assert not runtime._remote_discovery(root=tmp_path, identity=identity, unanswered=silent)[1]
+    assert not runtime._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
     assert silent == ["studio"]

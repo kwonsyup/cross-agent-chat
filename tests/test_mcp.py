@@ -230,10 +230,7 @@ def test_chat_send_result_says_how_the_answer_returns(
     )
     sent: list[tuple[str, str]] = []
 
-    def fake_send(
-        _root: Path, _source: Route, target: str, message: str, *, include_external: bool = False
-    ) -> dict[str, object]:
-        assert include_external is True
+    def fake_send(_root: Path, _source: Route, target: str, message: str) -> dict[str, object]:
         sent.append((target, message))
         return {"schema_version": 1, "status": "TRANSPORT_ACCEPTED", "event_id": "e"}
 
@@ -534,7 +531,7 @@ def _stub_alias_send(monkeypatch: pytest.MonkeyPatch, targets: list[Target]) -> 
     monkeypatch.setattr(
         "cross_agent_chat.runtime._local_discovery", lambda *_args, **_kwargs: (targets, True)
     )
-    monkeypatch.setattr("cross_agent_chat.runtime._remote_discovery", lambda **_kwargs: ([], True))
+    monkeypatch.setattr("cross_agent_chat.runtime._remote_discovery", lambda *_a, **_k: ([], True))
 
     def fake_local_send(
         _root: Path, _source: Route, target: Target, _message: str, *, deadline: float

@@ -44,7 +44,9 @@ def test_stop_custody_result_does_not_promise_parked_or_active_original_use(
         if payload["operation"] == "health":
             assert not accepted, "optional metadata must not probe after accepted delivery"
             return runtime.courier_health(
-                target, courier, include_delivery_mode=True, include_delivery_mechanism=True
+                tmp_path / "state",
+                target,
+                courier,
             )
         assert "destination_receiving" not in payload
         assert payload["operation"] == "accept"
@@ -75,108 +77,6 @@ def test_stop_custody_result_does_not_promise_parked_or_active_original_use(
     assert len(courier.peek()) == 1
 
 
-def test_remote_sender_receives_negotiated_mechanism_without_extending_custody_frame(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Health -> strict broker roster -> sender result preserves the observed mechanism."""
-    sender_root, broker_root = tmp_path / "sender", tmp_path / "broker"
-    source, target = _route(sender_root, tmp_path), _route(broker_root, tmp_path)
-    courier = CodexCourier(alias=target.alias, generation=target.generation)
-    frames: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        runtime,
-        "request_socket",
-        lambda *_a, **_k: runtime.courier_health(
-            target, courier, include_delivery_mode=True, include_delivery_mechanism=True
-        ),
-    )
-    monkeypatch.setattr(
-        runtime,
-        "tailnet_identity",
-        lambda: TailnetIdentity(self_node_id="nSender", peers={"nTarget": "100.64.0.2"}),
-    )
-
-    def wire(_address: str, payload: dict[str, object], **_: object) -> dict[str, object]:
-        frames.append(payload)
-        if payload["operation"] == "peers":
-            return handle_broker_request(broker_root, payload, "100.64.0.1")
-        assert set(payload) == {"schema_version", "operation", "envelope"}
-        envelope = json.loads(str(payload["envelope"]))
-        return runtime.courier_accept(target, courier, envelope["event_id"], envelope["message"])
-
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
-    result = runtime.send(
-        sender_root,
-        source,
-        remote_token("nTarget", session_key(target.provider, target.session_id), target.generation),
-        "independent remote task",
-    )
-    assert result["status"] == "TRANSPORT_ACCEPTED"
-    receiving = cast(dict[str, object], result["destination_receiving"])
-    assert receiving["mechanism"] == "stop_bound"
-    assert receiving["parked_wake"] is False
-    assert frames[0]["include_delivery_mechanism"] is True
-    # A legacy strict reader sees exactly the old response until it asks for metadata.
-    legacy = handle_broker_request(
-        broker_root, {"schema_version": 1, "operation": "peers"}, "100.64.0.1"
-    )
-    legacy_peers = cast(list[dict[str, object]], legacy["peers"])
-    assert "delivery_mechanism" not in legacy_peers[0]
-
-
-def test_old_remote_broker_keeps_send_usable_and_receiving_unknown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A retained broker rejecting new metadata flags still accepts its old custody frame."""
-    root = tmp_path / "sender"
-    source = _route(root, tmp_path)
-    target = runtime.Target(
-        alias="codex@remote:task:123456789abc",
-        provider="codex",
-        device="remote",
-        project="task",
-        generation=str(uuid4()),
-        session_key="a" * 64,
-        remote=True,
-        tailnet_address="100.64.0.2",
-        tailnet_node_id="nTarget",
-    )
-    monkeypatch.setattr(
-        runtime,
-        "tailnet_identity",
-        lambda: TailnetIdentity(self_node_id="nSender", peers={"nTarget": "100.64.0.2"}),
-    )
-    calls: list[dict[str, object]] = []
-
-    def old(_address: str, payload: dict[str, object], **_: object) -> dict[str, object]:
-        calls.append(payload)
-        if payload["operation"] == "receive":
-            envelope = json.loads(str(payload["envelope"]))
-            return {
-                "schema_version": 1,
-                "event_id": envelope["event_id"],
-                "status": "TRANSPORT_ACCEPTED",
-                "to": target.alias,
-                "provider": "codex",
-            }
-        if set(payload) != {"schema_version", "operation"}:
-            raise ChatError("old broker rejected optional fields")
-        row = target.public(include_handle=False)
-        row.update(generation=target.generation, session_key=target.session_key)
-        return {"schema_version": 1, "peers": [row]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", old)
-    result = runtime.send(
-        root, source, remote_token("nTarget", target.session_key, target.generation), "old task"
-    )
-    assert result["status"] == "TRANSPORT_ACCEPTED"
-    receiving = cast(dict[str, object], result["destination_receiving"])
-    assert receiving["mode"] == "unknown"
-    assert receiving["mechanism"] == "unknown"
-    assert receiving["parked_wake"] == "unknown"
-    assert sum(call["operation"] == "receive" for call in calls) == 1
-
-
 def test_exact_title_selects_one_original_and_duplicate_title_refuses_before_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -203,7 +103,7 @@ def test_exact_title_selects_one_original_and_duplicate_title_refuses_before_eff
     rows = [target(first)]
     monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: (rows, True))
     monkeypatch.setattr(runtime, "_with_session_titles", lambda _root, targets, _deadline: targets)
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
     selected: list[runtime.Target] = []
 
     def capture(
@@ -251,72 +151,6 @@ def test_queue_health_alone_does_not_qualify_parked_wake_or_active_input(
     assert receiving["delivery_observation"] == "not_observed"
 
 
-def test_title_dispatch_refuses_a_hidden_remote_duplicate_when_title_enrichment_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Identity discovery can be complete while another actor's matching title is unavailable."""
-    root = tmp_path / "state"
-    source = _route(root, tmp_path)
-    local = runtime.Target(
-        alias="codex@test:local:123456789abc",
-        provider="codex",
-        device="test",
-        project="local",
-        generation=str(uuid4()),
-        session_key="a" * 64,
-        remote=False,
-        title="Review task",
-    )
-    # Its real provider title is also Review task, but the optional title query
-    # times out. The base identity row remains live and identity-complete.
-    remote = runtime.Target(
-        alias="codex@remote:review:987654321abc",
-        provider="codex",
-        device="remote",
-        project="review",
-        generation=str(uuid4()),
-        session_key="b" * 64,
-        remote=True,
-    )
-    row = remote.public(include_handle=False)
-    row.update(generation=remote.generation, session_key=remote.session_key)
-    probes: list[dict[str, object]] = []
-    effects: list[runtime.Target] = []
-
-    def wire(_address: str, payload: dict[str, object], **_: object) -> dict[str, object]:
-        probes.append(payload)
-        if payload.get("include_title"):
-            raise runtime.UnknownDeliveryError("optional title response timed out")
-        response: dict[str, object] = {"schema_version": 1, "peers": [row]}
-        if payload.get("include_local_discovery") is True:
-            response["local_discovery"] = "complete"
-        return response
-
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
-    monkeypatch.setattr(
-        runtime,
-        "tailnet_identity",
-        lambda: TailnetIdentity(self_node_id="nLocal", peers={"nRemote": "100.64.0.2"}),
-    )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: ([local], True))
-    monkeypatch.setattr(runtime, "_with_session_titles", lambda _r, rows, _d: rows)
-
-    def capture(
-        _r: object, _s: object, target: runtime.Target, _m: object, **_: object
-    ) -> dict[str, object]:
-        effects.append(target)
-        return {}
-
-    monkeypatch.setattr(runtime, "_send_local_target", capture)
-    # This exercises the real optional-negotiation failure, rather than supplying
-    # two already complete duplicate-title rows to the selector.
-    with pytest.raises(ChatError, match="title metadata is incomplete"):
-        runtime.send(root, source, "Review task", "must not pick the visible twin")
-    assert any(probe.get("include_title") for probe in probes)
-    assert effects == []
-
-
 @pytest.mark.parametrize("unknown_is_remote", [False, True])
 def test_title_metadata_failure_preserves_exact_alias_selection(
     tmp_path: Path,
@@ -352,7 +186,9 @@ def test_title_metadata_failure_preserves_exact_alias_selection(
         lambda *_a, **_k: ([selected] + ([] if unknown_is_remote else [unknown]), True),
     )
     monkeypatch.setattr(
-        runtime, "_remote_discovery", lambda **_: ([unknown] if unknown_is_remote else [], True)
+        runtime,
+        "_remote_discovery",
+        lambda *_a, **_: ([unknown] if unknown_is_remote else [], True),
     )
     monkeypatch.setattr(runtime, "_with_session_titles", lambda _r, rows, _d: rows)
 
@@ -567,104 +403,6 @@ def test_devin_hold_disclosed_on_a_legacy_mode_never_promises_active_input() -> 
     assert receiving["current_boundary"] == "next_prompt_unobserved_launch"
 
 
-def test_current_boundary_stays_off_rows_a_reader_did_not_negotiate() -> None:
-    """Old readers get byte-identical shapes; old couriers keep the peer."""
-    held = _target(
-        provider="devin",
-        mode="devin_tool_boundary",
-        mechanism="devin_tool_boundary",
-        boundary="next_prompt_custom_subagent",
-    )
-    old_shape = held.public(
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        include_devin_tool_boundary=True,
-        include_handle=False,
-    )
-    assert "current_boundary" not in old_shape
-    row = held.public(
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        include_devin_tool_boundary=True,
-        include_current_boundary=True,
-        include_handle=False,
-    )
-    assert row["current_boundary"] == "next_prompt_custom_subagent"
-    roster_row = dict(row)
-    roster_row.update(generation=held.generation, session_key=held.session_key)
-    roster = {"schema_version": 1, "peers": [roster_row]}
-
-    def parse(raw: dict[str, object], *, negotiated: bool) -> list[runtime.Target]:
-        return runtime._targets_from_tailnet(
-            "100.64.0.2",
-            raw,
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            include_devin=True,
-            include_devin_tool_boundary=True,
-            include_current_boundary=negotiated,
-        )
-
-    # A reader that never asked must reject the new key outright, not drop the
-    # peer silently or half-apply it.
-    with pytest.raises(ChatError, match="invalid discovery"):
-        parse(roster, negotiated=False)
-    [parsed] = parse(roster, negotiated=True)
-    assert parsed.current_boundary == "next_prompt_custom_subagent"
-    assert runtime.destination_receiving(parsed)["active_turn_input"] is False
-    # An old courier simply omits the key: the peer is retained and the
-    # boundary stays conservatively unobserved, never read as unrestricted.
-    old_row = dict(old_shape)
-    old_row.update(generation=held.generation, session_key=held.session_key)
-    [legacy] = parse({"schema_version": 1, "peers": [old_row]}, negotiated=True)
-    assert legacy.current_boundary is None
-    assert "current_boundary" not in runtime.destination_receiving(legacy)
-    assert runtime.destination_receiving(legacy)["active_turn_input"] is True
-    # The restriction is Devin-only: another provider's row carrying it is
-    # malformed rather than silently kept.
-    foreign = _target(provider="codex", mode="codex_stop_bound", mechanism="stop_bound")
-    foreign_row = foreign.public(
-        include_delivery_mode=True, include_delivery_mechanism=True, include_handle=False
-    )
-    foreign_row.update(
-        generation=foreign.generation,
-        session_key=foreign.session_key,
-        current_boundary="unrestricted",
-    )
-    with pytest.raises(ChatError, match="invalid discovery"):
-        parse({"schema_version": 1, "peers": [foreign_row]}, negotiated=True)
-
-
-def test_devin_health_publishes_current_boundary_only_when_asked(
-    tmp_path: Path,
-) -> None:
-    route = _devin_route(tmp_path)
-    asked = runtime.courier_health(
-        route,
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        include_current_boundary=True,
-        devin_current_boundary="root_tools_only",
-    )
-    assert asked["current_boundary"] == "root_tools_only"
-    unasked = runtime.courier_health(
-        route,
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        devin_current_boundary="root_tools_only",
-    )
-    assert "current_boundary" not in unasked
-    # Never emitted for another provider even when the requester asks.
-    codex = _route(tmp_path / "state", tmp_path)
-    assert "current_boundary" not in runtime.courier_health(
-        codex,
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        include_current_boundary=True,
-        devin_current_boundary="root_tools_only",
-    )
-
-
 def test_local_target_reads_the_custody_store_and_validates_the_shape(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -705,10 +443,7 @@ def test_local_target_reads_the_custody_store_and_validates_the_shape(
     legacy = runtime._local_target(root, route)
     assert legacy is not None
     assert legacy.current_boundary == "next_prompt_unobserved_launch"
-    # An unrecognized restriction is an invalid shape, not a guess.
-    monkeypatch.setattr(runtime, "request_socket", answer(boundary="probably_fine"))
-    assert runtime._local_target(root, route) is None
-    # And it never attaches to a non-Devin route.
+    # It never attaches to a non-Devin route.
     codex_route = _route(root, tmp_path)
     monkeypatch.setattr(
         runtime,
@@ -723,7 +458,8 @@ def test_local_target_reads_the_custody_store_and_validates_the_shape(
             "current_boundary": "unrestricted",
         },
     )
-    assert runtime._local_target(root, codex_route) is None
+    parsed = runtime._local_target(root, codex_route)
+    assert parsed is not None and parsed.current_boundary is None
 
 
 def test_courier_inspect_reports_volatile_custody_without_bodies() -> None:
@@ -828,115 +564,13 @@ def test_owner_event_status_reads_courier_custody_without_touching_state(
     assert "message" not in json.dumps(observation)
 
 
-def test_devin_receiver_affirms_tool_boundaries_only_when_asked_and_observed(
-    tmp_path: Path,
-) -> None:
-    """New receiver: old senders keep the legacy shape; new senders get evidence-based values."""
+def test_devin_claims_the_tool_boundary_only_once_its_hook_ran(tmp_path: Path) -> None:
     route = _devin_route(tmp_path)
-
-    def health(*, asked: bool, observed: bool) -> tuple[object, object]:
-        response = runtime.courier_health(
-            route,
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            include_devin_tool_boundary=asked,
-            devin_tool_boundary_observed=observed,
-        )
-        return response["delivery_mode"], response["delivery_mechanism"]
-
-    legacy = ("devin_stop_or_prompt_bound", "devin_prompt_bound")
-    assert health(asked=False, observed=True) == legacy
-    # Installed but not yet loaded: the session never ran the tool hook.
-    assert health(asked=True, observed=False) == legacy
-    assert health(asked=True, observed=True) == ("devin_tool_boundary", "devin_tool_boundary")
-
-
-def test_devin_tool_boundary_never_reaches_a_reader_that_did_not_negotiate_it() -> None:
-    target = runtime.Target(
-        alias="devin@m4:ws",
-        provider="devin",
-        device="m4",
-        project="ws",
-        generation=str(uuid4()),
-        session_key="b" * 64,
-        remote=False,
-        delivery_mode="devin_tool_boundary",
-        delivery_mechanism="devin_tool_boundary",
-    )
-
-    def roster(affirm: bool) -> dict[str, object]:
-        row = target.public(
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            include_owning_daemon=True,
-            include_devin_tool_boundary=affirm,
-            include_handle=False,
-        )
-        row.update(generation=target.generation, session_key=target.session_key)
-        return {"schema_version": 1, "peers": [row]}
-
-    def parse(raw: dict[str, object], *, negotiated: bool) -> list[runtime.Target]:
-        return runtime._targets_from_tailnet(
-            "100.64.0.2",
-            raw,
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            include_owning_daemon=True,
-            include_devin=True,
-            include_devin_tool_boundary=negotiated,
-        )
-
-    # New broker → old reader: the old reader never asks, so it gets legacy values.
-    [old_view] = parse(roster(False), negotiated=False)
-    assert old_view.delivery_mode == "devin_stop_or_prompt_bound"
-    assert runtime.destination_receiving(old_view)["active_turn_input"] is False
-    with pytest.raises(ChatError, match="invalid discovery"):
-        parse(roster(True), negotiated=False)
-    # New broker → new reader.
-    [new_view] = parse(roster(True), negotiated=True)
-    assert runtime.destination_receiving(new_view)["active_turn_input"] is True
-
-
-@pytest.mark.parametrize(
-    ("broker_knows_flag", "active"),
-    [(False, False), (True, True)],
-)
-def test_new_reader_negotiates_devin_tool_boundaries_and_stays_conservative_with_old_brokers(
-    monkeypatch: pytest.MonkeyPatch, broker_knows_flag: bool, active: bool
-) -> None:
-    """New reader → old (v0.5.2/83f3ce3) broker stays legacy; → new broker affirms."""
-    generation, handle = str(uuid4()), "c" * 64
-    requests: list[dict[str, object]] = []
-
-    def broker(_address: str, payload: dict[str, object], **_: object) -> dict[str, object]:
-        requests.append(payload)
-        if "include_devin_tool_boundary" in payload and not broker_knows_flag:
-            raise ChatError("Tailnet broker request is invalid")
-        affirmed = "include_devin_tool_boundary" in payload
-        row: dict[str, object] = {
-            "alias": "devin@m4:ws",
-            "provider": "devin",
-            "device": "m4",
-            "project": "ws",
-            "status": "available",
-            "generation": generation,
-            "session_key": handle,
-            "delivery_mode": "devin_tool_boundary" if affirmed else "devin_stop_or_prompt_bound",
-            "delivery_mechanism": "devin_tool_boundary" if affirmed else "devin_prompt_bound",
-        }
-        return {"schema_version": 1, "peers": [row]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
-    [target], complete = runtime._remote_node_targets(
-        "100.64.0.2",
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        include_devin=True,
-    )
-
-    assert complete is False  # Legacy coverage cannot establish alias uniqueness.
-    assert "include_devin_tool_boundary" in requests[0]
-    assert runtime.destination_receiving(target)["active_turn_input"] is active
+    before = runtime.courier_health(tmp_path, route, None)
+    assert before["delivery_mechanism"] == "devin_prompt_bound"
+    runtime.devin_tool_boundary_path(tmp_path, route).touch(0o600)
+    after = runtime.courier_health(tmp_path, route, None)
+    assert after["delivery_mechanism"] == "devin_tool_boundary"
 
 
 @pytest.mark.parametrize(
@@ -975,56 +609,6 @@ def test_local_devin_capability_comes_from_the_receivers_own_health_answer(
     assert runtime.destination_receiving(target)["active_turn_input"] is active
 
 
-@pytest.mark.parametrize("broker_knows_flag", [False, True])
-def test_new_reader_negotiates_current_boundary_and_stays_conservative_with_old_brokers(
-    monkeypatch: pytest.MonkeyPatch, broker_knows_flag: bool
-) -> None:
-    """A broker that predates the flag refuses it; the reader retries without
-    it, keeps the peer, and reports the boundary as unobserved -- never
-    unrestricted."""
-    generation, handle = str(uuid4()), "d" * 64
-    requests: list[dict[str, object]] = []
-
-    def broker(_address: str, payload: dict[str, object], **_: object) -> dict[str, object]:
-        requests.append(payload)
-        if "include_current_boundary" in payload and not broker_knows_flag:
-            raise ChatError("Tailnet broker request is invalid")
-        row: dict[str, object] = {
-            "alias": "devin@m4:ws",
-            "provider": "devin",
-            "device": "m4",
-            "project": "ws",
-            "status": "available",
-            "generation": generation,
-            "session_key": handle,
-            "delivery_mode": "devin_tool_boundary",
-            "delivery_mechanism": "devin_tool_boundary",
-        }
-        if "include_current_boundary" in payload:
-            row["current_boundary"] = "next_prompt_custom_subagent"
-        return {"schema_version": 1, "peers": [row]}
-
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
-    [target], complete = runtime._remote_node_targets(
-        "100.64.0.2",
-        include_delivery_mode=True,
-        include_delivery_mechanism=True,
-        include_devin=True,
-        include_current_boundary=True,
-    )
-
-    assert complete is False  # Legacy coverage cannot establish alias uniqueness.
-    assert requests[0]["include_current_boundary"] is True
-    if broker_knows_flag:
-        assert target.current_boundary == "next_prompt_custom_subagent"
-        assert runtime.destination_receiving(target)["active_turn_input"] is False
-    else:
-        assert target.current_boundary is None
-        assert "current_boundary" not in runtime.destination_receiving(target)
-        assert len(requests) == 4
-        assert requests[0].get("include_agy") is True
-
-
 def test_devin_tool_hook_records_that_its_loaded_session_runs_the_hook(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1048,50 +632,6 @@ def test_devin_tool_hook_records_that_its_loaded_session_runs_the_hook(
     runtime.devin_post_tool(route.pid, str(tmp_path))
 
     assert marker.exists() and marker.stat().st_mode & 0o777 == 0o600
-
-
-def test_broker_accepts_the_tool_boundary_flag_only_with_delivery_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from cross_agent_chat import tailnet_broker
-
-    seen: list[dict[str, object]] = []
-
-    def peers(_root: Path, **kwargs: object) -> dict[str, object]:
-        seen.append(kwargs)
-        return {"schema_version": 1, "peers": []}
-
-    monkeypatch.setattr(tailnet_broker, "peers", peers)
-    base = {"schema_version": 1, "operation": "peers", "include_devin_tool_boundary": True}
-
-    tailnet_broker.handle_broker_request(
-        tmp_path, {**base, "include_delivery_mode": True}, "100.64.0.9"
-    )
-    assert seen[-1]["include_devin_tool_boundary"] is True
-    with pytest.raises(ChatError, match="request is invalid"):
-        tailnet_broker.handle_broker_request(tmp_path, base, "100.64.0.9")
-
-
-def test_broker_accepts_the_current_boundary_flag_only_with_delivery_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from cross_agent_chat import tailnet_broker
-
-    seen: list[dict[str, object]] = []
-
-    def peers(_root: Path, **kwargs: object) -> dict[str, object]:
-        seen.append(kwargs)
-        return {"schema_version": 1, "peers": []}
-
-    monkeypatch.setattr(tailnet_broker, "peers", peers)
-    base = {"schema_version": 1, "operation": "peers", "include_current_boundary": True}
-
-    tailnet_broker.handle_broker_request(
-        tmp_path, {**base, "include_delivery_mode": True}, "100.64.0.9"
-    )
-    assert seen[-1]["include_current_boundary"] is True
-    with pytest.raises(ChatError, match="request is invalid"):
-        tailnet_broker.handle_broker_request(tmp_path, base, "100.64.0.9")
 
 
 def test_cli_status_prints_the_observation_and_stays_read_only(
