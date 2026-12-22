@@ -735,6 +735,10 @@ class InstallState:
                 stable = self._validate_stable_entrypoint(stable_entrypoint)
             if stable not in managed:
                 managed.append(stable)
+            # A provider connected now has its own earlier settings to give back one day.
+            added = set(self.providers) - set(self.recorded_providers(metadata))
+            if "claude" in added:
+                previous = self._prior_claude_cross_session_inbound(settings)
             return {
                 "schema_version": 5,
                 "claude_cross_session_inbound": previous,
@@ -746,7 +750,7 @@ class InstallState:
                 "providers": list(self.providers),
                 "codex_hooks_feature": (
                     self._validate_hooks_feature_snapshot(hooks_feature)
-                    if metadata["schema_version"] in {4, 5}
+                    if metadata["schema_version"] in {4, 5} and "codex" not in added
                     else self._prior_codex_hooks_feature()
                 ),
             }
@@ -1363,7 +1367,10 @@ class InstallState:
             self._install_metadata(settings)
             if "grok" in self.providers:
                 _, grok_servers = _toml_servers(_text(self.grok_config), "Grok")
-                if grok_servers.get(SERVER_NAME) != self._grok_server():
+                entry = grok_servers.get(SERVER_NAME)
+                if not isinstance(entry, MutableMapping) or any(
+                    entry.get(key) != value for key, value in self._grok_server().items()
+                ):
                     return False
                 hook_expectations.append(
                     (

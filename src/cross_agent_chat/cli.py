@@ -596,14 +596,14 @@ def mcp(
             "instructions": MCP_INSTRUCTIONS,
         },
         dispatch=dispatch,
-        updater=Updater(_mcp_server_argv(provider, device, state_root_value)),
+        updater=Updater(sys.argv[0], _mcp_server_arguments(provider, device, state_root_value)),
         continue_fd=continue_fd,
     )
 
 
-def _mcp_server_argv(provider: str, device: str, state_root_value: str | None) -> list[str]:
+def _mcp_server_arguments(provider: str, device: str, state_root_value: str | None) -> list[str]:
     root = [] if state_root_value is None else ["--state-root", state_root_value]
-    return [sys.argv[0], "_mcp", "--provider", provider, "--device", device, *root]
+    return ["_mcp", "--provider", provider, "--device", device, *root]
 
 
 def _external_call_tool(

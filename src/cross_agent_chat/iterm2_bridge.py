@@ -28,6 +28,7 @@ from cross_agent_chat.core import (
 
 CUE = "Check cross-agent-chat inbox"
 MARKER = "iterm2-bridge.enabled"
+DEVIN_HINT = "Ask Devin to "
 _SESSION = re.compile(
     r"(?:w\d+t\d+p\d+:)?([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})", re.IGNORECASE
 )
@@ -149,14 +150,16 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
         line = line.replace("\x00", " ")
     if provider == "grok":
         return _empty_boxed_prompt(line, screen, y)
-    glyphs = {"agy": ">", "claude": "❯", "codex": "›", "devin": "❯>"}.get(provider, "")  # noqa: RUF001
+    glyphs = {"agy": ">", "claude": "❯", "codex": "›", "devin": "❭❯>"}.get(provider, "")  # noqa: RUF001
     stripped = line.lstrip(" ")
     if not stripped or stripped[0] not in glyphs:
         return False
     start = len(line) - len(stripped) + 2
     if screen.cursor_coord.x != start:
         return False
-    tail = stripped[1:].strip()
+    tail = stripped[1:].replace("\x00", " ").strip()
+    if provider == "devin" and tail.startswith(DEVIN_HINT):
+        tail = ""  # shown only while the editor is empty, behind a cursor at its start
     if provider == "agy":
         if y == 0 or y + 1 >= screen.number_of_lines:
             return False
@@ -229,6 +232,10 @@ def _foreground_job(route: Route, job: object, tty: object) -> bool:
     with suppress(OSError):
         if os.getpgid(helper_pid) != os.getpgid(pid):
             return False
+        own = process_facts(pid)
+        if own is not None and own.ppid == helper_pid:
+            # Devin's window runs the session's engine as a child of the same program.
+            return _hook_invoker_binary(helper_pid) == _hook_invoker_binary(pid)
         if _hook_invoker_binary(helper_pid) != Path("/usr/bin/caffeinate"):
             return False
         facts = process_facts(helper_pid)

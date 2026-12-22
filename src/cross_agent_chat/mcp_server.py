@@ -232,8 +232,11 @@ def serve(
     # decoded text streams work too.
     source: IO[str] | IO[bytes] = stream.buffer if isinstance(stream, io.TextIOWrapper) else stream
     if continue_fd is not None:
-        source, seen = take_over(continue_fd)
+        source, command, seen = take_over(continue_fd)
         session.resume(seen)
+        if updater is not None:
+            # This process was started by its release path; updates arrive at the command.
+            updater.command = command
     for frame in read_frames(source):
         if isinstance(frame, DroppedFrame):
             emit(_error(None, PARSE_ERROR, frame.message))

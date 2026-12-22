@@ -88,6 +88,40 @@ def test_connecting_turns_the_server_on_and_an_update_leaves_it_off(tmp_path: Pa
     assert '["other", "cross-agent-chat"]' in config.read_text()
 
 
+def test_other_settings_on_the_server_entry_are_kept(tmp_path: Path) -> None:
+    (tmp_path / ".grok").mkdir()
+    config = tmp_path / ".grok/config.toml"
+    config.write_text(
+        '[mcp_servers.cross-agent-chat]\ncommand = "old"\nargs = []\nstartup_timeout_sec = 9\n'
+    )
+    installer = _installer(tmp_path)
+    installer.setup()
+    assert "startup_timeout_sec = 9" in config.read_text() and installer.verify_configuration()
+
+
+def test_a_provider_added_later_gets_its_own_settings_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Installer, "_stop_broker", lambda *_a, **_k: None)
+    (tmp_path / ".grok").mkdir()
+    _installer(tmp_path).setup()
+    (tmp_path / ".claude").mkdir()
+    settings = tmp_path / ".claude/settings.json"
+    settings.write_text('{"crossSessionInbound": "ask"}')
+
+    installer = Installer(
+        home=tmp_path,
+        executable=tmp_path / ".local/bin/cross-agent-chat",
+        device="studio",
+        providers=resolve_providers(home=tmp_path, requested=("claude",)),
+    )
+    installer.setup()
+    installer.setup()
+    assert json.loads(settings.read_text())["crossSessionInbound"] == "accept"
+    installer.uninstall()
+    assert json.loads(settings.read_text()) == {"crossSessionInbound": "ask"}
+
+
 def test_a_broken_grok_config_is_never_overwritten(tmp_path: Path) -> None:
     (tmp_path / ".grok").mkdir()
     config = tmp_path / ".grok/config.toml"
@@ -183,15 +217,10 @@ def test_a_session_receives_each_message_once_and_can_answer(
     assert [route.provider for route in Registry(root).routes()] == ["codex"]
 
 
-def test_a_running_session_is_recognised_after_grok_updates_itself(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    downloads = tmp_path / "downloads"
-    downloads.mkdir()
-    old, new = downloads / "grok-1.0.1-macos", downloads / "grok-1.0.2-macos"
-    for path in (old, new):
-        path.write_text("")
-        path.chmod(0o755)
-    monkeypatch.setattr(grok, "binary", lambda: new.resolve())
-    assert grok.is_grok(old.resolve()) and grok.is_grok(new.resolve())
-    assert not grok.is_grok(Path("/bin/zsh"))
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("grok", True), ("grok-1.0.116-macos-aarch64", True), ("grokking", False), ("zsh", False)],
+)
+def test_any_installed_version_is_recognised(name: str, expected: bool) -> None:
+    """An update adds a file beside the running one, and hooks must still find it."""
+    assert grok.is_grok(Path("/anywhere") / name) is expected

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -35,14 +36,11 @@ def binary() -> Path:
 
 
 def is_grok(executable: Path) -> bool:
-    """Whether this is an installed Grok CLI. Updates add a file beside the running one."""
-    try:
-        installed = binary()
-    except (ChatError, OSError):
-        return False
-    return executable == installed or (
-        executable.parent == installed.parent and executable.name.startswith("grok-")
-    )
+    """Whether this is a Grok CLI: ``grok``, or a versioned file such as ``grok-1.0.116-macos``.
+
+    Updates add a file beside the running one, and a Mac can hold more than one install.
+    """
+    return re.fullmatch(r"grok(-\d.*)?", executable.name) is not None
 
 
 def _route(root: Path, session_id: str, owner: int) -> Route | None:

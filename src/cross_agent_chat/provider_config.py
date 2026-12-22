@@ -687,8 +687,10 @@ def _remove_owned_codex_server(text: str) -> str:
 def _grok_config(text: str, server: dict[str, object] | None) -> str:
     """Grok's config.toml with this server set, or removed when ``server`` is None."""
     document, servers = _toml_servers(text, "Grok")
+    current = servers.get(SERVER_NAME)
     if server is None:
-        servers.pop(SERVER_NAME, None)
+        if _runs_this_server(current):
+            del servers[SERVER_NAME]
         if "mcp_servers" in document and not servers:
             del document["mcp_servers"]
         rest = tomlkit.dumps(document).rstrip("\n")  # drop the blank line that set it apart
@@ -700,7 +702,15 @@ def _grok_config(text: str, server: dict[str, object] | None) -> str:
         disabled.remove(SERVER_NAME)
     if "mcp_servers" not in document:
         document["mcp_servers"] = tomlkit.table(is_super_table=True)
-    entry = tomlkit.table()
-    entry.update(server)
-    cast(MutableMapping[str, Any], document["mcp_servers"])[SERVER_NAME] = entry
+    if isinstance(current, MutableMapping):
+        current.update(server)  # other settings on the entry are the user's
+    else:
+        entry = tomlkit.table()
+        entry.update(server)
+        cast(MutableMapping[str, Any], document["mcp_servers"])[SERVER_NAME] = entry
     return tomlkit.dumps(document)
+
+
+def _runs_this_server(entry: object) -> bool:
+    command = entry.get("command") if isinstance(entry, MutableMapping) else None
+    return isinstance(command, str) and Path(command).name == SERVER_NAME
