@@ -15,20 +15,18 @@ SOURCE = Path(__file__).parents[1] / "src"
 
 
 OLD, NEW, NEWER = "old", "new", "newer"
+RELEASES = "cross-agent-chat-runtime/releases"
+SERVER = "from cross_agent_chat.cli import main\nraise SystemExit(main())"
 
 
-def _release(folder: Path, name: str, *, works: bool = True, ours: bool = True) -> Path:
+def _release(folder: Path, name: str, *, body: str = SERVER, ours: bool = True) -> Path:
     """One installed version. It notes each start, so a test can see who is serving."""
-    script = folder / ("releases" if ours else "elsewhere/x") / name / "bin/cross-agent-chat"
+    script = folder / (RELEASES if ours else "elsewhere/releases") / name / "bin/cross-agent-chat"
     script.parent.mkdir(parents=True)
     script.write_text(
         f"#!{sys.executable}\nimport os, sys\nsys.path.insert(0, {str(SOURCE)!r})\n"
         f"open({str(folder / 'starts')!r}, 'a').write('{name} ' + str(os.getpid()) + chr(10))\n"
-        + (
-            "from cross_agent_chat.cli import main\nraise SystemExit(main())\n"
-            if works
-            else "raise SystemExit(1)\n"
-        )
+        + body
     )
     script.chmod(0o755)
     return script
@@ -114,7 +112,10 @@ def test_an_open_session_moves_through_several_updates(client: _Client) -> None:
         _point(client.command, _release(client.folder, name))
         client.bunched_requests(first)
         assert client.serving() == name
-    _point(client.command, client.folder / "releases" / NEW / "bin/cross-agent-chat")
+    _point(
+        client.command,
+        client.folder / RELEASES / NEW / "bin/cross-agent-chat",
+    )
     client.bunched_requests(30)  # a rolled-back update
     assert client.serving() == NEW
     # Ids from before the updates are still refused, so nothing runs twice.
@@ -122,8 +123,9 @@ def test_an_open_session_moves_through_several_updates(client: _Client) -> None:
     assert "already used" in json.dumps(client.answer())
 
 
-def test_a_version_that_cannot_start_is_left_alone(client: _Client) -> None:
-    _point(client.command, _release(client.folder, NEW, works=False))
+@pytest.mark.parametrize("broken", ["raise SystemExit(1)", "print('null')"])
+def test_a_version_that_cannot_start_is_left_alone(client: _Client, broken: str) -> None:
+    _point(client.command, _release(client.folder, NEW, body=broken))
     client.bunched_requests(10)
     client.bunched_requests(20)
     assert client.serving() == OLD

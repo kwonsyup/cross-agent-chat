@@ -37,10 +37,10 @@ class Updater:
         return None
 
     def _is_ours(self, release: Path) -> bool:
-        """A sibling of the running release (<releases>/<id>/bin/<command>), and nothing else."""
+        """A sibling of the running release: <runtime>/releases/<id>/bin/<command>."""
         return (
             self.running is not None
-            and len(release.parents) > 2
+            and release.parts[-5:-3] == (f"{release.name}-runtime", "releases")
             and release.parents[2] == self.running.parents[2]
             and release.name == self.running.name
             and release.stat().st_uid == os.getuid()
@@ -69,7 +69,8 @@ class Updater:
                 timeout=10,
                 check=False,
             )
-        return rehearsal.returncode == 0 and json.loads(rehearsal.stdout)["id"] == _PROBE["id"]
+        answer = {"jsonrpc": "2.0", "id": _PROBE["id"], "result": {}}
+        return rehearsal.returncode == 0 and json.loads(rehearsal.stdout) == answer
 
     def hand_over(self, frame: bytes, source: object, seen: Iterable[object]) -> None:
         """Replace this process if a newer release is installed; otherwise just return."""
@@ -77,7 +78,7 @@ class Updater:
         if release is None or release in (self.running, self.refused):
             return
         # Whatever goes wrong from here, this version still answers the request itself.
-        with suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
+        with suppress(OSError, ValueError, subprocess.SubprocessError):
             if (
                 isinstance(source, io.BufferedReader)
                 and self._is_ours(release)
@@ -92,6 +93,7 @@ def _unread(source: io.BufferedReader) -> bytes:
     """Input already taken from the provider beyond the current request, left in place."""
     raw = source.raw
     descriptors = raw.descriptors if isinstance(raw, _Joined) else [source.fileno()]
+    before = [os.get_blocking(descriptor) for descriptor in descriptors]
     for descriptor in descriptors:
         os.set_blocking(descriptor, False)
     try:
@@ -101,8 +103,8 @@ def _unread(source: io.BufferedReader) -> bytes:
             unread += os.pread(descriptors[0], os.fstat(descriptors[0]).st_size, position)
         return unread
     finally:
-        for descriptor in descriptors:
-            os.set_blocking(descriptor, True)
+        for descriptor, blocking in zip(descriptors, before, strict=True):
+            os.set_blocking(descriptor, blocking)
 
 
 class _Joined(io.RawIOBase):

@@ -28,7 +28,7 @@ from cross_agent_chat.core import (
 
 CUE = "Check cross-agent-chat inbox"
 MARKER = "iterm2-bridge.enabled"
-DEVIN_HINT = "Ask Devin to "
+DEVIN_HINT = "Ask Devin to build features, fix bugs, or work on your code"
 _SESSION = re.compile(
     r"(?:w\d+t\d+p\d+:)?([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})", re.IGNORECASE
 )
@@ -158,7 +158,7 @@ def _empty_prompt(provider: str, screen: Any) -> bool:
     if screen.cursor_coord.x != start:
         return False
     tail = stripped[1:].replace("\x00", " ").strip()
-    if provider == "devin" and tail.startswith(DEVIN_HINT):
+    if provider == "devin" and tail == DEVIN_HINT:
         tail = ""  # shown only while the editor is empty, behind a cursor at its start
     if provider == "agy":
         if y == 0 or y + 1 >= screen.number_of_lines:
@@ -324,7 +324,10 @@ async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, i
         async with api.Transaction(connection):
             screen = await session.async_get_screen_contents()
             y = screen.cursor_coord.y - screen.windowed_coord_range.coordRange.start.y
-            if screen.line(y).string.strip(" \x00❭❯>") != CUE:  # noqa: RUF001
+            typed = screen.line(y).string.replace("\x00", " ").strip()
+            job = await session.async_get_variable("jobPid")
+            tty = await session.async_get_variable("tty")
+            if typed[1:] != " " + CUE or not _foreground_job(route, job, tty):
                 return False  # someone is typing; the message waits for their next prompt
             await session.async_send_text("\r", suppress_broadcast=True)
     return True
