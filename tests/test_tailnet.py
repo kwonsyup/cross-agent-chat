@@ -24,6 +24,7 @@ from cross_agent_chat.cli import parser
 from cross_agent_chat.core import (
     MAX_MESSAGE_BYTES,
     ChatError,
+    KnownBrokers,
     Registry,
     Route,
     UnknownDeliveryError,
@@ -286,9 +287,22 @@ def test_a_restarting_mac_never_counts_as_one_without_a_broker(
 
     monkeypatch.setattr(wire_module, "request_tailnet", request)
 
-    assert roster._remote_discovery(tmp_path, identity=identity) == ([], False)
-    if first == "unfamiliar sessions only":
+    for _ in range(2):
         assert roster._remote_discovery(tmp_path, identity=identity) == ([], False)
+
+
+def test_contact_by_another_session_during_discovery_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = TailnetIdentity(self_node_id="nSelf", peers={"nMac": "100.64.0.1"})
+
+    def request(*_a: object, **_k: object) -> dict[str, object]:
+        KnownBrokers(tmp_path).add({"nMac"})
+        raise ChatError("unavailable") from ConnectionRefusedError()
+
+    monkeypatch.setattr(wire_module, "request_tailnet", request)
+
+    assert roster._remote_discovery(tmp_path, identity=identity) == ([], False)
 
 
 def test_an_unanswered_roster_is_not_an_uncertain_send(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3004,6 +3018,8 @@ def test_send_to_an_exact_handle_does_not_wait_for_a_full_loaded_roster(
     assert result["status"] == "TRANSPORT_ACCEPTED"
     peers_calls = [payload for payload in calls if payload.get("operation") == "peers"]
     assert peers_calls == [{**roster.PEERS_REQUEST, "handle": handle}]
+    # A later send by name must not take this Mac for one that never ran CAC.
+    assert KnownBrokers(root).nodes()
     # Counterexample on the same fixture: the un-bound roster query still
     # outlives the requester budget and reports incomplete.
     discovered, complete = roster._remote_discovery(tmp_path)

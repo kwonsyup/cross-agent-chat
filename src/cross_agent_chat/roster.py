@@ -504,36 +504,31 @@ def _remote_node_targets(
     *,
     handle: str | None = None,
     node_id: str | None = None,
-    answered: set[str] | None = None,
+    known: KnownBrokers | None = None,
 ) -> tuple[list[Target], bool]:
     """Ask one Mac for its roster, and whether every session there answered.
 
-    ``answered`` collects the node once its broker says anything, understood or not.
+    ``known`` remembers the node the moment anything on it takes the request.
     """
     if deadline is None:
         deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
-    request = PEERS_REQUEST if handle is None else PEERS_REQUEST | {"handle": handle}
-    silent = False
-    if handle is None:
+
+    def ask(request: dict[str, object], until: float) -> tuple[list[Target], bool]:
+        return _ask_roster(address, request, until, node_id, known)
+
+    try:
+        if handle is not None:
+            return ask(PEERS_REQUEST | {"handle": handle}, deadline)
         # Titles are a courtesy. Reading them can be slow and can push a large roster over
         # the frame limit, so keep time to ask again without them.
-        titled = request | {"include_title": True}
         try:
-            return _ask_roster(
-                address, titled, deadline - UNTITLED_RETRY_SECONDS, node_id, answered
-            )
+            titled = PEERS_REQUEST | {"include_title": True}
+            return ask(titled, deadline - UNTITLED_RETRY_SECONDS)
         except UnknownDeliveryError:
-            silent = True
-    try:
-        return _ask_roster(address, request, deadline, node_id, answered)
+            return ask(PEERS_REQUEST, deadline)
     except UnknownDeliveryError:
         # Reading a roster sends nothing, so silence here never means "may have arrived".
         return [], False
-    except BrokerNotRunning:
-        if silent:
-            # Something accepted the first request, so this is a restart, not an absence.
-            return [], False
-        raise
 
 
 def _ask_roster(
@@ -541,7 +536,7 @@ def _ask_roster(
     request: dict[str, object],
     deadline: float,
     node_id: str | None,
-    answered: set[str] | None,
+    known: KnownBrokers | None,
 ) -> tuple[list[Target], bool]:
     """One roster read. UnknownDeliveryError means the broker did not answer this request."""
     retry_delay = PRE_EFFECT_RETRY_SECONDS
@@ -549,10 +544,16 @@ def _ask_roster(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise UnknownDeliveryError("no time left to read the roster")
+
+    def remember() -> None:
+        if known is not None and node_id is not None:
+            known.add({node_id})
+
     while True:
         try:
             raw = wire.request_tailnet(address, request, timeout=remaining)
         except UnknownDeliveryError:
+            remember()  # it took the request and then went quiet
             if at_capacity is not None:
                 raise at_capacity from None  # the last thing the broker did say
             raise
@@ -564,8 +565,7 @@ def _ask_roster(
                     "Cross Agent Chat is not running on the recipient's Mac; nothing was delivered"
                 ) from error
             return [], False
-        if answered is not None and node_id is not None:
-            answered.add(node_id)
+        remember()
         if raw != BROKER_CAPACITY_REFUSAL:
             try:
                 targets, understood = _targets_from_tailnet(address, raw, node_id)
@@ -603,17 +603,16 @@ def _remote_discovery(
         identity = tailnet.tailnet_identity()
     if identity is None or not identity.peers:
         return [], False
-    unverified = identity.unverified
     known = KnownBrokers(root)
-    ran_here = known.nodes()
-    answered: set[str] = set()
+    skippable = identity.unverified - known.nodes()
+    absent: set[str] = set()
     targets: list[Target] = []
     deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
 
     def node_targets(node_id: str, address: str) -> tuple[list[Target], bool]:
-        if node_id in unverified - ran_here and not _broker_is_reachable(address):
-            return [], True
-        return _remote_node_targets(address, deadline, node_id=node_id, answered=answered)
+        if node_id in skippable and not _broker_is_reachable(address):
+            raise BrokerNotRunning("nothing listens there")
+        return _remote_node_targets(address, deadline, node_id=node_id, known=known)
 
     workers = ThreadPoolExecutor(max_workers=min(16, len(identity.peers)))
     futures = {
@@ -626,7 +625,8 @@ def _remote_discovery(
             try:
                 discovered, node_complete = future.result()
             except BrokerNotRunning:
-                discovered, node_complete = [], futures[future] not in ran_here
+                absent.add(futures[future])
+                continue
             except ChatError:
                 # The reason only matters when sending to one exact handle.
                 discovered, node_complete = [], False
@@ -637,7 +637,9 @@ def _remote_discovery(
         pass
     finally:
         workers.shutdown(wait=False, cancel_futures=True)
-    known.add(answered.copy())  # a late worker may still be adding to it
+    # Decided last and from the current record: a Mac that ever took a request, from any
+    # session here, may only be restarting.
+    pending -= absent - known.nodes()
     if unanswered is not None:
         unanswered.extend(
             sorted(identity.names.get(node, identity.peers[node]) for node in pending)

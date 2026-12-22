@@ -13,6 +13,7 @@ from cross_agent_chat.core import (
     SCHEMA_VERSION,
     ChatError,
     Inbox,
+    KnownBrokers,
     Registry,
     Route,
     session_key,
@@ -212,7 +213,13 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
         )
         failure_reason = REMOTE_REPLY_BINDING_FAILURE
         unbound = _reply_binding_error(
-            message, event_id, target_provider, source_alias, source_generation, source_address
+            root,
+            message,
+            event_id,
+            target_provider,
+            source_alias,
+            source_generation,
+            source_address,
         )
         if unbound is not None:
             return refused(unbound)
@@ -301,6 +308,7 @@ def _confirm_with_sender(source_address: str, event: dict[str, object]) -> None:
 
 
 def _reply_binding_error(
+    root: Path,
     message: str,
     event_id: str,
     target_provider: str,
@@ -329,6 +337,8 @@ def _reply_binding_error(
         }:
             raise
         return str(error)
+    if token.node_id is not None:
+        KnownBrokers(root).add({token.node_id})  # its broker has just answered
     return None
 
 

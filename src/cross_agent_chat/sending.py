@@ -26,6 +26,7 @@ from cross_agent_chat.core import (
     SCHEMA_VERSION,
     ChatError,
     Inbox,
+    KnownBrokers,
     Registry,
     Route,
     bounded_message,
@@ -449,6 +450,7 @@ class RemoteSelectionMiss(ChatError):
         targets, _ = roster._remote_node_targets(
             self.address,
             node_id=self.node,
+            known=KnownBrokers(root),
         )
         return [
             {"alias": target.alias, "provider": target.provider, "handle": handle}
@@ -490,6 +492,7 @@ def _send_remote_token_target(
         min(time.monotonic() + roster.REMOTE_DISCOVERY_TIMEOUT_SECONDS, deadline),
         handle=token.handle,
         node_id=token.node_id,
+        known=KnownBrokers(root),
     )
     claimants = [
         target
