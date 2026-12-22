@@ -4,18 +4,19 @@ Optional setups. None of them is needed for ordinary use.
 
 ## Stable aliases
 
-A handle from `chat_peers` names one session process. To give a logical
-recipient an address that survives restarts (including a provider account
-switch), launch the provider with a distinct alias:
+A handle from `chat_peers` names one conversation. To give a logical recipient
+an address that also survives starting a new conversation or switching the
+provider account, launch the provider with a distinct alias:
 
 ```sh
 CAC_ALIAS=reviewer claude
 ```
 
 Peers on the same Mac can send to `reviewer`; a restarted process with the same
-alias takes over its unread mail. An exact `cac2.` handle keeps pointing at the
-original process. While the alias's holder is alive, no other process takes it:
-workers the session starts inherit `CAC_ALIAS` but register without it.
+alias takes over its unread mail. An exact `cac2.` handle follows its
+conversation through a restart or resume, but never leads to a different one.
+While the alias's holder is alive, no other process takes it: workers the
+session starts inherit `CAC_ALIAS` but register without it.
 
 ## Custom provider profiles
 

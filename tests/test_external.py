@@ -242,6 +242,31 @@ def test_selected_scope_pins_origin_and_generation(tmp_path: Path) -> None:
     assert IntentStore(root).intents() == []
 
 
+def test_a_restart_never_widens_what_a_scoped_client_may_reach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its owner allowed one exact run of that session; a new run needs a new grant."""
+    root = tmp_path / "state"
+    permitted = local_token(root, "a" * 64, str(uuid4()))
+    _endpoint, credential = ExternalEndpointStore(root).enroll(
+        device="fixture", name="scoped", context="fixture", allowed_recipients=(permitted,)
+    )
+    restarted = roster.Target(
+        alias="claude@fixture:project",
+        provider="claude",
+        device="fixture",
+        project="project",
+        generation=str(uuid4()),
+        session_key="a" * 64,
+        remote=False,
+    )
+    monkeypatch.setattr(roster, "_local_endpoint_targets", lambda *_a, **_k: [restarted])
+
+    result = cli._external_call_tool(root, credential, _send(permitted, str(uuid4())))
+    assert result["isError"] is True and "nothing was delivered" in str(result["content"])
+    assert IntentStore(root).intents() == []
+
+
 def test_configure_scope_cli_rotates_and_preserves_endpoint_owned_state(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

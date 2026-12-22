@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2 - 2026-12-21
+
+- A session's address survives a restart or resume. Replying to a session that
+  had been restarted was refused until the sender listed the peers again.
+
 ## 0.7.1 - 2026-12-21
 
 - On one Mac without Tailscale, or with only phones on it, discovery is now

@@ -251,62 +251,6 @@ def test_a_complete_listing_with_two_claimants_refuses(
         peers(tmp_path)
 
 
-def test_a_stale_token_is_replaced_only_by_a_fresh_listing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Re-selection is a fresh listing minting a fresh token, never a cache."""
-    handle = session_key("claude", str(uuid4()))
-    stale = str(uuid4())
-    live = str(uuid4())
-    deliveries: list[str] = []
-
-    def request(
-        address: str, payload: dict[str, object], *, timeout: float = 2.0
-    ) -> dict[str, object]:
-        del timeout
-        if payload.get("operation") == "peers":
-            return {
-                "schema_version": 1,
-                "peers": [_peer("claude@studio:api:api-a1", "studio", handle, live)],
-            }
-        deliveries.append(address)
-        return _accepted(json.loads(str(payload["envelope"])))
-
-    monkeypatch.setattr(
-        tailnet,
-        "tailnet_identity",
-        lambda: TailnetIdentity(self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER}),
-    )
-    monkeypatch.setattr(roster, "_local_discovery", lambda *a, **k: ([], True))
-    monkeypatch.setattr(wire, "request_tailnet", request)
-    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
-    source = _source(tmp_path)
-
-    with pytest.raises(
-        ChatError, match="selected recipient could not be verified; nothing was delivered"
-    ):
-        send(tmp_path, source, remote_token(OWNER_NODE, handle, stale), "hello")
-    assert deliveries == []
-    assert not (tmp_path / "intents.json").exists()
-
-    listing = peers(tmp_path)
-    items = cast(list[dict[str, str]], listing["peers"])
-    (item,) = items
-    fresh = parse_recipient_token(item["handle"])
-    assert fresh is not None
-    assert (fresh.scope, fresh.node_id, fresh.handle, fresh.generation) == (
-        "remote",
-        OWNER_NODE,
-        handle,
-        live,
-    )
-
-    result = send(tmp_path, source, item["handle"], "hello")
-
-    assert result["status"] == "TRANSPORT_ACCEPTED"
-    assert deliveries == [OWNER]
-
-
 @pytest.mark.parametrize("include_external", [False, True])
 def test_the_selected_node_not_claiming_refuses_before_any_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_external: bool
