@@ -19,7 +19,7 @@ from typing import IO, cast
 
 import pytest
 
-from cross_agent_chat import core, devin, devin_acp
+from cross_agent_chat import core, devin, devin_acp, devin_hooks, ownership, wire
 from cross_agent_chat.core import ChatError, Route
 from cross_agent_chat.devin_acp import Mediator
 
@@ -300,7 +300,6 @@ def test_engine_exit_stops_the_mediator(wired: Wired) -> None:
 def test_courier_inbox_takes_only_the_exact_engine_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cross_agent_chat import runtime
 
     def route(session_id: str, pid: int) -> Route:
         return cast(
@@ -314,10 +313,12 @@ def test_courier_inbox_takes_only_the_exact_engine_route(
 
     routes = [route("sess-alpha1", 41), route("sess-alpha1", 42), route("sess-other", 42)]
     monkeypatch.setattr(core.Registry, "routes", lambda _self: routes)
-    monkeypatch.setattr(runtime, "_route_current", lambda _root, _route: True)
-    monkeypatch.setattr(runtime, "socket_path", lambda _root, r: r)
+    monkeypatch.setattr(ownership, "_route_current", lambda _root, _route: True)
+    monkeypatch.setattr(wire, "socket_path", lambda _root, r: r)
     monkeypatch.setattr(
-        runtime, "_devin_messages", lambda _root, r: [{"event_id": EVENT, "message": f"m{r.pid}"}]
+        devin_hooks,
+        "_devin_messages",
+        lambda _root, r: [{"event_id": EVENT, "message": f"m{r.pid}"}],
     )
     acks: list[tuple[object, object]] = []
     reply: dict[str, object] = {"schema_version": 1, "status": "ACKNOWLEDGED", "event_ids": [EVENT]}
@@ -326,7 +327,7 @@ def test_courier_inbox_takes_only_the_exact_engine_route(
         acks.append((target, payload["event_ids"]))
         return reply
 
-    monkeypatch.setattr(runtime, "request_socket", request)
+    monkeypatch.setattr(wire, "request_socket", request)
     inbox = devin_acp.CourierInbox(tmp_path, engine_pid=42)
     # A session the host closed after the peek consumes nothing.
     assert inbox.take("sess-alpha1", lambda: False) is None and acks == []

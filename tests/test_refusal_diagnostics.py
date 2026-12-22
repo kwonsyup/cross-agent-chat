@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import couriers, roster, sending, wire
 from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
 from cross_agent_chat.recipient import RecipientToken
 from cross_agent_chat.transport import remote_envelope
@@ -28,7 +28,7 @@ SECRET = "fixture-secret /private/owner/path token=private-token alias=private-p
 @dataclass
 class Receiver:
     root: Path
-    target: runtime.Target
+    target: roster.Target
     event_id: str
     envelope: str
     fail_at: Phase | None = None
@@ -42,7 +42,7 @@ class Receiver:
             raise self.failure
 
     def receive(self) -> dict[str, object]:
-        return runtime.receive_remote(self.root, self.envelope, "100.64.0.11")
+        return sending.receive_remote(self.root, self.envelope, "100.64.0.11")
 
 
 def receiver(root: Path, monkeypatch: pytest.MonkeyPatch, *, external: bool = False) -> Receiver:
@@ -54,7 +54,7 @@ def receiver(root: Path, monkeypatch: pytest.MonkeyPatch, *, external: bool = Fa
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    target = runtime.Target(
+    target = roster.Target(
         alias="external@fixture:endpoint:fixture" if external else route.alias,
         provider="external" if external else "claude",
         device=route.device,
@@ -82,7 +82,7 @@ def receiver(root: Path, monkeypatch: pytest.MonkeyPatch, *, external: bool = Fa
         ),
     )
 
-    def targets(_root: Path, **_kwargs: object) -> list[runtime.Target]:
+    def targets(_root: Path, **_kwargs: object) -> list[roster.Target]:
         state.visit("target")
         return [target]
 
@@ -130,14 +130,14 @@ def receiver(root: Path, monkeypatch: pytest.MonkeyPatch, *, external: bool = Fa
         state.visit("external")
         return accepted()
 
-    monkeypatch.setattr(runtime, "local_targets", targets)
-    monkeypatch.setattr(runtime, "external_targets", targets)
-    monkeypatch.setattr(runtime, "request_tailnet", authorize)
-    monkeypatch.setattr(runtime, "_envelope_reply_token", reply_token)
-    monkeypatch.setattr(runtime, "_verify_remote_reply_token", verify_reply)
+    monkeypatch.setattr(roster, "local_targets", targets)
+    monkeypatch.setattr(roster, "external_targets", targets)
+    monkeypatch.setattr(wire, "request_tailnet", authorize)
+    monkeypatch.setattr(sending, "_envelope_reply_token", reply_token)
+    monkeypatch.setattr(sending, "_verify_remote_reply_token", verify_reply)
     monkeypatch.setattr(Registry, "routes", routes)
-    monkeypatch.setattr(runtime, "request_socket", courier)
-    monkeypatch.setattr(runtime, "_accept_external", endpoint)
+    monkeypatch.setattr(wire, "request_socket", courier)
+    monkeypatch.setattr(sending, "_accept_external", endpoint)
     return state
 
 
@@ -169,13 +169,13 @@ def legacy_pre_effect_error(
 @pytest.mark.parametrize(
     ("phase", "expected", "external"),
     [
-        ("target", runtime.REMOTE_TARGET_VALIDATION_FAILURE, False),
-        ("authorization", runtime.REMOTE_SOURCE_AUTHORIZATION_FAILURE, False),
+        ("target", sending.REMOTE_TARGET_VALIDATION_FAILURE, False),
+        ("authorization", sending.REMOTE_SOURCE_AUTHORIZATION_FAILURE, False),
         ("reply_header", "reply token is invalid", False),
-        ("reply_binding", runtime.REMOTE_REPLY_BINDING_FAILURE, False),
-        ("revalidation", runtime.REMOTE_TARGET_VALIDATION_FAILURE, False),
-        ("courier", runtime.REMOTE_COURIER_ADMISSION_FAILURE, False),
-        ("external", runtime.REMOTE_EXTERNAL_ADMISSION_FAILURE, True),
+        ("reply_binding", sending.REMOTE_REPLY_BINDING_FAILURE, False),
+        ("revalidation", sending.REMOTE_TARGET_VALIDATION_FAILURE, False),
+        ("courier", sending.REMOTE_COURIER_ADMISSION_FAILURE, False),
+        ("external", sending.REMOTE_EXTERNAL_ADMISSION_FAILURE, True),
     ],
 )
 def test_private_error_is_replaced_at_its_actual_callsite_without_later_calls(
@@ -205,7 +205,7 @@ def test_private_error_is_replaced_at_its_actual_callsite_without_later_calls(
     assert SECRET not in str(response)
     assert "private-token" not in str(response) and "/private/owner" not in str(response)
     assert legacy_pre_effect_error(response, state.event_id, state.target.provider) == expected
-    assert runtime.pre_effect_error(response, state.event_id, state.target.provider) == expected
+    assert couriers.pre_effect_error(response, state.event_id, state.target.provider) == expected
     assert legacy_pre_effect_error({**response, "stage": phase}, state.event_id, "claude") is None
 
 
@@ -247,7 +247,7 @@ def test_lost_receipt_after_provider_invocation_stays_unknown_without_second_att
         provider_calls += 1
         raise UnknownDeliveryError("fixture provider invoked, then receipt lost")
 
-    monkeypatch.setattr(runtime, "request_socket", provider_then_lost_receipt)
+    monkeypatch.setattr(wire, "request_socket", provider_then_lost_receipt)
 
     with pytest.raises(UnknownDeliveryError):
         state.receive()
@@ -276,10 +276,10 @@ def test_unexpected_exception_type_is_not_newly_sanitized(
 ) -> None:
     state = receiver(tmp_path, monkeypatch)
 
-    def unrelated(*_args: object, **_kwargs: object) -> list[runtime.Target]:
+    def unrelated(*_args: object, **_kwargs: object) -> list[roster.Target]:
         raise RuntimeError("fixture non-ChatError")
 
-    monkeypatch.setattr(runtime, "local_targets", unrelated)
+    monkeypatch.setattr(roster, "local_targets", unrelated)
     with pytest.raises(RuntimeError, match="fixture non-ChatError"):
         state.receive()
 
@@ -287,8 +287,8 @@ def test_unexpected_exception_type_is_not_newly_sanitized(
 @pytest.mark.parametrize(
     "reason",
     [
-        runtime.COURIER_BUSY_PRE_EFFECT_REASON,
-        runtime.COURIER_STOPPED_PRE_EFFECT_REASON,
+        couriers.COURIER_BUSY_PRE_EFFECT_REASON,
+        couriers.COURIER_STOPPED_PRE_EFFECT_REASON,
         "Claude SendMessage was refused before delivery",
     ],
 )
@@ -307,8 +307,8 @@ def test_trusted_courier_reasons_keep_their_exact_bytes(
             "error": reason,
         }
 
-    monkeypatch.setattr(runtime, "request_socket", refused)
-    monkeypatch.setattr(runtime, "_pre_effect_retry_pause", lambda *_args: None)
+    monkeypatch.setattr(wire, "request_socket", refused)
+    monkeypatch.setattr(wire, "_pre_effect_retry_pause", lambda *_args: None)
 
     assert state.receive()["error"] == reason
     assert state.calls.count("courier") == 1

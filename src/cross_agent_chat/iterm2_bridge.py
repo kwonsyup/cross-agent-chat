@@ -202,7 +202,7 @@ def _foreground(pid: int, tty: object) -> bool:
 
 
 def _foreground_job(route: Route, job: object, tty: object) -> bool:
-    from cross_agent_chat.runtime import _hook_invoker_binary
+    from cross_agent_chat.ownership import _hook_invoker_binary
 
     pid = route.client.pid if route.client is not None else route.pid
     if not _foreground(pid, tty):
@@ -228,7 +228,7 @@ def _foreground_job(route: Route, job: object, tty: object) -> bool:
 
 
 async def _visit(api: Any, connection: Any, root: Path, route: Route, op: str, ident: str) -> bool:
-    from cross_agent_chat.runtime import _route_current
+    from cross_agent_chat.ownership import _route_current
 
     match = _SESSION.fullmatch(ident)
     if not match or not _enabled(root):

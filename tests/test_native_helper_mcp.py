@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 from test_native_bundle import fake_desktop_bundle
 
-from cross_agent_chat import runtime
+from cross_agent_chat import codex_desktop, ownership
 from cross_agent_chat.cli import mcp
 from cross_agent_chat.core import ChatError, Registry, Route
 from cross_agent_chat.native_helper import NativeHelperStore
@@ -136,26 +136,26 @@ def test_catalog_rejects_bundled_cli_and_counterfeit_originator(
 
 
 def test_desktop_catalog_requires_chatgpt_ancestor_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("cross_agent_chat.runtime.os.getppid", lambda: 200)
+    monkeypatch.setattr("cross_agent_chat.wire.os.getppid", lambda: 200)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.recipient_owner_identity",
+        "cross_agent_chat.ownership.recipient_owner_identity",
         lambda _provider, _pid: ("owner", Path("/usr/local/bin/codex")),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.subprocess.run",
+        "cross_agent_chat.hook_io.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(command, 0, "100\n", ""),
     )
 
-    assert not runtime.native_desktop_mcp_host()
+    assert not codex_desktop.native_desktop_mcp_host()
 
 
 def test_desktop_catalog_accepts_chatgpt_ancestor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bundle = fake_desktop_bundle(tmp_path / "home" / "Applications")
-    monkeypatch.setattr("cross_agent_chat.runtime.os.getppid", lambda: 200)
+    monkeypatch.setattr("cross_agent_chat.wire.os.getppid", lambda: 200)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.recipient_owner_identity",
+        "cross_agent_chat.ownership.recipient_owner_identity",
         lambda _provider, pid: (
             "owner",
             Path("/usr/local/bin/codex")
@@ -164,11 +164,11 @@ def test_desktop_catalog_accepts_chatgpt_ancestor(
         ),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.subprocess.run",
+        "cross_agent_chat.hook_io.subprocess.run",
         lambda command, **_: subprocess.CompletedProcess(command, 0, "100\n", ""),
     )
 
-    assert runtime.native_desktop_mcp_host()
+    assert codex_desktop.native_desktop_mcp_host()
 
 
 def test_native_helper_visibility_tracks_unknown_binding_state(
@@ -178,14 +178,14 @@ def test_native_helper_visibility_tracks_unknown_binding_state(
     original = route(tmp_path, session_id="00000000-0000-4000-8000-000000000001")
     registry = Registry(state_root)
     registry.upsert(original)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_native_account_digest", lambda *_args: "a" * 64)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", lambda *_args: "a" * 64)
 
-    assert runtime.native_helper_tools(state_root, original) == ("native_bootstrap",)
+    assert codex_desktop.native_helper_tools(state_root, original) == ("native_bootstrap",)
 
     binding, nonce = NativeHelperStore(state_root).reserve(original, "a" * 64)
     assert binding.state == "UNKNOWN"
-    assert runtime.native_helper_tools(state_root, original) == ()
+    assert codex_desktop.native_helper_tools(state_root, original) == ()
 
     helper_root = tmp_path / binding.helper_directory
     helper_root.mkdir()
@@ -196,11 +196,11 @@ def test_native_helper_visibility_tracks_unknown_binding_state(
         profile_root=Path(original.profile_root),
     )
     registry.upsert(helper)
-    assert runtime.native_helper_tools(state_root, helper) == ("native_register",)
+    assert codex_desktop.native_helper_tools(state_root, helper) == ("native_register",)
 
-    runtime.native_register(state_root, helper, nonce)
-    assert runtime.native_helper_tools(state_root, helper) == ("native_dispatch",)
-    assert runtime.native_helper_tools(state_root, original) == ()
+    codex_desktop.native_register(state_root, helper, nonce)
+    assert codex_desktop.native_helper_tools(state_root, helper) == ("native_dispatch",)
+    assert codex_desktop.native_helper_tools(state_root, original) == ()
 
 
 def test_internal_bootstrap_call_requires_host_thread_identity(
@@ -320,9 +320,9 @@ def test_mcp_bootstrap_register_duplicate_journey_is_single_and_nonrecursive(
     original = route(tmp_path / "original", session_id="00000000-0000-4000-8000-000000000008")
     Registry(state_root).upsert(original)
     routes = {original.session_id: original}
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_native_account_digest", lambda *_args: "a" * 64)
-    monkeypatch.setattr(runtime, "_native_hook_ready", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", lambda *_args: "a" * 64)
+    monkeypatch.setattr(codex_desktop, "_native_hook_ready", lambda *_args: True)
     monkeypatch.setattr("cross_agent_chat.cli.native_desktop_mcp_host", lambda: True)
 
     def authenticate(_root: Path, provider: str, _parent_pid: int, thread_id: str | None) -> Route:
@@ -383,7 +383,7 @@ def test_mcp_bootstrap_register_duplicate_journey_is_single_and_nonrecursive(
     assert register_response["result"] == {
         "content": [{"type": "text", "text": "Native helper is ready."}]
     }
-    assert runtime.native_helper_tools(state_root, helper) == ("native_dispatch",)
+    assert codex_desktop.native_helper_tools(state_root, helper) == ("native_dispatch",)
 
     monkeypatch.setattr("sys.stdin", mcp_stdin(bootstrap_request))
     mcp("codex", "studio", str(state_root))
@@ -403,11 +403,11 @@ def test_native_bootstrap_is_one_effect_and_returns_private_projectless_create_a
     state_root = tmp_path / "state"
     original = route(tmp_path, session_id="00000000-0000-4000-8000-000000000003")
     Registry(state_root).upsert(original)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_native_account_digest", lambda *_args: "a" * 64)
-    monkeypatch.setattr(runtime, "_native_hook_ready", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", lambda *_args: "a" * 64)
+    monkeypatch.setattr(codex_desktop, "_native_hook_ready", lambda *_args: True)
 
-    result = runtime.native_bootstrap(state_root, original)
+    result = codex_desktop.native_bootstrap(state_root, original)
     assert result["content"] == [
         {"type": "text", "text": "Native delivery helper setup was submitted."}
     ]
@@ -420,7 +420,7 @@ def test_native_bootstrap_is_one_effect_and_returns_private_projectless_create_a
     assert NativeHelperStore(state_root).bindings()[0].state == "UNKNOWN"
 
     with pytest.raises(ChatError, match="bootstrap"):
-        runtime.native_bootstrap(state_root, original)
+        codex_desktop.native_bootstrap(state_root, original)
     assert NativeHelperStore(state_root).bindings()[0].state == "UNKNOWN"
 
 
@@ -432,11 +432,11 @@ def test_native_bootstrap_create_args_keep_their_installed_bytes(
     state_root = tmp_path / "state"
     original = route(tmp_path, session_id="00000000-0000-4000-8000-00000000000a")
     Registry(state_root).upsert(original)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_native_account_digest", lambda *_args: "a" * 64)
-    monkeypatch.setattr(runtime, "_native_hook_ready", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", lambda *_args: "a" * 64)
+    monkeypatch.setattr(codex_desktop, "_native_hook_ready", lambda *_args: True)
 
-    result = runtime.native_bootstrap(state_root, original)
+    result = codex_desktop.native_bootstrap(state_root, original)
 
     binding = NativeHelperStore(state_root).bindings()[0]
     metadata = cast(dict[str, object], result["_meta"])
@@ -475,12 +475,12 @@ def test_failed_registration_preserves_unknown_binding(
     registry = Registry(state_root)
     registry.upsert(original)
     registry.upsert(wrong_helper)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_native_account_digest", lambda *_args: "a" * 64)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", lambda *_args: "a" * 64)
     _, nonce = NativeHelperStore(state_root).reserve(original, "a" * 64)
 
     with pytest.raises(ChatError, match="context"):
-        runtime.native_register(state_root, wrong_helper, nonce)
+        codex_desktop.native_register(state_root, wrong_helper, nonce)
     bindings = NativeHelperStore(state_root).bindings()
     assert len(bindings) == 1
     assert bindings[0].state == "UNKNOWN"

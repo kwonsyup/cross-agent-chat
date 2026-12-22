@@ -697,11 +697,11 @@ def test_sigterm_during_initialization_still_reaps_the_owned_engine(tmp_path: Pa
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     driver = (
         "import pathlib,time\n"
-        "from cross_agent_chat import runtime,devin_acp\n"
+        "from cross_agent_chat import wire,devin_acp\n"
         "def hold_setup(value):\n"
         f"    pathlib.Path({str(marker)!r}).touch()\n"
         "    time.sleep(3600)\n"
-        "runtime.state_root=hold_setup\n"
+        "wire.state_root=hold_setup\n"
         "devin_acp.ENGINE_EXIT_GRACE_SECONDS=0.5\n"
         "devin_acp.ENGINE_KILL_GRACE_SECONDS=0.5\n"
         "devin_acp.run(state_root_value=None,"

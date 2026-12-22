@@ -13,7 +13,19 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import claude_runtime, cli, runtime
+from cross_agent_chat import (
+    claude_runtime,
+    cli,
+    couriers,
+    devin,
+    devin_hooks,
+    hook_io,
+    ownership,
+    registration,
+    roster,
+    sending,
+    wire,
+)
 from cross_agent_chat.core import ChatError, Registry, Route
 from cross_agent_chat.install import (
     Installer,
@@ -61,19 +73,19 @@ def _invoker(monkeypatch: pytest.MonkeyPatch, binary: Path | None) -> None:
     # The stub honours the pid argument: hooks pass their harness pid through,
     # and a lookup for any other pid must not silently claim the same invoker.
     monkeypatch.setattr(
-        runtime,
+        ownership,
         "_hook_invoker_binary",
         lambda pid: binary if pid == os.getpid() else None,
     )
-    monkeypatch.setattr(runtime, "devin_binaries", lambda: (DEVIN_BINARY,))
+    monkeypatch.setattr(devin, "devin_binaries", lambda: (DEVIN_BINARY,))
 
 
 def _registration_stubs(monkeypatch: pytest.MonkeyPatch, profile_root: Path) -> None:
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: (OWNER, Path("/bin/echo"))
+        ownership, "recipient_owner_identity", lambda *_args: (OWNER, Path("/bin/echo"))
     )
-    monkeypatch.setattr(runtime, "recipient_profile_root", lambda _provider: str(profile_root))
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: None)
+    monkeypatch.setattr(ownership, "recipient_profile_root", lambda _provider: str(profile_root))
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: None)
 
 
 def test_claude_envelope_registers_as_claude(
@@ -86,7 +98,7 @@ def test_claude_envelope_registers_as_claude(
     _invoker(monkeypatch, CLAUDE_BINARY)
     _registration_stubs(monkeypatch, tmp_path / "profile")
 
-    route = runtime.register("claude", "studio", os.getpid(), str(root))
+    route = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert route is not None
     assert route.provider == "claude"
@@ -104,7 +116,7 @@ def test_devin_invoked_claude_register_is_a_silent_noop(
     _feed_stdin(monkeypatch, _claude_envelope("SessionStart", cwd))
     _invoker(monkeypatch, DEVIN_BINARY)
 
-    assert runtime.register("claude", "studio", os.getpid(), str(root)) is None
+    assert registration.register("claude", "studio", os.getpid(), str(root)) is None
 
     assert Registry(root).routes() == []
 
@@ -118,15 +130,15 @@ def test_dead_invoker_devin_envelope_still_noops(
     _feed_stdin(monkeypatch, _devin_envelope("SessionStart"))
     _invoker(monkeypatch, None)
 
-    assert runtime.register("claude", "studio", os.getpid(), str(root)) is None
+    assert registration.register("claude", "studio", os.getpid(), str(root)) is None
 
     assert Registry(root).routes() == []
 
 
 def test_foreign_envelope_is_a_distinct_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     _feed_stdin(monkeypatch, _devin_envelope("SessionStart"))
-    with pytest.raises(runtime.ForeignHookInput):
-        runtime.hook_input("SessionStart")
+    with pytest.raises(hook_io.ForeignHookInput):
+        hook_io.hook_input("SessionStart")
 
 
 def test_transcript_without_cwd_is_a_plain_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -141,13 +153,13 @@ def test_transcript_without_cwd_is_a_plain_failure(monkeypatch: pytest.MonkeyPat
         },
     )
     with pytest.raises(ChatError, match="lacks session identity or cwd") as error:
-        runtime.hook_input("SessionStart")
-    assert not isinstance(error.value, runtime.ForeignHookInput)
+        hook_io.hook_input("SessionStart")
+    assert not isinstance(error.value, hook_io.ForeignHookInput)
 
 
 def test_hook_invoker_binary_resolves_the_running_process() -> None:
     # proc_pidpath reports the real interpreter image, not a venv shim.
-    resolved = runtime._hook_invoker_binary(os.getpid())
+    resolved = ownership._hook_invoker_binary(os.getpid())
     assert resolved is not None
     assert resolved.is_file()
     assert resolved.name.lower().startswith("python")
@@ -158,9 +170,9 @@ def test_devin_hook_invocation_matches_binary_name_without_path(
 ) -> None:
     # Detection cannot depend on an inherited PATH: a resolved executable
     # named devin counts even when devin_binaries() finds nothing.
-    monkeypatch.setattr(runtime, "_hook_invoker_binary", lambda pid: Path("/elsewhere/devin"))
-    monkeypatch.setattr(runtime, "devin_binaries", lambda: (DEVIN_BINARY,))
-    assert runtime._devin_hook_invocation(os.getpid())
+    monkeypatch.setattr(ownership, "_hook_invoker_binary", lambda pid: Path("/elsewhere/devin"))
+    monkeypatch.setattr(devin, "devin_binaries", lambda: (DEVIN_BINARY,))
+    assert hook_io._devin_hook_invocation(os.getpid())
 
 
 def test_malformed_owning_harness_envelope_keeps_the_plain_failure(
@@ -173,8 +185,8 @@ def test_malformed_owning_harness_envelope_keeps_the_plain_failure(
         {"hook_event_name": "SessionStart", "transcript_path": "t", "cwd": str(tmp_path)},
     )
     with pytest.raises(ChatError, match="lacks session identity or cwd") as error:
-        runtime.hook_input("SessionStart")
-    assert not isinstance(error.value, runtime.ForeignHookInput)
+        hook_io.hook_input("SessionStart")
+    assert not isinstance(error.value, hook_io.ForeignHookInput)
 
 
 def test_devin_invoked_claude_unregister_is_a_silent_noop(
@@ -184,11 +196,11 @@ def test_devin_invoked_claude_unregister_is_a_silent_noop(
     _feed_stdin(monkeypatch, _devin_envelope("SessionEnd"))
     _invoker(monkeypatch, DEVIN_BINARY)
 
-    runtime.unregister("claude", os.getpid(), str(root))
+    registration.unregister("claude", os.getpid(), str(root))
 
     _feed_stdin(monkeypatch, _devin_envelope("SessionEnd"))
     _invoker(monkeypatch, None)
-    runtime.unregister("claude", os.getpid(), str(root))
+    registration.unregister("claude", os.getpid(), str(root))
 
 
 def test_nested_claude_inherits_devin_env_and_still_registers(
@@ -204,7 +216,7 @@ def test_nested_claude_inherits_devin_env_and_still_registers(
     _invoker(monkeypatch, CLAUDE_BINARY)
     _registration_stubs(monkeypatch, tmp_path / "profile")
 
-    route = runtime.register("claude", "studio", os.getpid(), str(root))
+    route = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert route is not None
     assert route.provider == "claude"
@@ -217,7 +229,7 @@ def test_codex_foreign_envelope_keeps_the_loud_failure(
     # The silent no-op is scoped to the claude hooks Devin actually imports.
     _feed_stdin(monkeypatch, _devin_envelope("SessionStart"))
     with pytest.raises(ChatError, match="lacks session identity or cwd"):
-        runtime.register("codex", "studio", os.getpid(), str(tmp_path / "state"))
+        registration.register("codex", "studio", os.getpid(), str(tmp_path / "state"))
 
 
 def test_devin_provider_hook_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -225,17 +237,17 @@ def test_devin_provider_hook_is_unchanged(tmp_path: Path, monkeypatch: pytest.Mo
     workspace.mkdir()
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(workspace))
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: (OWNER, Path("/bin/echo"))
+        ownership, "recipient_owner_identity", lambda *_args: (OWNER, Path("/bin/echo"))
     )
     _feed_stdin(monkeypatch, _devin_envelope("SessionStart"))
 
     # Devin's own hook still validates the documented envelope and defers
     # registration to the first trusted prompt.
-    assert runtime.register_devin("studio", os.getpid(), str(tmp_path / "state")) is None
+    assert devin_hooks.register_devin("studio", os.getpid(), str(tmp_path / "state")) is None
 
     _feed_stdin(monkeypatch, {"hook_event_name": "SessionStart"})
     with pytest.raises(ChatError, match="lacks session identity"):
-        runtime.register_devin("studio", os.getpid(), str(tmp_path / "state"))
+        devin_hooks.register_devin("studio", os.getpid(), str(tmp_path / "state"))
 
 
 def test_cli_devin_invoked_register_and_unregister_exit_silently(
@@ -483,9 +495,9 @@ def test_live_unlisted_session_reports_unsupported(
     # `claude agents --json`: its courier attests the diagnostic UNSUPPORTED
     # status rather than an uncertain UNAVAILABLE.
     route = _claude_route(tmp_path, "hidden")
-    monkeypatch.setattr(runtime, "exact_agent", _unlisted_exact_agent)
+    monkeypatch.setattr(claude_runtime, "exact_agent", _unlisted_exact_agent)
 
-    assert runtime.courier_health(tmp_path / "state", route, None)["status"] == "UNSUPPORTED"
+    assert couriers.courier_health(tmp_path / "state", route, None)["status"] == "UNSUPPORTED"
 
 
 def test_failed_agents_inventory_stays_unavailable(
@@ -493,24 +505,24 @@ def test_failed_agents_inventory_stays_unavailable(
 ) -> None:
     # An unreadable inventory is not evidence of unaddressability.
     route = _claude_route(tmp_path, "project")
-    monkeypatch.setattr(runtime, "exact_agent", _no_exact_agent)
+    monkeypatch.setattr(claude_runtime, "exact_agent", _no_exact_agent)
 
-    assert runtime.courier_health(tmp_path / "state", route, None)["status"] == "UNAVAILABLE"
+    assert couriers.courier_health(tmp_path / "state", route, None)["status"] == "UNAVAILABLE"
 
 
 def test_dead_owner_stays_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     route = _claude_route(tmp_path, "project")
     monkeypatch.setattr(Route, "process_is_live", lambda _self: False)
-    monkeypatch.setattr(runtime, "exact_agent", _unlisted_exact_agent)
+    monkeypatch.setattr(claude_runtime, "exact_agent", _unlisted_exact_agent)
 
-    assert runtime.courier_health(tmp_path / "state", route, None)["status"] == "UNAVAILABLE"
+    assert couriers.courier_health(tmp_path / "state", route, None)["status"] == "UNAVAILABLE"
 
 
 def _unsupported_and_healthy_probes(
     monkeypatch: pytest.MonkeyPatch, hidden: Route, healthy: Route
 ) -> None:
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda _path, payload, timeout=None: {
             hidden.generation: {
@@ -544,7 +556,7 @@ def test_discovery_stays_incomplete_while_an_unsupported_route_is_live(
     registry.upsert(healthy)
     _unsupported_and_healthy_probes(monkeypatch, hidden, healthy)
 
-    targets, complete = runtime._local_discovery(root)
+    targets, complete = roster._local_discovery(root)
 
     assert not complete
     assert [target.alias for target in targets] == [f"{healthy.alias}:healthy-1"]
@@ -572,4 +584,4 @@ def test_alias_send_refuses_while_an_unsupported_route_is_live(
     )
 
     with pytest.raises(ChatError, match="local peer discovery is incomplete"):
-        runtime.send(root, source, f"{healthy.alias}:healthy-1", "must not resolve")
+        sending.send(root, source, f"{healthy.alias}:healthy-1", "must not resolve")

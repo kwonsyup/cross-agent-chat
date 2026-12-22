@@ -12,6 +12,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, NoReturn, cast
 
 from cross_agent_chat import __version__
+from cross_agent_chat.codex_desktop import (
+    native_bootstrap,
+    native_bootstrap_context,
+    native_desktop_mcp_host,
+    native_dispatch,
+    native_register,
+    native_startup,
+)
+from cross_agent_chat.codex_hooks import codex_stop, drain_hook
 from cross_agent_chat.core import (
     ChatError,
     Inbox,
@@ -19,57 +28,45 @@ from cross_agent_chat.core import (
     valid_name,
     valid_uuid,
 )
+from cross_agent_chat.couriers import courier_server
 from cross_agent_chat.devin import DevinCapabilityExpiredError
+from cross_agent_chat.devin_hooks import (
+    authenticate_devin_capability,
+    devin_post_tool,
+    devin_pretool,
+    devin_stop,
+    devin_user_prompt,
+    register_devin,
+    unregister_devin,
+)
 from cross_agent_chat.external import (
     ExternalEndpointStore,
     endpoint_effect_lock,
     read_credential,
     write_credential,
 )
+from cross_agent_chat.hook_io import emit_inbox_hook
 from cross_agent_chat.mcp_server import (
     MethodNotFound,
     normalize_send_arguments,
     serve,
 )
+from cross_agent_chat.ownership import authenticate_mcp_sender, outbound_parent, runs_inside_claude
 from cross_agent_chat.recipient import local_reply_to, local_token
-from cross_agent_chat.runtime import (
-    RemoteSelectionMiss,
-    authenticate_devin_capability,
-    authenticate_mcp_sender,
-    codex_stop,
-    courier_server,
-    devin_post_tool,
-    devin_pretool,
-    devin_stop,
-    devin_user_prompt,
-    drain_hook,
-    emit_inbox_hook,
-    event_status,
-    native_bootstrap,
-    native_bootstrap_context,
-    native_desktop_mcp_host,
-    native_dispatch,
-    native_register,
-    native_startup,
-    outbound_parent,
-    owner_event_status,
+from cross_agent_chat.registration import register, unregister
+from cross_agent_chat.roster import (
     peer_title_metadata,
     peers,
-    presence_is_enabled,
-    register,
-    register_devin,
     reply_delivery,
-    runs_inside_claude,
-    send,
     sender_readiness,
     sender_readiness_for_route,
-    state_root,
-    unregister,
-    unregister_devin,
     unsupported_local_sessions,
 )
+from cross_agent_chat.sending import RemoteSelectionMiss, send
 from cross_agent_chat.tailnet import known_tailnet_address
 from cross_agent_chat.tailnet_broker import broker_server
+from cross_agent_chat.tracking import event_status, owner_event_status
+from cross_agent_chat.wire import presence_is_enabled, state_root
 
 if TYPE_CHECKING:
     from cross_agent_chat.install import Installer
@@ -957,7 +954,8 @@ def run(arguments: argparse.Namespace) -> int:
     if command == "codex-bind":
         from cross_agent_chat.core import session_key
         from cross_agent_chat.install import installed_device
-        from cross_agent_chat.runtime import bind_codex_client, recipient_profile_root
+        from cross_agent_chat.ownership import recipient_profile_root
+        from cross_agent_chat.registration import bind_codex_client
 
         device = installed_device(
             home=Path.home(),

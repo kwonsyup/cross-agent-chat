@@ -26,7 +26,7 @@ from uuid import uuid4
 import pytest
 
 import cross_agent_chat.core as core_module
-import cross_agent_chat.runtime as runtime
+from cross_agent_chat import roster, tailnet, wire
 from cross_agent_chat.core import (
     SCHEMA_VERSION,
     ChatError,
@@ -37,13 +37,8 @@ from cross_agent_chat.core import (
     session_key,
 )
 from cross_agent_chat.recipient import remote_token
-from cross_agent_chat.runtime import (
-    BROKER_CAPACITY_REFUSAL,
-    Target,
-    emit_frame_safely,
-    read_frame,
-    send,
-)
+from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL, Target
+from cross_agent_chat.sending import send
 from cross_agent_chat.tailnet import TAILNET_PORT, TailnetIdentity
 from cross_agent_chat.tailnet_broker import (
     MAX_BROKER_CONNECTIONS,
@@ -53,6 +48,7 @@ from cross_agent_chat.tailnet_broker import (
     dispatch_broker_connection,
     dispatch_ready_brokers,
 )
+from cross_agent_chat.wire import emit_frame_safely, read_frame
 
 MAX_TARGET_COUNT = 12
 _ADDRESS_A = "100.64.0.11"
@@ -252,7 +248,7 @@ def _build_machine(
         registry.upsert(route)
         thread = threading.Thread(
             target=_courier_loop,
-            args=(runtime.socket_path(root, route), route, stop, accept_delay),
+            args=(wire.socket_path(root, route), route, stop, accept_delay),
             daemon=True,
         )
         thread.start()
@@ -286,7 +282,7 @@ def _stop_machines(machines: list[_Machine]) -> None:
             thread.join(timeout=5.0)
         machine.listener.close()
         for route in machine.targets:
-            runtime.socket_path(machine.root, route).unlink(missing_ok=True)
+            wire.socket_path(machine.root, route).unlink(missing_ok=True)
 
 
 _caller = threading.local()
@@ -321,7 +317,7 @@ def _run_send(
     results.append(_TrialResult(machine.name, label, time.monotonic() - started))
 
 
-_REAL_REQUEST_TAILNET = runtime.request_tailnet
+_REAL_REQUEST_TAILNET = wire.request_tailnet
 _REAL_STATE_LOCK = core_module.state_lock
 
 
@@ -387,9 +383,9 @@ def _wired_tailnet(
             lock_waits.append(time.monotonic() - started)
             yield
 
-    monkeypatch.setattr(runtime, "request_tailnet", routed)
-    monkeypatch.setattr(runtime, "tailnet_identity", identity)
-    monkeypatch.setattr(runtime, "_remote_discovery", discovered)
+    monkeypatch.setattr(wire, "request_tailnet", routed)
+    monkeypatch.setattr(tailnet, "tailnet_identity", identity)
+    monkeypatch.setattr(roster, "_remote_discovery", discovered)
     monkeypatch.setattr(core_module, "state_lock", timed_state_lock)
     yield lock_waits
 

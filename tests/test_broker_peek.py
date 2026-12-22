@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 import cross_agent_chat.tailnet_broker as broker
-from cross_agent_chat.runtime import BROKER_CAPACITY_REFUSAL, MAX_FRAME_BYTES, read_frame
+from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL
 from cross_agent_chat.tailnet_broker import (
     MAX_BROKER_CONNECTIONS,
     MAX_BROKER_CONNECTIONS_PER_PEER,
@@ -30,6 +30,7 @@ from cross_agent_chat.tailnet_broker import (
     dispatch_broker_connection,
     probe_broker_connection,
 )
+from cross_agent_chat.wire import MAX_FRAME_BYTES, read_frame
 
 _PEER = "100.64.0.11"
 _MAX_STALL_PEEKS = 64

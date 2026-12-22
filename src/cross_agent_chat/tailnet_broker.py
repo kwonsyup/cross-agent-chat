@@ -18,18 +18,8 @@ from typing import cast
 
 from cross_agent_chat import __version__
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError
-from cross_agent_chat.runtime import (
-    BROKER_CAPACITY_REFUSAL,
-    MAX_FRAME_BYTES,
-    PEERS_REQUEST,
-    authorize_remote,
-    broker_roster,
-    emit_frame_safely,
-    inspect_remote_receiving,
-    read_frame,
-    receive_remote,
-    state_root,
-)
+from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL, PEERS_REQUEST, broker_roster
+from cross_agent_chat.sending import authorize_remote, receive_remote
 from cross_agent_chat.tailnet import (
     LOCAL_BROKER_HOST,
     LOCAL_BROKER_PORT,
@@ -37,6 +27,8 @@ from cross_agent_chat.tailnet import (
     local_tailnet_address,
     valid_tailnet_address,
 )
+from cross_agent_chat.tracking import inspect_remote_receiving
+from cross_agent_chat.wire import MAX_FRAME_BYTES, emit_frame_safely, read_frame, state_root
 
 MAX_BROKER_CONNECTIONS = 16
 MAX_BROKER_CONNECTIONS_PER_PEER = 2

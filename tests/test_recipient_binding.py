@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import roster, tailnet, wire
 from cross_agent_chat.core import (
     ChatError,
     IntentStore,
@@ -25,13 +25,8 @@ from cross_agent_chat.recipient import (
     parse_recipient_token,
     remote_token,
 )
-from cross_agent_chat.runtime import (
-    peers,
-    receive_remote,
-    remote_targets,
-    send,
-    wrapped_message,
-)
+from cross_agent_chat.roster import peers, remote_targets
+from cross_agent_chat.sending import receive_remote, send, wrapped_message
 from cross_agent_chat.tailnet import TailnetIdentity
 from cross_agent_chat.transport import remote_envelope
 
@@ -157,15 +152,15 @@ def test_a_token_send_asks_only_the_selected_node(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 8.0)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(roster, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 8.0)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
 
     try:
@@ -208,14 +203,14 @@ def test_a_clone_claimant_cannot_retarget_a_token_send(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
 
     result = send(tmp_path, source, remote_token(OWNER_NODE, handle, generation), "hello")
@@ -244,15 +239,15 @@ def test_a_complete_listing_with_two_claimants_refuses(
         pytest.fail("a refused listing must not reach the receive boundary")
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *a, **k: ([], True))
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(roster, "_local_discovery", lambda *a, **k: ([], True))
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
 
     with pytest.raises(ChatError, match="duplicate handles"):
         peers(tmp_path)
@@ -280,13 +275,13 @@ def test_a_stale_token_is_replaced_only_by_a_fresh_listing(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER}),
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *a, **k: ([], True))
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(roster, "_local_discovery", lambda *a, **k: ([], True))
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
 
     with pytest.raises(
@@ -332,14 +327,14 @@ def test_the_selected_node_not_claiming_refuses_before_any_effect(
         pytest.fail("a refused send must not reach the receive boundary")
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
 
     with pytest.raises(
@@ -390,14 +385,14 @@ def test_the_selected_node_serving_other_keys_refuses(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
 
     with pytest.raises(
@@ -434,12 +429,12 @@ def test_the_selected_node_may_reclaim_its_handle(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER}),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
     token = remote_token(OWNER_NODE, handle, generation)
 
@@ -496,14 +491,14 @@ def test_namesakes_on_different_nodes_keep_independent_selections(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
 
     first = send(
@@ -541,14 +536,14 @@ def test_a_seeded_recipients_file_has_no_routing_influence(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
     source = _source(tmp_path)
 
     result = send(tmp_path, source, remote_token(OWNER_NODE, handle, generation), "hello")
@@ -579,12 +574,12 @@ def test_no_recipients_file_is_ever_created(
         return _accepted(json.loads(str(payload["envelope"])))
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER}),
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *a, **k: ([], True))
-    monkeypatch.setattr(runtime, "request_tailnet", request)
+    monkeypatch.setattr(roster, "_local_discovery", lambda *a, **k: ([], True))
+    monkeypatch.setattr(wire, "request_tailnet", request)
     source = _source(tmp_path)
 
     listing = peers(tmp_path)
@@ -593,9 +588,9 @@ def test_no_recipients_file_is_ever_created(
 
     target = _target(tmp_path)
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
+        roster, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
     )
-    monkeypatch.setattr(runtime, "request_socket", _courier(target))
+    monkeypatch.setattr(wire, "request_socket", _courier(target))
     event_id = str(uuid4())
     source_generation = str(uuid4())
     body = wrapped_message(
@@ -619,8 +614,8 @@ def test_no_recipients_file_is_ever_created(
     assert not (tmp_path / "recipients.json").exists()
 
 
-def _public_target(route: Route) -> runtime.Target:
-    return runtime.Target(
+def _public_target(route: Route) -> roster.Target:
+    return roster.Target(
         alias=route.alias,
         provider=route.provider,
         device=route.device,
@@ -659,15 +654,15 @@ def test_inbound_v2_reply_token_binds_the_verified_sender(
     )
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER}),
     )
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
+        roster, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
     )
-    monkeypatch.setattr(runtime, "request_tailnet", _authorize)
-    monkeypatch.setattr(runtime, "request_socket", _courier(target))
+    monkeypatch.setattr(wire, "request_tailnet", _authorize)
+    monkeypatch.setattr(wire, "request_socket", _courier(target))
 
     result = receive_remote(tmp_path, envelope, OWNER)
 
@@ -718,17 +713,17 @@ def test_an_inbound_reply_token_that_does_not_match_the_source_is_refused(
         return _courier(target)(_path, payload)
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER, OTHER_NODE: OTHER}
         ),
     )
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
+        roster, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
     )
-    monkeypatch.setattr(runtime, "request_tailnet", _authorize)
-    monkeypatch.setattr(runtime, "request_socket", courier)
+    monkeypatch.setattr(wire, "request_tailnet", _authorize)
+    monkeypatch.setattr(wire, "request_socket", courier)
 
     result = receive_remote(tmp_path, envelope, OWNER)
 
@@ -778,10 +773,10 @@ def test_an_inbound_v1_envelope_still_delivers_byte_for_byte(
         }
 
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
+        roster, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
     )
-    monkeypatch.setattr(runtime, "request_tailnet", _authorize)
-    monkeypatch.setattr(runtime, "request_socket", courier)
+    monkeypatch.setattr(wire, "request_tailnet", _authorize)
+    monkeypatch.setattr(wire, "request_socket", courier)
 
     result = receive_remote(tmp_path, envelope, OWNER)
 
@@ -817,10 +812,10 @@ def test_an_inbound_free_text_handle_line_is_content_only(
         }
 
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
+        roster, "_local_discovery", lambda *a, **k: ([_public_target(target)], True)
     )
-    monkeypatch.setattr(runtime, "request_tailnet", _authorize)
-    monkeypatch.setattr(runtime, "request_socket", courier)
+    monkeypatch.setattr(wire, "request_tailnet", _authorize)
+    monkeypatch.setattr(wire, "request_socket", courier)
 
     result = receive_remote(tmp_path, envelope, OWNER)
 
@@ -849,13 +844,13 @@ def test_a_listing_mints_one_opaque_token_per_remote_row(
         }
 
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id=SELF_NODE, peers={OWNER_NODE: OWNER}),
     )
-    monkeypatch.setattr(runtime, "request_tailnet", request)
-    monkeypatch.setattr(runtime, "request_socket", _unavailable_courier)
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *a, **k: ([], True))
+    monkeypatch.setattr(wire, "request_tailnet", request)
+    monkeypatch.setattr(wire, "request_socket", _unavailable_courier)
+    monkeypatch.setattr(roster, "_local_discovery", lambda *a, **k: ([], True))
 
     targets = remote_targets(
         tmp_path,

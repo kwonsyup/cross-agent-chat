@@ -18,7 +18,18 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import cli, external, external_callback, runtime
+from cross_agent_chat import (
+    cli,
+    codex,
+    couriers,
+    external,
+    external_callback,
+    ownership,
+    roster,
+    sending,
+    tailnet,
+    wire,
+)
 from cross_agent_chat.core import (
     ChatError,
     IntentStatus,
@@ -55,7 +66,7 @@ def _result(value: dict[str, object]) -> dict[str, object]:
 
 @contextmanager
 def _native_courier(root: Path, cwd: Path) -> Iterator[Route]:
-    identity, _ = runtime.recipient_owner_identity("codex", os.getpid())
+    identity, _ = ownership.recipient_owner_identity("codex", os.getpid())
     route = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -66,7 +77,7 @@ def _native_courier(root: Path, cwd: Path) -> Iterator[Route]:
     )
     Registry(root).upsert(route)
     thread = threading.Thread(
-        target=runtime.courier_server,
+        target=couriers.courier_server,
         kwargs={
             "provider": "codex",
             "state_root_value": str(root),
@@ -78,11 +89,11 @@ def _native_courier(root: Path, cwd: Path) -> Iterator[Route]:
         daemon=True,
     )
     thread.start()
-    path = runtime.socket_path(root, route)
+    path = wire.socket_path(root, route)
     deadline = time.monotonic() + 3
     while True:
         try:
-            runtime.request_socket(
+            wire.request_socket(
                 path,
                 {"schema_version": 1, "operation": "bootstrap", "generation": route.generation},
                 timeout=0.1,
@@ -95,7 +106,7 @@ def _native_courier(root: Path, cwd: Path) -> Iterator[Route]:
     try:
         yield route
     finally:
-        runtime.request_socket(
+        wire.request_socket(
             path,
             {"schema_version": 1, "operation": "shutdown", "generation": route.generation},
             timeout=1,
@@ -134,8 +145,8 @@ def test_external_send_reaches_real_native_courier_once_and_preserves_old_intent
         assert duplicate["status"] == "TRANSPORT_ACCEPTED" and duplicate["reused_request"] is True
         changed = cli._external_call_tool(root, credential, _send(token, event, "different work"))
         assert changed["isError"] is True
-        queue = runtime.request_socket(
-            runtime.socket_path(root, native),
+        queue = wire.request_socket(
+            wire.socket_path(root, native),
             {
                 "schema_version": 1,
                 "operation": "peek",
@@ -548,13 +559,13 @@ def test_configured_scope_filters_and_dispatches_only_exact_tokens(
     )
     prior_intents = IntentStore(root).intents()
     with pytest.raises(ChatError, match="recipient is unavailable or changed"):
-        runtime.send(
+        sending.send(
             root,
             native_source,
             old_target_handle,
             "stale handle must refuse",
         )
-    targets = runtime.external_targets(root, handle=updated.key)
+    targets = roster.external_targets(root, handle=updated.key)
     assert len(targets) == 1 and targets[0].generation == updated.generation
     assert all(target.generation != endpoint.generation for target in targets)
     assert IntentStore(root).intents() == prior_intents
@@ -813,7 +824,7 @@ def test_remote_external_receive_requires_exact_reverse_authorization_once(
     target, _ = _enroll(receiver_root)
     target = _callback(receiver_root, target)
     event = str(uuid4())
-    body = runtime.wrapped_message(
+    body = sending.wrapped_message(
         source.alias,
         remote_token("nSource", source.key, source.generation),
         "new authorized remote work",
@@ -856,17 +867,17 @@ def test_remote_external_receive_requires_exact_reverse_authorization_once(
         calls.append(message)
         return "TRANSPORT_ACCEPTED"
 
-    monkeypatch.setattr(runtime, "request_tailnet", authorized)
+    monkeypatch.setattr(wire, "request_tailnet", authorized)
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nReceiver", peers={"nSource": "100.64.0.1"}),
     )
     monkeypatch.setattr(external_callback, "post_callback", receiver)
-    received = runtime.receive_remote(receiver_root, envelope, "100.64.0.1")
+    received = sending.receive_remote(receiver_root, envelope, "100.64.0.1")
     assert received["status"] == "TRANSPORT_ACCEPTED"
     assert len(calls) == 1 and calls[0]["message"] == body
-    replay = runtime.receive_remote(receiver_root, envelope, "100.64.0.1")
+    replay = sending.receive_remote(receiver_root, envelope, "100.64.0.1")
     assert replay["status"] == "PRE_EFFECT_REJECTED" and len(calls) == 1
     assert IntentStore(sender_root).intents()[0].status == "REMOTE_AUTHORIZED"
 
@@ -970,10 +981,10 @@ def test_corrupt_external_state_does_not_break_native_exact_token_or_roster(
 ) -> None:
     root = tmp_path / "state"
     _enroll(root)
-    monkeypatch.setattr(runtime, "native_thread_titles", lambda **_kwargs: {})
+    monkeypatch.setattr(codex, "native_thread_titles", lambda **_kwargs: {})
     with _native_courier(root, tmp_path) as native:
         (root / "external-endpoints-v1.json").write_text("invalid")
-        listing = runtime.peers(
+        listing = roster.peers(
             root,
             include_remote=False,
         )
@@ -984,7 +995,7 @@ def test_corrupt_external_state_does_not_break_native_exact_token_or_roster(
         token = local_token(
             root, session_key(native.provider, native.session_id), native.generation
         )
-        result = runtime.send(root, native, token, "new independent native work")
+        result = sending.send(root, native, token, "new independent native work")
         assert result["status"] == "TRANSPORT_ACCEPTED"
 
 
@@ -1258,7 +1269,7 @@ cli._external_call_tool(Path(sys.argv[1]), read_credential(Path(sys.argv[2])), r
         json.dumps(_send(local_token(root, target.key, target.generation), str(uuid4())))
     )
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(Path(runtime.__file__).resolve().parent.parent)
+    environment["PYTHONPATH"] = str(Path(wire.__file__).resolve().parent.parent)
     parent = subprocess.Popen(
         [
             sys.executable,
@@ -1355,7 +1366,7 @@ def _delivered_urls(
     )
     Registry(root).upsert(source)
     monkeypatch.setattr(external_callback, "post_callback", capture)
-    runtime.send(
+    sending.send(
         root,
         source,
         local_token(root, endpoint.key, generation),
@@ -1583,7 +1594,7 @@ def test_callback_reconfigure_between_match_and_effect_refuses_stale_snapshot(
     endpoint, _credential = _enroll(root)
     endpoint = _callback(root, endpoint)
     replacement = _callback_input(root, "https://replacement.example.com/new")
-    original_lock = runtime.endpoint_effect_lock
+    original_lock = external.endpoint_effect_lock
     reconfigured = False
 
     @contextmanager
@@ -1597,7 +1608,7 @@ def test_callback_reconfigure_between_match_and_effect_refuses_stale_snapshot(
         with original_lock(lock_root, endpoint_id, wait=wait) as descriptor:
             yield descriptor
 
-    monkeypatch.setattr(runtime, "endpoint_effect_lock", reconfigure_before_lock)
+    monkeypatch.setattr(external, "endpoint_effect_lock", reconfigure_before_lock)
     monkeypatch.setattr(
         external_callback,
         "post_callback",
@@ -1612,7 +1623,7 @@ def test_callback_reconfigure_between_match_and_effect_refuses_stale_snapshot(
     )
     Registry(root).upsert(source)
     with pytest.raises(ChatError, match="changed before effect"):
-        runtime.send(
+        sending.send(
             root,
             source,
             local_token(root, endpoint.key, endpoint.generation),
@@ -1799,7 +1810,7 @@ def test_local_enrolled_name_survives_codex_title_enrichment_and_selects_its_cal
     # Real enrollment, binding publication, authentication, title selection and
     # callback readback run; the final HTTP boundary stays wholly contained.
     monkeypatch.setattr(external_callback, "post_callback", callback)
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
     tool_result = cli._external_call_tool(root, credential, _send(receiver.name, event))
     assert tool_result.get("isError") is not True, tool_result
     result = _result(tool_result)

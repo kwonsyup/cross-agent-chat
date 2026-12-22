@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 
 import cross_agent_chat.install as install_module
-from cross_agent_chat import runtime
+from cross_agent_chat import roster, sending, tailnet, wire
 from cross_agent_chat.core import ChatError, IntentStore, Route
 from cross_agent_chat.install import Installer, SettingsError
 from cross_agent_chat.recipient import local_token, remote_token
@@ -29,7 +29,7 @@ def test_non_exact_recipient_refuses_before_any_send(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A fuzzy-only query refuses pre-effect, even with candidate peers."""
-    local = runtime.Target(
+    local = roster.Target(
         alias="claude@m1:parser:alpha",
         provider="claude",
         device="m1",
@@ -38,7 +38,7 @@ def test_non_exact_recipient_refuses_before_any_send(
         session_key="a" * 64,
         remote=False,
     )
-    remote = runtime.Target(
+    remote = roster.Target(
         alias="claude@m2:parser:beta",
         provider="claude",
         device="m2",
@@ -54,21 +54,21 @@ def test_non_exact_recipient_refuses_before_any_send(
         cwd=str(tmp_path),
         pid=os.getpid(),
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([local], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([remote], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([local], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([remote], True))
     monkeypatch.setattr(
-        runtime,
+        sending,
         "_send_local_target",
         lambda *args, **kwargs: pytest.fail("fuzzy query reached local delivery"),
     )
     monkeypatch.setattr(
-        runtime,
+        sending,
         "_send_remote_token_target",
         lambda *args, **kwargs: pytest.fail("fuzzy query reached remote delivery"),
     )
 
     with pytest.raises(ChatError) as caught:
-        runtime.send(tmp_path / "state", source, "claude parser", "synthetic probe")
+        sending.send(tmp_path / "state", source, "claude parser", "synthetic probe")
 
     assert str(caught.value) == (
         "recipient is not an exact handle, exact alias, or exact title of one discovered peer; "
@@ -84,7 +84,7 @@ def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`...:Review` binds its own peer; a fuzzy form must not land on the twin."""
-    plain = runtime.Target(
+    plain = roster.Target(
         alias="claude@desktop:Projects:Review",
         provider="claude",
         device="imac",
@@ -93,7 +93,7 @@ def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
         session_key="a" * 64,
         remote=False,
     )
-    twin = runtime.Target(
+    twin = roster.Target(
         alias="claude@desktop:Projects:Demo_Review_Run",
         provider="claude",
         device="imac",
@@ -110,26 +110,26 @@ def test_exact_alias_selects_the_shorter_twin_while_a_fuzzy_form_refuses(
         pid=os.getpid(),
     )
     root = tmp_path / "state"
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([plain, twin], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
-    chosen: list[runtime.Target] = []
+    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([plain, twin], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
+    chosen: list[roster.Target] = []
 
     def deliver(
-        _root: Path, _source: Route, picked: runtime.Target, _message: str, **_kwargs: object
+        _root: Path, _source: Route, picked: roster.Target, _message: str, **_kwargs: object
     ) -> dict[str, object]:
         chosen.append(picked)
         return {"status": "TRANSPORT_ACCEPTED", "to": picked.alias}
 
-    monkeypatch.setattr(runtime, "_send_local_target", deliver)
+    monkeypatch.setattr(sending, "_send_local_target", deliver)
 
     # The exact alias -- even in a different case -- resolves its own peer,
     # never the longer twin a fuzzy match could pick.
-    result = runtime.send(root, source, "CLAUDE@DESKTOP:PROJECTS:REVIEW", "synthetic probe")
+    result = sending.send(root, source, "CLAUDE@DESKTOP:PROJECTS:REVIEW", "synthetic probe")
     assert result["to"] == plain.alias
     assert chosen == [plain]
 
     with pytest.raises(ChatError, match="exact handle, exact alias, or exact title"):
-        runtime.send(root, source, "review", "synthetic probe")
+        sending.send(root, source, "review", "synthetic probe")
     assert chosen == [plain]
 
 
@@ -232,7 +232,7 @@ def test_shared_canonical_root_survives_first_uninstall_and_restores_on_last_own
 def test_exact_local_token_does_not_wait_for_remote_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = runtime.Target(
+    target = roster.Target(
         alias="codex@m1:parser:alpha",
         provider="codex",
         device="m1",
@@ -251,25 +251,25 @@ def test_exact_local_token_does_not_wait_for_remote_discovery(
     expected = {"status": "TRANSPORT_ACCEPTED"}
     state_root = tmp_path / "state"
     monkeypatch.setattr(
-        runtime,
+        roster,
         "_local_discovery",
         lambda _root, *, handle=None: ([target] if handle == target.session_key else [], True),
     )
     monkeypatch.setattr(
-        runtime,
+        roster,
         "_remote_discovery",
         lambda *_a, **_: pytest.fail("exact local delivery queried remote peers"),
     )
-    monkeypatch.setattr(runtime, "_send_local_target", lambda *args, **kwargs: expected)
+    monkeypatch.setattr(sending, "_send_local_target", lambda *args, **kwargs: expected)
 
     token = local_token(state_root, target.session_key, target.generation)
-    assert runtime.send(state_root, source, token, "synthetic probe") == expected
+    assert sending.send(state_root, source, token, "synthetic probe") == expected
 
 
 def test_recipient_refuses_incomplete_remote_discovery_before_intent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = runtime.Target(
+    target = roster.Target(
         alias="claude@m1:parser:alpha",
         provider="claude",
         device="m1",
@@ -285,18 +285,18 @@ def test_recipient_refuses_incomplete_remote_discovery_before_intent(
         cwd=str(tmp_path),
         pid=os.getpid(),
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([target], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], False))
+    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([target], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], False))
 
     with pytest.raises(ChatError, match="discovery is incomplete"):
-        runtime.send(tmp_path / "state", source, "claude parser", "synthetic probe")
+        sending.send(tmp_path / "state", source, "claude parser", "synthetic probe")
     assert IntentStore(tmp_path / "state").intents() == []
 
 
 def test_remote_token_send_probes_only_the_pinned_node(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = runtime.Target(
+    target = roster.Target(
         alias="claude@m2:parser:beta",
         provider="claude",
         device="m2",
@@ -314,19 +314,19 @@ def test_remote_token_send_probes_only_the_pinned_node(
         cwd=str(tmp_path),
         pid=os.getpid(),
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([], True))
     monkeypatch.setattr(
-        runtime,
+        roster,
         "_remote_discovery",
         lambda *_a, **_: pytest.fail("a token send must never fan out to unrelated nodes"),
     )
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": "100.64.0.10"}),
     )
-    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *args, **kwargs: ([target], True))
-    monkeypatch.setattr(runtime, "canonical_source_alias", lambda *_, **__: source.alias)
+    monkeypatch.setattr(roster, "_remote_node_targets", lambda *args, **kwargs: ([target], True))
+    monkeypatch.setattr(sending, "canonical_source_alias", lambda *_, **__: source.alias)
     responses: list[dict[str, object]] = []
 
     def send_remote(
@@ -343,10 +343,10 @@ def test_remote_token_send_probes_only_the_pinned_node(
         responses.append(response)
         return response
 
-    monkeypatch.setattr(runtime, "request_tailnet", send_remote)
+    monkeypatch.setattr(wire, "request_tailnet", send_remote)
 
     token = remote_token("nOwner", target.session_key, target.generation)
-    result = runtime.send(tmp_path / "state", source, token, "synthetic probe")
+    result = sending.send(tmp_path / "state", source, token, "synthetic probe")
     assert result["to"] == target.alias
     assert len(responses) == 1
 
@@ -354,7 +354,7 @@ def test_remote_token_send_probes_only_the_pinned_node(
 def test_exact_alias_local_target_sends_after_complete_global_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = runtime.Target(
+    target = roster.Target(
         alias="claude@m1:parser:alpha",
         provider="claude",
         device="m1",
@@ -374,11 +374,11 @@ def test_exact_alias_local_target_sends_after_complete_global_resolution(
         pid=os.getpid(),
     )
     expected = {"status": "TRANSPORT_ACCEPTED", "to": target.alias}
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _: ([target], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
-    monkeypatch.setattr(runtime, "_send_local_target", lambda *args, **kwargs: expected)
+    monkeypatch.setattr(roster, "_local_discovery", lambda _: ([target], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
+    monkeypatch.setattr(sending, "_send_local_target", lambda *args, **kwargs: expected)
 
-    assert runtime.send(tmp_path / "state", source, target.alias, "synthetic probe") == expected
+    assert sending.send(tmp_path / "state", source, target.alias, "synthetic probe") == expected
 
 
 def test_shared_codex_config_with_distinct_hooks_fails_before_second_setup(
@@ -500,15 +500,15 @@ def test_optional_delivery_mode_preserves_legacy_local_health_shape(
         "alias": route.alias,
     }
 
-    monkeypatch.setattr(runtime, "request_socket", lambda *args, **kwargs: baseline)
-    legacy = runtime._local_target(tmp_path / "state", route)
+    monkeypatch.setattr(wire, "request_socket", lambda *args, **kwargs: baseline)
+    legacy = roster._local_target(tmp_path / "state", route)
 
     assert legacy is not None
     assert legacy.delivery_mode is None
 
     extended = {**baseline, "delivery_mode": "codex_experimental_queue"}
-    monkeypatch.setattr(runtime, "request_socket", lambda *args, **kwargs: extended)
-    observed = runtime._local_target(tmp_path / "state", route)
+    monkeypatch.setattr(wire, "request_socket", lambda *args, **kwargs: extended)
+    observed = roster._local_target(tmp_path / "state", route)
 
     assert observed is not None
     assert observed.delivery_mode == "codex_experimental_queue"

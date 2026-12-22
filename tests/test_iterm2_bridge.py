@@ -15,7 +15,7 @@ from uuid import uuid4
 import pytest
 
 from cross_agent_chat import iterm2_bridge as bridge
-from cross_agent_chat import runtime
+from cross_agent_chat import ownership
 from cross_agent_chat.core import CodexClient, Inbox, ProcessFacts, Registry, Route, atomic_bytes
 
 
@@ -255,6 +255,6 @@ def test_only_the_provider_or_its_foreground_sleep_inhibitor_can_own_input(
     )
     monkeypatch.setattr(bridge, "_foreground", lambda pid, tty: pid == 20 and foreground)
     monkeypatch.setattr(os, "getpgid", {20: 10, 21: group}.__getitem__)
-    monkeypatch.setattr(runtime, "_hook_invoker_binary", lambda pid: Path(executable))
+    monkeypatch.setattr(ownership, "_hook_invoker_binary", lambda pid: Path(executable))
     monkeypatch.setattr(bridge, "process_facts", lambda pid: ProcessFacts(parent, 1, 0))
     assert bridge._foreground_job(route, str(job), "/dev/ttys012") is expected

@@ -25,7 +25,7 @@ import pytest
 import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
-from cross_agent_chat import __version__, cli, runtime
+from cross_agent_chat import __version__, cli, couriers
 from cross_agent_chat.cli import parser
 from cross_agent_chat.codex import CodexCourier
 from cross_agent_chat.core import ChatError, Registry, Route
@@ -74,7 +74,7 @@ def test_claude_session_start_preserves_inbox_hook_output() -> None:
 
 
 def test_registration_hooks_cover_the_courier_startup_budget() -> None:
-    assert REGISTRATION_HOOK_TIMEOUT_SECONDS > runtime.COURIER_STARTUP_SECONDS
+    assert REGISTRATION_HOOK_TIMEOUT_SECONDS > couriers.COURIER_STARTUP_SECONDS
     executable = Path("/opt/cross-agent-chat")
     for provider in ("claude", "devin"):
         group = _hook_group(executable, provider, "studio", "SessionStart")
@@ -5350,7 +5350,7 @@ def test_verify_requires_loaded_responsive_background_broker(
         ),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda *_args, **_kwargs: {
             "schema_version": 1,
             "status": "READY",
@@ -5386,7 +5386,7 @@ def test_broker_health_rejects_spawn_scheduled_job_with_orphan_ready_response(
         requested = True
         return {"schema_version": 1, "status": "READY"}
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", ready)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", ready)
 
     assert not installer.broker_is_healthy()
     assert not requested
@@ -5414,7 +5414,7 @@ def test_previous_broker_health_accepts_legacy_response_only_from_launchd_pid(
 
     monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda *_args, **_kwargs: {"schema_version": 1, "status": "READY"},
     )
 
@@ -5442,7 +5442,7 @@ def test_previous_broker_health_accepts_same_program_legacy_response(
 
     monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda *_args, **_kwargs: {"schema_version": 1, "status": "READY"},
     )
 
@@ -5484,7 +5484,7 @@ def test_previous_broker_health_binds_rich_version_to_predecessor_program(
         }
 
     monkeypatch.setattr("cross_agent_chat.install.subprocess.run", run)
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
 
     assert installer._previous_broker_is_healthy()
     response_version = "0.1.0"
@@ -5537,13 +5537,13 @@ def test_broker_health_uses_bounded_ten_second_local_request(
             "module_path": str(module),
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
 
     assert installer.broker_is_healthy()
     assert len(timeouts) == 1
     assert 9.0 < timeouts[0] <= BROKER_HEALTH_REQUEST_TIMEOUT_SECONDS
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda *_args, **_kwargs: {
             "schema_version": 1,
             "status": "READY",
@@ -5619,7 +5619,7 @@ def test_predecessor_health_wait_uses_one_request_per_iteration_and_total_deadli
         lambda **_kwargs: BrokerService(pid=4242, program=tmp_path / "previous/bin/chat"),
     )
     monkeypatch.setattr(installer, "_local_broker_listener_pid", lambda **_kwargs: 4242)
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
 
     assert not installer._wait_for_previous_broker_health()
     assert now == pytest.approx(BROKER_HEALTH_WAIT_SECONDS)

@@ -18,7 +18,8 @@ from uuid import uuid4
 import pytest
 
 import cross_agent_chat.tailnet_broker as tailnet_broker_module
-from cross_agent_chat import __version__, runtime, tailnet
+from cross_agent_chat import __version__, roster, sending, tailnet
+from cross_agent_chat import wire as wire_module
 from cross_agent_chat.cli import parser
 from cross_agent_chat.core import (
     MAX_MESSAGE_BYTES,
@@ -30,16 +31,13 @@ from cross_agent_chat.core import (
     bounded_message,
     session_key,
 )
+from cross_agent_chat.couriers import ACCEPT_TIMEOUT_SECONDS
 from cross_agent_chat.recipient import remote_token
-from cross_agent_chat.runtime import (
-    ACCEPT_TIMEOUT_SECONDS,
+from cross_agent_chat.roster import BROKER_CAPACITY_REFUSAL, Target
+from cross_agent_chat.sending import (
     AUTHORIZE_TIMEOUT_SECONDS,
-    BROKER_CAPACITY_REFUSAL,
-    MAX_FRAME_BYTES,
-    Target,
     authorize_remote,
     receive_remote,
-    request_tailnet,
     send,
     wrapped_message,
 )
@@ -61,6 +59,7 @@ from cross_agent_chat.tailnet_broker import (
     serve_broker_connection,
 )
 from cross_agent_chat.transport import remote_envelope
+from cross_agent_chat.wire import MAX_FRAME_BYTES, request_tailnet
 
 
 def test_tailnet_discovery_returns_only_online_ipv4_nodes() -> None:
@@ -241,7 +240,7 @@ def test_remote_title_must_be_a_valid_name() -> None:
     payload = {"schema_version": 1, "peers": [_remote_peer(title="bad\nname")]}
 
     with pytest.raises(ChatError, match="remote title"):
-        runtime._targets_from_tailnet(
+        roster._targets_from_tailnet(
             "100.64.0.1",
             payload,
         )
@@ -985,7 +984,7 @@ def test_remote_receive_requires_source_authorization_before_provider_effect(
     )
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda *_args, **_kwargs: {"schema_version": 1, "status": "DENIED"},
     )
 
@@ -1001,7 +1000,7 @@ def test_remote_receive_requires_source_authorization_before_provider_effect(
             }
         pytest.fail("provider delivery ran before source authorization")
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", provider_boundary)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", provider_boundary)
 
     response = receive_remote(tmp_path, envelope, "100.64.0.11")
     assert response["status"] == "PRE_EFFECT_REJECTED"
@@ -1064,14 +1063,14 @@ def test_remote_receive_routes_registered_codex_original_to_its_helper(
         message="hello",
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery",
+        "cross_agent_chat.roster._local_discovery",
         lambda _root, *, handle=None: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda _address, payload, **_: (
             {key: value for key, value in payload.items() if key != "operation"}
             | {"status": "AUTHORIZED"}
@@ -1079,7 +1078,7 @@ def test_remote_receive_routes_registered_codex_original_to_its_helper(
     )
 
     def accept(path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
-        assert path == runtime.socket_path(tmp_path, helper)
+        assert path == wire_module.socket_path(tmp_path, helper)
         assert payload["generation"] == helper.generation
         return {
             "schema_version": 1,
@@ -1089,7 +1088,7 @@ def test_remote_receive_routes_registered_codex_original_to_its_helper(
             "provider": "codex",
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", accept)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", accept)
 
     assert receive_remote(tmp_path, envelope, "100.64.0.11") == {
         "schema_version": 1,
@@ -1143,7 +1142,7 @@ def test_remote_receive_authorization_spend_shrinks_the_accept_budget(
         message="hello",
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery",
+        "cross_agent_chat.roster._local_discovery",
         lambda _root, *, handle=None: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
@@ -1174,8 +1173,8 @@ def test_remote_receive_authorization_spend_shrinks_the_accept_budget(
             "provider": "codex",
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", authorize)
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", accept)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", authorize)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", accept)
 
     assert receive_remote(tmp_path, envelope, "100.64.0.11")["status"] == "TRANSPORT_ACCEPTED"
     assert authorize_timeouts == [AUTHORIZE_TIMEOUT_SECONDS]
@@ -1204,7 +1203,7 @@ def test_remote_receive_spent_budget_refuses_before_any_accept(
         message="hello",
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery",
+        "cross_agent_chat.roster._local_discovery",
         lambda _root, *, handle=None: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
@@ -1227,8 +1226,8 @@ def test_remote_receive_spent_budget_refuses_before_any_accept(
         accept_timeouts.append(timeout)
         raise ChatError("session courier is unavailable before delivery")
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", authorize)
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", accept)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", authorize)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", accept)
 
     assert receive_remote(tmp_path, envelope, "100.64.0.11")["status"] == "PRE_EFFECT_REJECTED"
     assert accept_timeouts and accept_timeouts[0] <= 0.0
@@ -1269,20 +1268,20 @@ def test_remote_claude_receipt_uses_fresh_discovery_alias_after_rename(
         message="fresh independent work",
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery",
+        "cross_agent_chat.roster._local_discovery",
         lambda _root, *, handle=None: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda _address, payload, **_: (
             {key: value for key, value in payload.items() if key != "operation"}
             | {"status": "AUTHORIZED"}
         ),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_socket",
+        "cross_agent_chat.wire.request_socket",
         lambda _path, payload, **_: {
             "schema_version": 1,
             "event_id": payload["event_id"],
@@ -1369,8 +1368,8 @@ def test_remote_send_uses_tailnet_broker_without_ssh_configuration(
             "provider": "claude",
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.tailnet_identity", identity)
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.tailnet.tailnet_identity", identity)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
     source = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -1379,7 +1378,7 @@ def test_remote_send_uses_tailnet_broker_without_ssh_configuration(
         pid=os.getpid(),
     )
     Registry(tmp_path).upsert(source)
-    monkeypatch.setattr(runtime, "request_socket", _healthy_source_courier(source))
+    monkeypatch.setattr(wire_module, "request_socket", _healthy_source_courier(source))
 
     result = send(tmp_path, source, target_alias, "hello")
 
@@ -1429,11 +1428,11 @@ def test_exact_token_send_never_waits_on_a_silent_unrelated_peer(
         }
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nSilent": silent, "nOwner": owner}),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
-    monkeypatch.setattr("cross_agent_chat.runtime.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 8.0)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.roster.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 8.0)
     source = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -1503,11 +1502,11 @@ def test_exact_token_send_ignores_a_clone_claimant_on_another_node(
         }
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": first, "nClone": clone}),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
-    monkeypatch.setattr("cross_agent_chat.runtime.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 8.0)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.roster.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 8.0)
     source = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -1552,14 +1551,14 @@ def test_a_node_that_never_answers_marks_discovery_incomplete(
         return {"schema_version": 1, "peers": [peer]}
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": owner, "nLaggard": laggard}),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
-    monkeypatch.setattr("cross_agent_chat.runtime.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 4.0)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.roster.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 4.0)
 
     try:
-        targets, complete = runtime._remote_discovery(tmp_path)
+        targets, complete = roster._remote_discovery(tmp_path)
     finally:
         release.set()
 
@@ -1608,11 +1607,11 @@ def test_alias_send_still_waits_on_silent_unrelated_peer(
         }
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nSilent": silent, "nOwner": owner}),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
-    monkeypatch.setattr("cross_agent_chat.runtime.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 4.0)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.roster.REMOTE_DISCOVERY_TIMEOUT_SECONDS", 4.0)
     source = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -1621,7 +1620,7 @@ def test_alias_send_still_waits_on_silent_unrelated_peer(
         pid=os.getpid(),
     )
     Registry(tmp_path).upsert(source)
-    monkeypatch.setattr(runtime, "request_socket", _healthy_source_courier(source))
+    monkeypatch.setattr(wire_module, "request_socket", _healthy_source_courier(source))
 
     started = time.monotonic()
     try:
@@ -1664,10 +1663,10 @@ def test_exact_token_send_is_refused_when_attested_generation_is_stale(
         pytest.fail("a stale selection must not reach the receive boundary")
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": owner}),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
     source = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -1719,10 +1718,10 @@ def test_remote_claude_diagnostic_is_body_free_and_marks_one_unknown(
         }
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nNodeA": address}),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
     source = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -1731,7 +1730,7 @@ def test_remote_claude_diagnostic_is_body_free_and_marks_one_unknown(
         pid=os.getpid(),
     )
     Registry(tmp_path).upsert(source)
-    monkeypatch.setattr(runtime, "request_socket", _healthy_source_courier(source))
+    monkeypatch.setattr(wire_module, "request_socket", _healthy_source_courier(source))
 
     with pytest.raises(UnknownDeliveryError, match="claude_helper_timeout") as error:
         send(tmp_path, source, target_alias, "private message body")
@@ -1773,13 +1772,13 @@ def test_remote_receiver_forwards_only_exact_claude_diagnostic(
         message="private message body",
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery",
+        "cross_agent_chat.roster._local_discovery",
         lambda _root, *, handle=None: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda _address, payload, **_: (
             {key: value for key, value in payload.items() if key != "operation"}
             | {"status": "AUTHORIZED"}
@@ -1793,13 +1792,13 @@ def test_remote_receiver_forwards_only_exact_claude_diagnostic(
         "diagnostic": "claude_helper_timeout",
     }
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_socket", lambda *_args, **_kwargs: valid_response
+        "cross_agent_chat.wire.request_socket", lambda *_args, **_kwargs: valid_response
     )
 
     assert receive_remote(tmp_path, envelope, "100.64.0.11") == valid_response
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_socket",
+        "cross_agent_chat.wire.request_socket",
         lambda *_args, **_kwargs: {**valid_response, "extra": "reject"},
     )
     with pytest.raises(UnknownDeliveryError, match="remote delivery state is unknown"):
@@ -1843,10 +1842,10 @@ def test_remote_pre_effect_rejection_is_safe_and_does_not_block_fresh_send(
         }
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nNodeA": address}),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
     source = Route.create(
         provider="codex",
         session_id=str(uuid4()),
@@ -1855,7 +1854,7 @@ def test_remote_pre_effect_rejection_is_safe_and_does_not_block_fresh_send(
         pid=os.getpid(),
     )
     Registry(tmp_path).upsert(source)
-    monkeypatch.setattr(runtime, "request_socket", _healthy_source_courier(source))
+    monkeypatch.setattr(wire_module, "request_socket", _healthy_source_courier(source))
 
     with pytest.raises(ChatError, match="remote target rejected") as caught:
         send(tmp_path, source, target_alias, "hello")
@@ -1863,7 +1862,7 @@ def test_remote_pre_effect_rejection_is_safe_and_does_not_block_fresh_send(
     intent = IntentStore(tmp_path).intents()[0]
     assert str(caught.value) == (
         "remote target rejected the message before provider effect: "
-        f"{runtime.REMOTE_LEGACY_REFUSAL}; nothing was delivered; "
+        f"{sending.REMOTE_LEGACY_REFUSAL}; nothing was delivered; "
         f"event {intent.event_id}"
     )
     assert intent.status == "PRE_EFFECT_REJECTED"
@@ -1911,7 +1910,7 @@ def test_remote_receiver_sanitizes_pre_effect_provider_error(
         message="hello",
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery",
+        "cross_agent_chat.roster._local_discovery",
         lambda _root, *, handle=None: (
             ([public_target] if handle == public_target.session_key else [], True)
         ),
@@ -1922,9 +1921,9 @@ def test_remote_receiver_sanitizes_pre_effect_provider_error(
             "status": "AUTHORIZED"
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", authorize)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", authorize)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_socket",
+        "cross_agent_chat.wire.request_socket",
         lambda *_args, **_kwargs: {
             "schema_version": 1,
             "event_id": event_id,
@@ -1941,7 +1940,7 @@ def test_remote_receiver_sanitizes_pre_effect_provider_error(
         "event_id": event_id,
         "status": "PRE_EFFECT_REJECTED",
         "provider": "codex",
-        "error": runtime.REMOTE_COURIER_REFUSAL,
+        "error": sending.REMOTE_COURIER_REFUSAL,
     }
 
 
@@ -1980,14 +1979,14 @@ def test_remote_send_surfaces_allowlisted_courier_reason(
         cwd=target.cwd,
         pid=target.pid,
     )
-    original_local_discovery = runtime._local_discovery
+    original_local_discovery = roster._local_discovery
 
     def select_targets(root: Path, *, handle: str | None = None) -> tuple[list[Target], bool]:
         if root == receiver_root:
             return [public_target], True
         return original_local_discovery(root, handle=handle)
 
-    monkeypatch.setattr("cross_agent_chat.runtime._local_discovery", select_targets)
+    monkeypatch.setattr("cross_agent_chat.roster._local_discovery", select_targets)
     sender_address = "100.64.0.10"
     receiver_address = "100.64.0.11"
 
@@ -2034,14 +2033,14 @@ def test_remote_send_surfaces_allowlisted_courier_reason(
         }
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id="nSelf",
             peers={"nSelf": sender_address, "nNodeA": receiver_address},
         ),
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", request)
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", courier)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", courier)
 
     with pytest.raises(ChatError, match="session courier is still bootstrapping") as caught:
         send(sender_root, source, target.alias, "hello")
@@ -2109,16 +2108,16 @@ def test_remote_receive_probes_only_the_addressed_generation(
             return [], True
         return [public_target], True
 
-    monkeypatch.setattr("cross_agent_chat.runtime._local_discovery", scoped)
+    monkeypatch.setattr("cross_agent_chat.roster._local_discovery", scoped)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda _address, payload, **_: (
             {key: value for key, value in payload.items() if key != "operation"}
             | {"status": "AUTHORIZED"}
         ),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_socket",
+        "cross_agent_chat.wire.request_socket",
         lambda _path, payload, **_: {
             "schema_version": 1,
             "event_id": payload["event_id"],
@@ -2145,7 +2144,7 @@ def test_remote_receive_with_no_matching_generation_probes_nothing(
         message="hello",
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery",
+        "cross_agent_chat.roster._local_discovery",
         lambda *_a, **_k: pytest.fail("discovery ran without a generation match"),
     )
 
@@ -2159,14 +2158,14 @@ def test_remote_node_targets_reports_broker_capacity_precisely(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A decided capacity refusal is not 'unavailable or changed'."""
-    monkeypatch.setattr(runtime, "request_tailnet", lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL))
+    monkeypatch.setattr(
+        wire_module, "request_tailnet", lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL)
+    )
 
     with pytest.raises(ChatError) as caught:
         # The short deadline leaves no room for a retry, so a broker that stays
         # at capacity raises the precise refusal once the budget is spent.
-        runtime._remote_node_targets(
-            "100.64.0.10", deadline=time.monotonic() + 1.0, handle="f" * 64
-        )
+        roster._remote_node_targets("100.64.0.10", deadline=time.monotonic() + 1.0, handle="f" * 64)
 
     assert str(caught.value) == (
         "recipient broker is at capacity; nothing was delivered; send again"
@@ -2177,10 +2176,12 @@ def test_remote_discovery_treats_broker_capacity_as_incomplete_not_fatal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(runtime, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 1.0)
-    monkeypatch.setattr(runtime, "request_tailnet", lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL))
+    monkeypatch.setattr(roster, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(
+        wire_module, "request_tailnet", lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL)
+    )
 
-    assert runtime._remote_discovery(
+    assert roster._remote_discovery(
         tmp_path, identity=TailnetIdentity(self_node_id="nSelf", peers={"nA": "100.64.0.10"})
     ) == ([], False)
 
@@ -2200,16 +2201,16 @@ def test_remote_token_send_names_broker_capacity_instead_of_unavailable(
     handle = "a" * 64
     generation = str(uuid4())
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": "100.64.0.10"}),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL),
     )
     # Keep the retry budget short: a broker that stays at capacity must surface
     # the precise refusal once the send's discovery budget is exhausted.
-    monkeypatch.setattr(runtime, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(roster, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 1.0)
 
     with pytest.raises(ChatError) as caught:
         send(tmp_path, source, remote_token("nOwner", handle, generation), "hello")
@@ -2266,9 +2267,9 @@ def test_remote_send_retries_broker_capacity_then_delivers(
             "provider": "claude",
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    monkeypatch.setattr(wire_module, "request_tailnet", broker)
 
-    response = runtime._send_remote_target(
+    response = sending._send_remote_target(
         tmp_path,
         source,
         target,
@@ -2297,10 +2298,10 @@ def test_remote_send_still_refused_at_deadline_fails_pre_effect(
         calls.append(payload)
         return dict(BROKER_CAPACITY_REFUSAL)
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    monkeypatch.setattr(wire_module, "request_tailnet", broker)
 
     with pytest.raises(ChatError) as caught:
-        runtime._send_remote_target(
+        sending._send_remote_target(
             tmp_path,
             source,
             target,
@@ -2329,10 +2330,10 @@ def test_remote_send_treats_silent_broker_close_as_unknown_without_retry(
         calls.append(payload)
         raise UnknownDeliveryError("peer closed connection without a response")
 
-    monkeypatch.setattr(runtime, "request_tailnet", closing)
+    monkeypatch.setattr(wire_module, "request_tailnet", closing)
 
     with pytest.raises(UnknownDeliveryError):
-        runtime._send_remote_target(
+        sending._send_remote_target(
             tmp_path,
             source,
             target,
@@ -2372,9 +2373,9 @@ def test_remote_node_targets_retries_capacity_then_returns_targets(
             ],
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    monkeypatch.setattr(wire_module, "request_tailnet", broker)
 
-    targets, complete = runtime._remote_node_targets("100.64.0.10", node_id="nOwner")
+    targets, complete = roster._remote_node_targets("100.64.0.10", node_id="nOwner")
 
     assert complete
     assert [t.alias for t in targets] == ["claude@peer:api:a1"]
@@ -2396,7 +2397,7 @@ def test_remote_send_deadline_dying_in_the_retry_pause_ends_decided(
         calls.append(payload)
         return dict(BROKER_CAPACITY_REFUSAL)
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    monkeypatch.setattr(wire_module, "request_tailnet", broker)
 
     def burning_pause(_deadline: float, delay: float) -> float | None:
         # The sleep itself spends the rest of this send's deadline, so the
@@ -2404,10 +2405,10 @@ def test_remote_send_deadline_dying_in_the_retry_pause_ends_decided(
         time.sleep(0.6)
         return delay
 
-    monkeypatch.setattr(runtime, "_pre_effect_retry_pause", burning_pause)
+    monkeypatch.setattr(wire_module, "_pre_effect_retry_pause", burning_pause)
 
     with pytest.raises(ChatError) as caught:
-        runtime._send_remote_target(
+        sending._send_remote_target(
             tmp_path,
             source,
             target,
@@ -2430,19 +2431,19 @@ def test_remote_node_targets_deadline_dying_in_the_pause_stays_precise(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pause that consumes the deadline still reports the proven refusal."""
-    monkeypatch.setattr(runtime, "request_tailnet", lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL))
+    monkeypatch.setattr(
+        wire_module, "request_tailnet", lambda *_a, **_k: dict(BROKER_CAPACITY_REFUSAL)
+    )
 
     def burning_pause(_deadline: float, delay: float) -> float | None:
         # The sleep itself spends the rest of the discovery deadline.
         time.sleep(0.6)
         return delay
 
-    monkeypatch.setattr(runtime, "_pre_effect_retry_pause", burning_pause)
+    monkeypatch.setattr(wire_module, "_pre_effect_retry_pause", burning_pause)
 
     with pytest.raises(ChatError) as caught:
-        runtime._remote_node_targets(
-            "100.64.0.10", deadline=time.monotonic() + 0.5, handle="f" * 64
-        )
+        roster._remote_node_targets("100.64.0.10", deadline=time.monotonic() + 0.5, handle="f" * 64)
 
     assert str(caught.value) == (
         "recipient broker is at capacity; nothing was delivered; send again"
@@ -2457,11 +2458,11 @@ def test_wrapped_message_limit_rejects_before_intent_creation(
     generation = str(uuid4())
 
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.tailnet_identity",
+        "cross_agent_chat.tailnet.tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nNodeA": address}),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.request_tailnet",
+        "cross_agent_chat.wire.request_tailnet",
         lambda _address, payload, **_kwargs: _complete_roster(
             payload,
             [
@@ -2485,7 +2486,7 @@ def test_wrapped_message_limit_rejects_before_intent_creation(
         pid=os.getpid(),
     )
     Registry(tmp_path).upsert(source)
-    monkeypatch.setattr(runtime, "request_socket", _healthy_source_courier(source))
+    monkeypatch.setattr(wire_module, "request_socket", _healthy_source_courier(source))
 
     with pytest.raises(ChatError, match="16 KiB"):
         send(tmp_path, source, target_alias, "x" * (16 * 1024))
@@ -2631,8 +2632,8 @@ def test_broker_receive_preserves_proven_rejection_and_post_write_uncertainty(
         effects.append("possible provider write")
         raise UnknownDeliveryError("destination receipt missing")
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", authorize)
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", courier)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", authorize)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", courier)
     monkeypatch.setattr(
         tailnet_broker_module,
         "read_frame",
@@ -2660,9 +2661,9 @@ def test_broker_receive_preserves_proven_rejection_and_post_write_uncertainty(
                 "status": "PRE_EFFECT_REJECTED",
                 "provider": "codex",
                 "error": (
-                    runtime.REMOTE_SOURCE_AUTHORIZATION_FAILURE
+                    sending.REMOTE_SOURCE_AUTHORIZATION_FAILURE
                     if stage == "authorize_pre"
-                    else runtime.REMOTE_COURIER_ADMISSION_FAILURE
+                    else sending.REMOTE_COURIER_ADMISSION_FAILURE
                 ),
             }
         ]
@@ -2726,7 +2727,7 @@ def test_a_real_authorization_refusal_reaches_the_receiver_as_a_decided_rejectio
         generation=target.generation,
         message="hello",
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.request_tailnet", lambda *_a, **_k: refusal)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", lambda *_a, **_k: refusal)
 
     def provider_boundary(
         _path: Path, payload: dict[str, object], **_: object
@@ -2740,7 +2741,7 @@ def test_a_real_authorization_refusal_reaches_the_receiver_as_a_decided_rejectio
             }
         pytest.fail("provider delivery ran after a decided authorization refusal")
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", provider_boundary)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", provider_boundary)
 
     response = receive_remote(tmp_path, envelope, "100.64.0.11")
 
@@ -2914,14 +2915,14 @@ def _loaded_broker(
         except ChatError as error:
             raise UnknownDeliveryError("Tailnet delivery state is unknown") from error
 
-    monkeypatch.setattr(runtime, "request_socket", couriers)
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
+    monkeypatch.setattr(wire_module, "request_socket", couriers)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nBroker": "100.64.0.11"}),
     )
-    monkeypatch.setattr(runtime, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", requester_budget_seconds)
+    monkeypatch.setattr(roster, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", requester_budget_seconds)
     handle = session_key(target.provider, target.session_id)
     token = remote_token("nBroker", handle, target.generation)
     return requester_root, source, target, handle, token, calls
@@ -2941,10 +2942,10 @@ def test_send_to_an_exact_handle_does_not_wait_for_a_full_loaded_roster(
 
     assert result["status"] == "TRANSPORT_ACCEPTED"
     peers_calls = [payload for payload in calls if payload.get("operation") == "peers"]
-    assert peers_calls == [{**runtime.PEERS_REQUEST, "handle": handle}]
+    assert peers_calls == [{**roster.PEERS_REQUEST, "handle": handle}]
     # Counterexample on the same fixture: the un-bound roster query still
     # outlives the requester budget and reports incomplete.
-    discovered, complete = runtime._remote_discovery(tmp_path)
+    discovered, complete = roster._remote_discovery(tmp_path)
     assert discovered == []
     assert complete is False
 
@@ -2964,7 +2965,7 @@ def test_handle_bound_roster_query_is_empty_for_an_unowned_handle(
     def forbidden(_path: Path, _payload: dict[str, object], **_: object) -> dict[str, object]:
         pytest.fail("an unowned handle must not trigger any courier probe")
 
-    monkeypatch.setattr(runtime, "request_socket", forbidden)
+    monkeypatch.setattr(wire_module, "request_socket", forbidden)
 
     answer = handle_broker_request(
         tmp_path,
@@ -2974,8 +2975,8 @@ def test_handle_bound_roster_query_is_empty_for_an_unowned_handle(
 
     assert answer == {"schema_version": 1, "peers": []}
 
-    monkeypatch.setattr(runtime, "request_tailnet", lambda *_a, **_k: answer)
-    targets, complete = runtime._remote_node_targets("100.64.0.10", handle="f" * 64)
+    monkeypatch.setattr(wire_module, "request_tailnet", lambda *_a, **_k: answer)
+    targets, complete = roster._remote_node_targets("100.64.0.10", handle="f" * 64)
     assert targets == []
     assert complete is False  # No node-wide coverage was negotiated.
 
@@ -3004,11 +3005,11 @@ def test_handle_bound_roster_query_still_drops_a_route_that_fails_validation(
             "alias": route.alias,
         }
 
-    monkeypatch.setattr(runtime, "request_socket", stale_generation)
+    monkeypatch.setattr(wire_module, "request_socket", stale_generation)
 
     answer = handle_broker_request(
         tmp_path,
-        {**runtime.PEERS_REQUEST, "handle": handle},
+        {**roster.PEERS_REQUEST, "handle": handle},
         "100.64.0.10",
     )
 
@@ -3041,9 +3042,9 @@ def test_exact_token_send_refuses_when_the_handle_moved_to_another_node(
             return {"schema_version": 1, "peers": [] if address == "100.64.0.11" else [peer]}
         pytest.fail("a refused send must not reach the receive boundary")
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    monkeypatch.setattr(wire_module, "request_tailnet", broker)
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id="nSelf",
@@ -3080,13 +3081,13 @@ def test_native_revalidation_refusal_does_not_invent_an_external_broker_cause(
     )
     Registry(tmp_path).upsert(source)
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": "100.64.0.11"}),
     )
-    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *_args, **_kwargs: ([], complete))
+    monkeypatch.setattr(roster, "_remote_node_targets", lambda *_args, **_kwargs: ([], complete))
     monkeypatch.setattr(
-        runtime,
+        sending,
         "_send_remote_target",
         lambda *_args, **_kwargs: pytest.fail("unverified identity reached the effect boundary"),
     )
@@ -3139,10 +3140,10 @@ def test_remote_queue_full_preserves_old_and_current_provider_wording(
         message="new harmless task",
     )
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda _root, *, handle=None: ([public_target], True)
+        roster, "_local_discovery", lambda _root, *, handle=None: ([public_target], True)
     )
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_tailnet",
         lambda _address, payload, **_: (
             {key: value for key, value in payload.items() if key != "operation"}
@@ -3156,7 +3157,7 @@ def test_remote_queue_full_preserves_old_and_current_provider_wording(
         "provider": "devin",
         "error": reason,
     }
-    monkeypatch.setattr(runtime, "request_socket", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr(wire_module, "request_socket", lambda *_args, **_kwargs: response)
     assert receive_remote(tmp_path, envelope, "100.64.0.11") == response
 
 
@@ -3172,16 +3173,16 @@ def test_a_silent_mac_that_ran_cac_before_still_blocks_sending_by_name(
     )
 
     def refused(*_args: object, **_kwargs: object) -> NoReturn:
-        raise runtime.BrokerNotRunning("not running")
+        raise roster.BrokerNotRunning("not running")
 
-    monkeypatch.setattr(runtime, "_broker_is_reachable", lambda _address: False)
-    monkeypatch.setattr(runtime, "_remote_node_targets", refused)
+    monkeypatch.setattr(roster, "_broker_is_reachable", lambda _address: False)
+    monkeypatch.setattr(roster, "_remote_node_targets", refused)
     silent: list[str] = []
-    assert runtime._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
+    assert roster._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
     assert silent == []
 
-    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *_a, **_k: ([], True))
-    runtime._remote_discovery(tmp_path, identity=identity)
-    monkeypatch.setattr(runtime, "_remote_node_targets", refused)
-    assert not runtime._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
+    monkeypatch.setattr(roster, "_remote_node_targets", lambda *_a, **_k: ([], True))
+    roster._remote_discovery(tmp_path, identity=identity)
+    monkeypatch.setattr(roster, "_remote_node_targets", refused)
+    assert not roster._remote_discovery(tmp_path, identity=identity, unanswered=silent)[1]
     assert silent == ["studio"]

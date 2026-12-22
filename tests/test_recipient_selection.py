@@ -14,7 +14,8 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import codex, ownership, roster, sending, tailnet
+from cross_agent_chat import wire as wire_module
 from cross_agent_chat.core import (
     ChatError,
     IntentStore,
@@ -30,13 +31,8 @@ from cross_agent_chat.recipient import (
     parse_recipient_token,
     remote_token,
 )
-from cross_agent_chat.runtime import (
-    Target,
-    peers,
-    receive_remote,
-    send,
-    wrapped_message,
-)
+from cross_agent_chat.roster import Target, peers
+from cross_agent_chat.sending import receive_remote, send, wrapped_message
 from cross_agent_chat.tailnet import TailnetIdentity
 from cross_agent_chat.tailnet_broker import handle_broker_request
 from cross_agent_chat.transport import remote_envelope
@@ -287,14 +283,14 @@ def test_malformed_recipient_refuses_before_intent_or_provider_without_settling_
     def unexpected(*_args: object, **_kwargs: object) -> NoReturn:
         pytest.fail("malformed recipient reached discovery, intent admission or provider I/O")
 
-    for name in (
-        "_local_discovery",
-        "_remote_discovery",
-        "_begin_delivery",
-        "request_socket",
-        "request_tailnet",
+    for module, name in (
+        (roster, "_local_discovery"),
+        (roster, "_remote_discovery"),
+        (sending, "_begin_delivery"),
+        (wire_module, "request_socket"),
+        (wire_module, "request_tailnet"),
     ):
-        monkeypatch.setattr(runtime, name, unexpected)
+        monkeypatch.setattr(module, name, unexpected)
 
     with pytest.raises(ChatError) as refused:
         send(tmp_path, source, recipient, "new independent fixture request")
@@ -331,7 +327,7 @@ def test_sender_does_not_reclassify_downstream_unknown_after_valid_recipient_par
 
     def downstream(
         _root: Path,
-        _source: runtime.SourceIdentity,
+        _source: ownership.SourceIdentity,
         token: RecipientToken,
         _message: str,
         **_kwargs: object,
@@ -339,7 +335,7 @@ def test_sender_does_not_reclassify_downstream_unknown_after_valid_recipient_par
         selected.append(token)
         raise unknown
 
-    monkeypatch.setattr(runtime, f"_send_{scope}_token_target", downstream)
+    monkeypatch.setattr(sending, f"_send_{scope}_token_target", downstream)
     with pytest.raises(UnknownDeliveryError) as refused:
         send(tmp_path, source, recipient, "independent fixture request")
 
@@ -360,9 +356,9 @@ def _listing_fixture(
 ) -> tuple[Route, list[tuple[str, dict[str, object]]]]:
     local = _route(tmp_path, provider="claude", device="studio")
     calls: list[tuple[str, dict[str, object]]] = []
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: identity)
-    monkeypatch.setattr(runtime, "request_tailnet", _remote_wire(calls, rosters))
-    monkeypatch.setattr(runtime, "request_socket", _courier([local]))
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: identity)
+    monkeypatch.setattr(wire_module, "request_tailnet", _remote_wire(calls, rosters))
+    monkeypatch.setattr(wire_module, "request_socket", _courier([local]))
     return local, calls
 
 
@@ -394,7 +390,7 @@ def test_public_peers_mints_opaque_tokens_and_internal_keeps_raw_keys(
     assert remote_token_value.generation == remote_generation
     assert remote_token_value.node_id == OWNER_NODE
 
-    internal = runtime.broker_roster(tmp_path, handle=None, titles=False)
+    internal = roster.broker_roster(tmp_path, handle=None, titles=False)
     (internal_item,) = cast(list[dict[str, str]], internal["peers"])
     assert "handle" not in internal_item
     assert internal_item["session_key"] == session_key("claude", local.session_id)
@@ -469,9 +465,9 @@ def _remote_send_fixture(
     rosters: dict[str, list[dict[str, object]]],
 ) -> tuple[Route, list[tuple[str, dict[str, object]]]]:
     calls: list[tuple[str, dict[str, object]]] = []
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: identity)
-    monkeypatch.setattr(runtime, "request_tailnet", _remote_wire(calls, rosters))
-    monkeypatch.setattr(runtime, "request_socket", _courier([]))
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: identity)
+    monkeypatch.setattr(wire_module, "request_tailnet", _remote_wire(calls, rosters))
+    monkeypatch.setattr(wire_module, "request_socket", _courier([]))
     return _source(tmp_path), calls
 
 
@@ -586,7 +582,7 @@ def test_token_send_survives_another_callers_incomplete_discovery(
     local = _route(tmp_path, provider="claude", device="studio")
     source = _source(tmp_path)
     calls: list[tuple[str, dict[str, object]]] = []
-    monkeypatch.setattr(runtime, "request_socket", _courier([local, source]))
+    monkeypatch.setattr(wire_module, "request_socket", _courier([local, source]))
 
     identities = iter(
         [
@@ -595,7 +591,7 @@ def test_token_send_survives_another_callers_incomplete_discovery(
             _identity(peers={OWNER_NODE: OWNER}),
         ]
     )
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: next(identities))
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: next(identities))
 
     def wire(address: str, payload: dict[str, object], **_: object) -> dict[str, object]:
         calls.append((address, dict(payload)))
@@ -611,7 +607,7 @@ def test_token_send_survives_another_callers_incomplete_discovery(
             return _accepted(json.loads(str(payload["envelope"])))
         raise ChatError("unexpected wire operation")
 
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
 
     first = peers(tmp_path)
     (token_item,) = [
@@ -675,9 +671,9 @@ def test_local_token_send_delivers_to_the_exact_local_route(
     target = _route(tmp_path, provider="claude", device="studio")
     source = _source(tmp_path)
     accepts: list[dict[str, object]] = []
-    monkeypatch.setattr(runtime, "request_socket", _courier([target, source], accepts))
+    monkeypatch.setattr(wire_module, "request_socket", _courier([target, source], accepts))
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_tailnet",
         lambda *_args, **_kwargs: pytest.fail("local send touched the tailnet"),
     )
@@ -713,7 +709,7 @@ def test_local_decided_refusal_exposes_no_effect_and_original_event(
             }
         return healthy(path, payload, **kwargs)
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
     token = local_token(tmp_path, session_key("claude", target.session_id), target.generation)
     with pytest.raises(ChatError, match="nothing was delivered") as refused:
         send(tmp_path, source, token, "One distinct request")
@@ -729,13 +725,13 @@ def test_local_send_wires_exact_original_title_into_advisory(
     target = _route(tmp_path)
     profile = tmp_path / "profile"
     profile.mkdir()
-    identity = runtime.recipient_owner_identity("codex", os.getpid(), str(profile))[0]
+    identity = ownership.recipient_owner_identity("codex", os.getpid(), str(profile))[0]
     source = replace(_source(tmp_path), profile_root=str(profile), owner_identity=identity)
     Registry(tmp_path).upsert(source)
     accepts: list[dict[str, object]] = []
     reads: list[list[str]] = []
-    monkeypatch.setattr(runtime, "request_socket", _courier([target, source], accepts))
-    monkeypatch.setattr(runtime, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
+    monkeypatch.setattr(wire_module, "request_socket", _courier([target, source], accepts))
+    monkeypatch.setattr(ownership, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
 
     def titles(
         *, binary: Path, environment: dict[str, str], thread_ids: list[str], deadline: float
@@ -745,7 +741,7 @@ def test_local_send_wires_exact_original_title_into_advisory(
         reads.append(thread_ids)
         return {source.session_id: "D project review"}
 
-    monkeypatch.setattr(runtime, "native_thread_titles", titles)
+    monkeypatch.setattr(codex, "native_thread_titles", titles)
     token = local_token(tmp_path, session_key("claude", target.session_id), target.generation)
     assert send(tmp_path, source, token, "Keep the original.\n\nReturn its finding.")["status"] == (
         "TRANSPORT_ACCEPTED"
@@ -755,7 +751,7 @@ def test_local_send_wires_exact_original_title_into_advisory(
     body = str(accepted["message"])
     assert "Peer title (advisory): D project review\n" in body
     assert body.endswith("Keep the original.\n\nReturn its finding.")
-    reply = runtime._envelope_reply_token(body, source.alias, str(accepted["event_id"]), "claude")
+    reply = sending._envelope_reply_token(body, source.alias, str(accepted["event_id"]), "claude")
     assert reply is not None and reply.handle == session_key("codex", source.session_id)
 
 
@@ -764,11 +760,11 @@ def test_optional_title_read_cannot_extend_send_deadline(
 ) -> None:
     profile = tmp_path / "profile"
     profile.mkdir()
-    identity = runtime.recipient_owner_identity("codex", os.getpid(), str(profile))[0]
+    identity = ownership.recipient_owner_identity("codex", os.getpid(), str(profile))[0]
     source = replace(_source(tmp_path), profile_root=str(profile), owner_identity=identity)
     clock = [99.0]
     observed: list[float] = []
-    monkeypatch.setattr("cross_agent_chat.runtime.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("cross_agent_chat.wire.time.monotonic", lambda: clock[0])
 
     def resolve(*_args: object) -> Path:
         clock[0] = 100.5  # Executable lookup has spent the remaining send budget.
@@ -780,9 +776,9 @@ def test_optional_title_read_cannot_extend_send_deadline(
         observed.append(deadline)
         return {}
 
-    monkeypatch.setattr(runtime, "_courier_owner_binary", resolve)
-    monkeypatch.setattr(runtime, "native_thread_titles", titles)
-    assert runtime._source_display_title(tmp_path, source, 100.0) is None
+    monkeypatch.setattr(ownership, "_courier_owner_binary", resolve)
+    monkeypatch.setattr(codex, "native_thread_titles", titles)
+    assert sending._source_display_title(tmp_path, source, 100.0) is None
     assert observed == [100.0]
 
 
@@ -792,7 +788,7 @@ def test_local_token_from_another_state_root_is_refused(
     target = _route(tmp_path, provider="claude", device="studio")
     source = _source(tmp_path)
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_socket",
         lambda *_args, **_kwargs: pytest.fail("provider was touched"),
     )
@@ -825,17 +821,17 @@ def test_legacy_raw_handles_are_rejected_before_any_effect(
 ) -> None:
     source = _source(tmp_path)
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: pytest.fail("raw handle reached discovery"),
     )
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_tailnet",
         lambda *_args, **_kwargs: pytest.fail("raw handle reached the wire"),
     )
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_socket",
         lambda *_args, **_kwargs: pytest.fail("raw handle reached a provider"),
     )
@@ -850,8 +846,8 @@ def test_duplicate_local_aliases_are_ambiguous_and_cannot_shadow_a_remote_token(
     handle, generation = _remote_selection()
     source = _source(tmp_path)
     calls: list[tuple[str, dict[str, object]]] = []
-    monkeypatch.setattr(runtime, "request_tailnet", _remote_wire(calls, {}))
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: _identity(peers={OWNER_NODE: OWNER}))
+    monkeypatch.setattr(wire_module, "request_tailnet", _remote_wire(calls, {}))
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: _identity(peers={OWNER_NODE: OWNER}))
     duplicate = Target(
         alias=REMOTE_ALIAS,
         provider="claude",
@@ -864,11 +860,11 @@ def test_duplicate_local_aliases_are_ambiguous_and_cannot_shadow_a_remote_token(
         cwd=str(tmp_path),
         pid=os.getpid(),
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *_args, **_kwargs: ([duplicate], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_args, **_kwargs: ([duplicate], True))
 
     calls.clear()
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_tailnet",
         _remote_wire(calls, {OWNER: [_peer(REMOTE_ALIAS, "studio", handle, generation)]}),
     )
@@ -899,7 +895,7 @@ def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
     probes: list[str] = []
     selected: list[str] = []
     monkeypatch.setattr(Route, "process_is_live", lambda _route: True)
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_kwargs: ([], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_kwargs: ([], True))
 
     def health(_path: Path, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
         assert payload["operation"] == "health"
@@ -916,7 +912,7 @@ def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
 
     def select(
         _root: Path,
-        _source: runtime.SourceIdentity,
+        _source: ownership.SourceIdentity,
         target: Target,
         _message: str,
         **_kwargs: object,
@@ -924,8 +920,8 @@ def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
         selected.append(target.session_key)
         return {"status": "DRY_RUN_SELECTION_ONLY"}
 
-    monkeypatch.setattr(runtime, "request_socket", health)
-    monkeypatch.setattr(runtime, "_send_local_target", select)
+    monkeypatch.setattr(wire_module, "request_socket", health)
+    monkeypatch.setattr(sending, "_send_local_target", select)
     complete = peers(tmp_path, include_remote=False, query=first.alias)
     assert complete["local_discovery"] == "complete"
     assert len(cast(list[dict[str, str]], complete["peers"])) == 2
@@ -978,7 +974,7 @@ def test_local_discovery_health_miss_cannot_hide_duplicate_alias(
     filtered = peers(tmp_path, include_remote=False, query="absent label")
     assert filtered["peers"] == []
     assert filtered["local_discovery"] == "incomplete"
-    internal = runtime.broker_roster(tmp_path, handle=None, titles=False)
+    internal = roster.broker_roster(tmp_path, handle=None, titles=False)
     assert set(internal) == {"schema_version", "peers", "local_discovery"}
     assert internal["local_discovery"] == "incomplete"
 
@@ -997,8 +993,8 @@ def test_broker_partial_local_roster_cannot_make_a_remote_alias_unique(
     missing: set[str] = set()
     selected: list[str] = []
     monkeypatch.setattr(Route, "process_is_live", lambda _route: True)
-    monkeypatch.setattr(runtime, "_with_session_titles", lambda _root, rows, _deadline: rows)
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: _identity(peers={OWNER_NODE: OWNER}))
+    monkeypatch.setattr(roster, "_with_session_titles", lambda _root, rows, _deadline: rows)
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: _identity(peers={OWNER_NODE: OWNER}))
 
     def health(_path: Path, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
         assert payload["operation"] == "health"
@@ -1018,7 +1014,7 @@ def test_broker_partial_local_roster_cannot_make_a_remote_alias_unique(
 
     def select(
         _root: Path,
-        _source: runtime.SourceIdentity,
+        _source: ownership.SourceIdentity,
         target: Target,
         _message: str,
         **_kwargs: object,
@@ -1026,9 +1022,9 @@ def test_broker_partial_local_roster_cannot_make_a_remote_alias_unique(
         selected.append(target.session_key)
         return {"status": "DRY_RUN_SELECTION_ONLY"}
 
-    monkeypatch.setattr(runtime, "request_socket", health)
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
-    monkeypatch.setattr(runtime, "_send_remote_target", select)
+    monkeypatch.setattr(wire_module, "request_socket", health)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
+    monkeypatch.setattr(sending, "_send_remote_target", select)
     complete = peers(requester, query=first.alias)
     assert complete["remote_discovery"] == "complete"
     assert len(cast(list[object], complete["peers"])) == 2
@@ -1076,17 +1072,17 @@ def test_local_discovery_incomplete_cannot_establish_unique_title(
         remote=False,
         title="Current coordinator",
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _root: ([survivor], False))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_kwargs: ([], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda _root: ([survivor], False))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_kwargs: ([], True))
     monkeypatch.setattr(
-        runtime, "_send_local_target", lambda *_args, **_kwargs: pytest.fail("selected a title")
+        sending, "_send_local_target", lambda *_args, **_kwargs: pytest.fail("selected a title")
     )
     with pytest.raises(ChatError, match="local peer discovery is incomplete"):
         send(tmp_path, source, "Current coordinator", "fixture only")
 
 
 def test_local_discovery_empty_registry_is_complete(tmp_path: Path) -> None:
-    assert runtime._local_discovery(tmp_path) == ([], True)
+    assert roster._local_discovery(tmp_path) == ([], True)
 
 
 def test_local_discovery_unsubmitted_probe_is_incomplete(
@@ -1094,11 +1090,11 @@ def test_local_discovery_unsubmitted_probe_is_incomplete(
 ) -> None:
     _route(tmp_path, provider="devin")
     monkeypatch.setattr(Route, "process_is_live", lambda _route: True)
-    monkeypatch.setattr(runtime, "LOCAL_DISCOVERY_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(roster, "LOCAL_DISCOVERY_TIMEOUT_SECONDS", 0.0)
     monkeypatch.setattr(
-        runtime, "request_socket", lambda *_args, **_kwargs: pytest.fail("probe started")
+        wire_module, "request_socket", lambda *_args, **_kwargs: pytest.fail("probe started")
     )
-    assert runtime._local_discovery(tmp_path) == ([], False)
+    assert roster._local_discovery(tmp_path) == ([], False)
 
 
 def test_local_discovery_external_failure_cannot_establish_unique_alias(
@@ -1114,14 +1110,14 @@ def test_local_discovery_external_failure_cannot_establish_unique_alias(
         session_key=session_key("codex", source.session_id),
         remote=False,
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _root: ([survivor], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda _root: ([survivor], True))
 
     def unavailable(_root: Path, *, handle: str | None = None) -> list[Target]:
         raise ChatError("fixture external registry unavailable")
 
-    monkeypatch.setattr(runtime, "external_targets", unavailable)
+    monkeypatch.setattr(roster, "external_targets", unavailable)
     monkeypatch.setattr(
-        runtime, "_send_local_target", lambda *_args, **_kwargs: pytest.fail("selected an alias")
+        sending, "_send_local_target", lambda *_args, **_kwargs: pytest.fail("selected an alias")
     )
     with pytest.raises(ChatError, match="local peer discovery is incomplete"):
         send(
@@ -1142,9 +1138,9 @@ def _alias_send_fixture(
     source = _source(tmp_path)
     calls: list[tuple[str, dict[str, object]]] = []
     sequence = iter(identities)
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: next(sequence))
-    monkeypatch.setattr(runtime, "request_tailnet", _remote_wire(calls, rosters))
-    monkeypatch.setattr(runtime, "request_socket", _courier([source]))
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: next(sequence))
+    monkeypatch.setattr(wire_module, "request_tailnet", _remote_wire(calls, rosters))
+    monkeypatch.setattr(wire_module, "request_socket", _courier([source]))
     return source, calls
 
 
@@ -1228,7 +1224,7 @@ def test_alias_send_refuses_when_the_generation_changed_after_selection(
             pytest.fail("receive ran after a stale generation")
         raise ChatError("unexpected wire operation")
 
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
 
     with pytest.raises(ChatError, match="unavailable or changed; nothing was delivered"):
         send(tmp_path, source, REMOTE_ALIAS, "hello")
@@ -1293,9 +1289,9 @@ def test_v2_advisory_keeps_retained_header_reader_and_body_bytes() -> None:
         alias, token, message, event_id, "claude", source_title="D project review"
     )
     # This is the same exact-header reader retained by older v2 receivers.
-    parsed = runtime._envelope_reply_token(wrapped, alias, event_id, "claude")
+    parsed = sending._envelope_reply_token(wrapped, alias, event_id, "claude")
     assert parsed is not None and parsed == parse_recipient_token(token)
-    head = runtime._wrapped_head_v2(alias, token, event_id, "claude")
+    head = sending._wrapped_head_v2(alias, token, event_id, "claude")
     assert wrapped.startswith(head + "Peer title (advisory): D project review\n")
     assert wrapped.endswith(message)
     assert "chat_send with the Reply handle above" in wrapped
@@ -1325,17 +1321,17 @@ def _receive_fixture(
         pid=target.pid,
     )
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda *_args, **_kwargs: ([public_target], True)
+        roster, "_local_discovery", lambda *_args, **_kwargs: ([public_target], True)
     )
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_tailnet",
         lambda _address, payload, **_: (
             {key: value for key, value in payload.items() if key != "operation"}
             | {"status": "AUTHORIZED"}
         ),
     )
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: identity)
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: identity)
 
     def courier(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
         if accepts is not None:
@@ -1348,7 +1344,7 @@ def _receive_fixture(
             "provider": "claude",
         }
 
-    monkeypatch.setattr(runtime, "request_socket", courier)
+    monkeypatch.setattr(wire_module, "request_socket", courier)
     return target
 
 
@@ -1472,7 +1468,7 @@ def test_remote_receive_rejects_every_truncated_v2_prefix(
     full = wrapped_message(source_alias, token, "ping", event_id, "claude")
     # Advisory text is content after the verified header. Every truncated
     # header remains invalid; arbitrary complete-header content remains valid.
-    head = runtime._wrapped_head_v2(source_alias, token, event_id, "claude")
+    head = sending._wrapped_head_v2(source_alias, token, event_id, "claude")
 
     rejections = 0
     for cut in range(len(marker), len(head)):
@@ -1618,7 +1614,7 @@ def test_remote_receive_never_reclassifies_an_unknown_reply_check_outcome(
     def unresolved(*_args: object, **_kwargs: object) -> NoReturn:
         raise unknown
 
-    monkeypatch.setattr(runtime, boundary, unresolved)
+    monkeypatch.setattr(sending, boundary, unresolved)
     with pytest.raises(UnknownDeliveryError) as caught:
         receive_remote(tmp_path, envelope, OWNER)
     assert caught.value is unknown
@@ -1637,11 +1633,11 @@ def test_remote_receive_keeps_an_unrecognized_reply_verifier_failure_private(
     def failed(*_args: object, **_kwargs: object) -> NoReturn:
         raise ChatError("fixture-private read failure")
 
-    monkeypatch.setattr(runtime, "_verify_remote_reply_token", failed)
+    monkeypatch.setattr(sending, "_verify_remote_reply_token", failed)
     response = receive_remote(tmp_path, envelope, OWNER)
     assert set(response) == {"schema_version", "event_id", "status", "provider", "error"}
     assert response["status"] == "PRE_EFFECT_REJECTED"
-    assert response["error"] == runtime.REMOTE_REPLY_BINDING_FAILURE
+    assert response["error"] == sending.REMOTE_REPLY_BINDING_FAILURE
     assert "fixture-private" not in str(response)
     assert accepts == []
 

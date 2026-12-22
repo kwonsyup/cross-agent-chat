@@ -11,7 +11,8 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import couriers, devin_hooks, ownership, roster, sending, tailnet, tracking
+from cross_agent_chat import wire as wire_module
 from cross_agent_chat.codex import CodexCourier
 from cross_agent_chat.core import ChatError, IntentStatus, IntentStore, Registry, Route, session_key
 from cross_agent_chat.devin import DevinCurrentBoundary
@@ -43,7 +44,7 @@ def test_stop_custody_result_does_not_promise_parked_or_active_original_use(
         nonlocal accepted, admissions
         if payload["operation"] == "health":
             assert not accepted, "optional metadata must not probe after accepted delivery"
-            return runtime.courier_health(
+            return couriers.courier_health(
                 tmp_path / "state",
                 target,
                 courier,
@@ -52,14 +53,14 @@ def test_stop_custody_result_does_not_promise_parked_or_active_original_use(
         assert payload["operation"] == "accept"
         accepted = True
         admissions += 1
-        return runtime.courier_accept(
+        return couriers.courier_accept(
             target, courier, str(payload["event_id"]), str(payload["message"])
         )
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
     handle = local_token(root, session_key(target.provider, target.session_id), target.generation)
     event = str(uuid4())
-    result = runtime.send(root, source, handle, "independent task", event_id=event)
+    result = sending.send(root, source, handle, "independent task", event_id=event)
     assert result["status"] == "TRANSPORT_ACCEPTED"
     assert result["destination_receiving"] == {
         "mode": "codex_stop_bound",
@@ -72,7 +73,7 @@ def test_stop_custody_result_does_not_promise_parked_or_active_original_use(
     # A retained event is not a fresh dispatch or a current capability observation.
     accepted = False
     with pytest.raises(ChatError, match="event id is unavailable"):
-        runtime.send(root, source, handle, "independent task", event_id=event)
+        sending.send(root, source, handle, "independent task", event_id=event)
     assert admissions == 1
     assert len(courier.peek()) == 1
 
@@ -85,8 +86,8 @@ def test_exact_title_selects_one_original_and_duplicate_title_refuses_before_eff
     source = _route(root, tmp_path)
     first, second = _route(root, tmp_path), _route(root, tmp_path)
 
-    def target(route: Route) -> runtime.Target:
-        return runtime.Target(
+    def target(route: Route) -> roster.Target:
+        return roster.Target(
             alias=route.alias,
             provider=route.provider,
             device=route.device,
@@ -101,40 +102,40 @@ def test_exact_title_selects_one_original_and_duplicate_title_refuses_before_eff
         )
 
     rows = [target(first)]
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: (rows, True))
-    monkeypatch.setattr(runtime, "_with_session_titles", lambda _root, targets, _deadline: targets)
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda *_a, **_: ([], True))
-    selected: list[runtime.Target] = []
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: (rows, True))
+    monkeypatch.setattr(roster, "_with_session_titles", lambda _root, targets, _deadline: targets)
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
+    selected: list[roster.Target] = []
 
     def capture(
         _root: object,
         _source: object,
-        target: runtime.Target,
+        target: roster.Target,
         _message: object,
         **_: object,
     ) -> dict[str, object]:
         selected.append(target)
         return {}
 
-    monkeypatch.setattr(runtime, "_send_local_target", capture)
-    runtime.send(root, source, "review TASK", "one task")
+    monkeypatch.setattr(sending, "_send_local_target", capture)
+    sending.send(root, source, "review TASK", "one task")
     assert selected == [rows[0]]
     rows.append(target(second))
     with pytest.raises(ChatError, match="ambiguous"):
-        runtime.send(root, source, "Review task", "must refuse")
+        sending.send(root, source, "Review task", "must refuse")
     assert selected == [rows[0]]
     # Near titles are never used as a hidden fallback selector.
     with pytest.raises(ChatError, match="exact title"):
-        runtime.send(root, source, "Review", "must refuse")
+        sending.send(root, source, "Review", "must refuse")
     assert selected == [rows[0]]
 
 
 @pytest.mark.parametrize("mechanism", ["direct_queue", "native_helper"])
 def test_queue_health_alone_does_not_qualify_parked_wake_or_active_input(
-    mechanism: runtime.DeliveryMechanism,
+    mechanism: couriers.DeliveryMechanism,
 ) -> None:
     """A queue route can be healthy while the original waits behind an active turn."""
-    target = runtime.Target(
+    target = roster.Target(
         alias="codex@test:task:123456789abc",
         provider="codex",
         device="test",
@@ -145,7 +146,7 @@ def test_queue_health_alone_does_not_qualify_parked_wake_or_active_input(
         delivery_mode="codex_experimental_queue",
         delivery_mechanism=mechanism,
     )
-    receiving = runtime.destination_receiving(target)
+    receiving = roster.destination_receiving(target)
     assert receiving["parked_wake"] == "unknown"
     assert receiving["active_turn_input"] == "unknown"
     assert receiving["delivery_observation"] == "not_observed"
@@ -160,7 +161,7 @@ def test_title_metadata_failure_preserves_exact_alias_selection(
     """Unknown title metadata cannot prevent a uniquely authenticated full alias send."""
     root = tmp_path / "state"
     source = _route(root, tmp_path)
-    selected = runtime.Target(
+    selected = roster.Target(
         alias="codex@test:local:123456789abc",
         provider="codex",
         device="test",
@@ -170,7 +171,7 @@ def test_title_metadata_failure_preserves_exact_alias_selection(
         remote=False,
         title="Review task",
     )
-    unknown = runtime.Target(
+    unknown = roster.Target(
         alias="codex@remote:review:987654321abc",
         provider="codex",
         device="remote",
@@ -179,30 +180,30 @@ def test_title_metadata_failure_preserves_exact_alias_selection(
         session_key="b" * 64,
         remote=unknown_is_remote,
     )
-    effects: list[runtime.Target] = []
+    effects: list[roster.Target] = []
     monkeypatch.setattr(
-        runtime,
+        roster,
         "_local_discovery",
         lambda *_a, **_k: ([selected] + ([] if unknown_is_remote else [unknown]), True),
     )
     monkeypatch.setattr(
-        runtime,
+        roster,
         "_remote_discovery",
         lambda *_a, **_: ([unknown] if unknown_is_remote else [], True),
     )
-    monkeypatch.setattr(runtime, "_with_session_titles", lambda _r, rows, _d: rows)
+    monkeypatch.setattr(roster, "_with_session_titles", lambda _r, rows, _d: rows)
 
     def capture(
-        _r: object, _s: object, target: runtime.Target, _m: object, **_: object
+        _r: object, _s: object, target: roster.Target, _m: object, **_: object
     ) -> dict[str, object]:
         effects.append(target)
         return {}
 
-    monkeypatch.setattr(runtime, "_send_local_target", capture)
-    runtime.send(root, source, selected.alias, "exact alias task")
+    monkeypatch.setattr(sending, "_send_local_target", capture)
+    sending.send(root, source, selected.alias, "exact alias task")
     assert effects == [selected]
     with pytest.raises(ChatError, match="title metadata is incomplete"):
-        runtime.send(root, source, "Review task", "must not guess")
+        sending.send(root, source, "Review task", "must not guess")
     assert effects == [selected]
 
 
@@ -215,10 +216,10 @@ def test_title_metadata_failure_preserves_exact_alias_selection(
     ],
 )
 def test_devin_active_turn_input_is_reported_only_when_the_receiver_affirms_it(
-    mode: runtime.DeliveryMode, mechanism: runtime.DeliveryMechanism, active: bool
+    mode: couriers.DeliveryMode, mechanism: couriers.DeliveryMechanism, active: bool
 ) -> None:
     """Idle Devin never wakes; active-turn input needs the receiver's own affirmation."""
-    target = runtime.Target(
+    target = roster.Target(
         alias="devin@test:task",
         provider="devin",
         device="test",
@@ -229,7 +230,7 @@ def test_devin_active_turn_input_is_reported_only_when_the_receiver_affirms_it(
         delivery_mode=mode,
         delivery_mechanism=mechanism,
     )
-    receiving = runtime.destination_receiving(target)
+    receiving = roster.destination_receiving(target)
     assert receiving["parked_wake"] is False
     assert receiving["active_turn_input"] is active
     assert receiving["delivery_observation"] == "not_observed"
@@ -244,11 +245,11 @@ def _devin_route(tmp_path: Path) -> Route:
 def _target(
     *,
     provider: Literal["codex", "devin"] = "codex",
-    mode: runtime.DeliveryMode | None = None,
-    mechanism: runtime.DeliveryMechanism | None = None,
+    mode: couriers.DeliveryMode | None = None,
+    mechanism: couriers.DeliveryMechanism | None = None,
     boundary: DevinCurrentBoundary | None = None,
-) -> runtime.Target:
-    return runtime.Target(
+) -> roster.Target:
+    return roster.Target(
         alias=f"{provider}@test:task" + (":123456789abc" if provider == "codex" else ""),
         provider=provider,
         device="test",
@@ -271,40 +272,40 @@ def test_one_observed_basis_grades_receiving_and_reply_identically() -> None:
     Now both derive from one (mode, mechanism) qualification, so the only way
     to say "while_idle" is a mechanism that is actually qualified for it.
     """
-    assert runtime._receiving_qualification("codex_experimental_queue", "direct_queue") == (
+    assert roster._receiving_qualification("codex_experimental_queue", "direct_queue") == (
         "unknown",
         "unknown",
         "unknown",
     )
-    assert runtime._receiving_qualification("codex_experimental_queue", "native_helper") == (
+    assert roster._receiving_qualification("codex_experimental_queue", "native_helper") == (
         "unknown",
         "unknown",
         "unknown",
     )
-    assert runtime._receiving_qualification("claude_native_cross_session", "claude_native") == (
+    assert roster._receiving_qualification("claude_native_cross_session", "claude_native") == (
         "unknown",
         "unknown",
         "unknown",
     )
-    assert runtime._receiving_qualification("codex_daemon_input", "owning_daemon") == (
+    assert roster._receiving_qualification("codex_daemon_input", "owning_daemon") == (
         True,
         True,
         "while_idle",
     )
-    assert runtime._receiving_qualification("codex_stop_bound", "stop_bound") == (
+    assert roster._receiving_qualification("codex_stop_bound", "stop_bound") == (
         False,
         False,
         "next_turn",
     )
     # A daemon-qualified mechanism plugs in only by reporting the pair; no version
     # string appears in the basis, so it needs no second code path.
-    receiving = runtime.destination_receiving(
+    receiving = roster.destination_receiving(
         _target(mode="codex_experimental_queue", mechanism="direct_queue")
     )
     assert receiving["parked_wake"] == "unknown"
     assert receiving["active_turn_input"] == "unknown"
     assert "current_boundary" not in receiving
-    receiving = runtime.destination_receiving(
+    receiving = roster.destination_receiving(
         _target(mode="codex_daemon_input", mechanism="owning_daemon")
     )
     assert receiving["parked_wake"] is True
@@ -324,7 +325,7 @@ def test_devin_current_restriction_narrows_active_input_and_is_disclosed(
     boundary: DevinCurrentBoundary, active: object
 ) -> None:
     """A held Devin can never be reported as accepting active-turn input."""
-    receiving = runtime.destination_receiving(
+    receiving = roster.destination_receiving(
         _target(
             provider="devin",
             mode="devin_tool_boundary",
@@ -345,13 +346,13 @@ def test_devin_current_restriction_narrows_active_input_and_is_disclosed(
     ],
 )
 def test_root_only_restriction_never_upgrades_a_deferred_or_unknown_route(
-    mode: runtime.DeliveryMode | None,
-    mechanism: runtime.DeliveryMechanism | None,
+    mode: couriers.DeliveryMode | None,
+    mechanism: couriers.DeliveryMechanism | None,
     active: object,
 ) -> None:
     """Custody evidence is a restriction, not proof the loaded receiver can
     take tool-boundary input: a retained legacy courier stays deferred."""
-    receiving = runtime.destination_receiving(
+    receiving = roster.destination_receiving(
         _target(provider="devin", mode=mode, mechanism=mechanism, boundary="root_tools_only")
     )
     assert receiving["active_turn_input"] == active
@@ -391,7 +392,7 @@ def test_restriction_refines_the_same_evidence_custody_enforces(
 
 def test_devin_hold_disclosed_on_a_legacy_mode_never_promises_active_input() -> None:
     """Custody can hold before the tool hook ever ran; the reader must see it."""
-    receiving = runtime.destination_receiving(
+    receiving = roster.destination_receiving(
         _target(
             provider="devin",
             mode="devin_stop_or_prompt_bound",
@@ -433,20 +434,20 @@ def test_local_target_reads_the_custody_store_and_validates_the_shape(
 
         return socket
 
-    monkeypatch.setattr(runtime, "request_socket", answer())
-    parsed = runtime._local_target(root, route)
+    monkeypatch.setattr(wire_module, "request_socket", answer())
+    parsed = roster._local_target(root, route)
     assert parsed is not None
     assert parsed.current_boundary == "next_prompt_unobserved_launch"
     # An old courier ignores the flag and omits the key: keep the peer, and
     # the boundary still comes from the store the courier itself reads.
-    monkeypatch.setattr(runtime, "request_socket", answer(boundary=None))
-    legacy = runtime._local_target(root, route)
+    monkeypatch.setattr(wire_module, "request_socket", answer(boundary=None))
+    legacy = roster._local_target(root, route)
     assert legacy is not None
     assert legacy.current_boundary == "next_prompt_unobserved_launch"
     # It never attaches to a non-Devin route.
     codex_route = _route(root, tmp_path)
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_socket",
         lambda _p, _payload, **_k: {
             "schema_version": 1,
@@ -458,7 +459,7 @@ def test_local_target_reads_the_custody_store_and_validates_the_shape(
             "current_boundary": "unrestricted",
         },
     )
-    parsed = runtime._local_target(root, codex_route)
+    parsed = roster._local_target(root, codex_route)
     assert parsed is not None and parsed.current_boundary is None
 
 
@@ -520,9 +521,9 @@ def test_owner_event_status_reads_courier_custody_without_touching_state(
 
         return stub
 
-    monkeypatch.setattr(runtime, "request_socket", socket(courier_answer("pending")))
+    monkeypatch.setattr(wire_module, "request_socket", socket(courier_answer("pending")))
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["stage"] == "pending_in_courier"
     assert observation["pending_count"] == 2
@@ -530,18 +531,18 @@ def test_owner_event_status_reads_courier_custody_without_touching_state(
     assert observation["courier_version"] == "0.5.3"
     assert observation["courier_incarnation"] == "incarnation-1"
 
-    monkeypatch.setattr(runtime, "request_socket", socket(courier_answer("handed_off")))
+    monkeypatch.setattr(wire_module, "request_socket", socket(courier_answer("handed_off")))
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     # "Handed off" must never present as consumption: the only sentence about
     # consumption explicitly denies it.
     assert observation["stage"] == "handed_off"
     assert "never evidence the original session consumed" in cast(str, observation["detail"])
 
-    monkeypatch.setattr(runtime, "request_socket", socket(courier_answer("unseen")))
+    monkeypatch.setattr(wire_module, "request_socket", socket(courier_answer("unseen")))
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["stage"] == "unknown"
     assert observation["reason"] == "no_courier_record"
@@ -549,9 +550,9 @@ def test_owner_event_status_reads_courier_custody_without_touching_state(
     def unavailable(*_a: object, **_k: object) -> dict[str, object]:
         raise ChatError("session courier is unavailable")
 
-    monkeypatch.setattr(runtime, "request_socket", unavailable)
+    monkeypatch.setattr(wire_module, "request_socket", unavailable)
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["stage"] == "unknown"
     assert observation["reason"] == "courier_unavailable"
@@ -566,10 +567,10 @@ def test_owner_event_status_reads_courier_custody_without_touching_state(
 
 def test_devin_claims_the_tool_boundary_only_once_its_hook_ran(tmp_path: Path) -> None:
     route = _devin_route(tmp_path)
-    before = runtime.courier_health(tmp_path, route, None)
+    before = couriers.courier_health(tmp_path, route, None)
     assert before["delivery_mechanism"] == "devin_prompt_bound"
-    runtime.devin_tool_boundary_path(tmp_path, route).touch(0o600)
-    after = runtime.courier_health(tmp_path, route, None)
+    couriers.devin_tool_boundary_path(tmp_path, route).touch(0o600)
+    after = couriers.courier_health(tmp_path, route, None)
     assert after["delivery_mechanism"] == "devin_tool_boundary"
 
 
@@ -601,22 +602,22 @@ def test_local_devin_capability_comes_from_the_receivers_own_health_answer(
             "delivery_mechanism": response_mode[1],
         }
 
-    monkeypatch.setattr(runtime, "request_socket", courier)
-    target = runtime._local_target(tmp_path, route)
+    monkeypatch.setattr(wire_module, "request_socket", courier)
+    target = roster._local_target(tmp_path, route)
 
     assert target is not None
     assert asked[0]["include_devin_tool_boundary"] is True
-    assert runtime.destination_receiving(target)["active_turn_input"] is active
+    assert roster.destination_receiving(target)["active_turn_input"] is active
 
 
 def test_devin_tool_hook_records_that_its_loaded_session_runs_the_hook(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     route = _devin_route(tmp_path)
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args, **_kwargs: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: [])
+    monkeypatch.setattr(wire_module, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(devin_hooks, "_devin_route", lambda *_args, **_kwargs: route)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: [])
     payload = {
         "hook_event_name": "PostToolUse",
         "session_id": route.session_id,
@@ -626,10 +627,10 @@ def test_devin_tool_hook_records_that_its_loaded_session_runs_the_hook(
         "tool_response": {"success": True, "output": "", "error": None},
     }
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(payload)))
-    marker = runtime.devin_tool_boundary_path(tmp_path, route)
+    marker = couriers.devin_tool_boundary_path(tmp_path, route)
     assert not marker.exists()
 
-    runtime.devin_post_tool(route.pid, str(tmp_path))
+    devin_hooks.devin_post_tool(route.pid, str(tmp_path))
 
     assert marker.exists() and marker.stat().st_mode & 0o777 == 0o600
 
@@ -662,7 +663,7 @@ def test_cli_status_prints_the_observation_and_stays_read_only(
             "oldest_pending_age_seconds": 2.5,
         }
 
-    monkeypatch.setattr(runtime, "request_socket", courier)
+    monkeypatch.setattr(wire_module, "request_socket", courier)
     assert cli.run(cli.parser().parse_args(["status", event_id])) == 0
     lines = capsys.readouterr().out.splitlines()
     assert "stage: pending_in_courier" in lines
@@ -738,7 +739,7 @@ def test_status_observes_the_bound_helper_courier_never_the_original(
     root = tmp_path / "state"
     source = _route(root, tmp_path)
     original, helper = _bound_helper_pair(root, tmp_path)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     store, event_id = _accepted_intent(root, source, original)
     before = store.path.read_bytes()
     asked: list[str] = []
@@ -755,9 +756,9 @@ def test_status_observes_the_bound_helper_courier_never_the_original(
         # The original courier was never offered the event.
         return _inspect_answer(generation, "unseen")
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["observer"] == "native_helper"
     assert observation["stage"] == "pending_in_courier"
@@ -775,7 +776,7 @@ def test_status_never_touches_an_unrelated_helper_with_the_same_event(
     source = _route(root, tmp_path)
     original, helper = _bound_helper_pair(root, tmp_path)
     _other_original, unrelated = _bound_helper_pair(root, tmp_path)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     _store, event_id = _accepted_intent(root, source, original)
     asked: list[str] = []
 
@@ -790,9 +791,9 @@ def test_status_never_touches_an_unrelated_helper_with_the_same_event(
             oldest_pending_age_seconds=1.0,
         )
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["observer"] == "native_helper"
     assert observation["stage"] == "pending_in_courier"
@@ -817,8 +818,8 @@ def test_status_stays_unknown_when_the_bound_helper_cannot_answer(
         asked.append(str(payload["generation"]))
         return _inspect_answer(str(payload["generation"]), "pending", pending_count=1)
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     if variant == "dead":
         monkeypatch.setattr(Route, "process_is_live", lambda route: route != helper)
     elif variant == "stale_generation":
@@ -832,12 +833,12 @@ def test_status_stays_unknown_when_the_bound_helper_cannot_answer(
             profile_root=helper.profile_root,
         )
         Registry(root).upsert(restarted)
-        monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+        monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     else:
-        monkeypatch.setattr(runtime, "_route_current", lambda _root, route: route != helper)
+        monkeypatch.setattr(ownership, "_route_current", lambda _root, route: route != helper)
 
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["stage"] == "unknown"
     assert observation["reason"] == "helper_unavailable"
@@ -852,13 +853,13 @@ def test_status_reports_a_bound_dispatch_claim_as_still_unknown(
     root = tmp_path / "state"
     source = _route(root, tmp_path)
     original, helper = _bound_helper_pair(root, tmp_path)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     _store, event_id = _accepted_intent(root, source, original)
     NativeDispatchStore(root).claim(helper, original, event_id, "an opaque body")
     claims_before = (root / "native-dispatches.json").read_bytes()
 
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_socket",
         lambda _path, payload, **_k: _inspect_answer(
             str(payload["generation"]),
@@ -868,7 +869,7 @@ def test_status_reports_a_bound_dispatch_claim_as_still_unknown(
         ),
     )
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["observer"] == "native_helper"
     assert observation["stage"] == "handed_off"
@@ -879,7 +880,7 @@ def test_status_reports_a_bound_dispatch_claim_as_still_unknown(
     # An unrelated event's claim is never bound to this observation.
     other = _accepted_intent(root, source, original)[1]
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, other)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, other)["receiving_observation"]
     )
     assert "native_dispatch_claim" not in observation
 
@@ -909,7 +910,7 @@ def test_status_recipient_asks_only_the_node_that_presented_the_target(
         "nTarget", session_key(target.provider, target.session_id), target.generation
     )
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(
             self_node_id="nSender", peers={"nTarget": "100.64.0.2", "nOther": "100.64.0.3"}
@@ -930,10 +931,10 @@ def test_status_recipient_asks_only_the_node_that_presented_the_target(
             "dispatch_claim": "UNKNOWN",
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
     observation = cast(
         dict[str, object],
-        runtime.owner_event_status(root, event_id, recipient=token)["receiving_observation"],
+        tracking.owner_event_status(root, event_id, recipient=token)["receiving_observation"],
     )
     assert calls == [
         (
@@ -971,21 +972,21 @@ def test_status_recipient_mismatch_refuses_before_any_probe(
         probed.append("wire")
         return {}
 
-    monkeypatch.setattr(runtime, "tailnet_identity", identity)
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
+    monkeypatch.setattr(tailnet, "tailnet_identity", identity)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
     wrong_handle = remote_token("nTarget", "b" * 64, target.generation)
     with pytest.raises(ChatError, match="recorded target"):
-        runtime.owner_event_status(root, event_id, recipient=wrong_handle)
+        tracking.owner_event_status(root, event_id, recipient=wrong_handle)
     wrong_generation = remote_token(
         "nTarget", session_key(target.provider, target.session_id), str(uuid4())
     )
     with pytest.raises(ChatError, match="recorded target"):
-        runtime.owner_event_status(root, event_id, recipient=wrong_generation)
+        tracking.owner_event_status(root, event_id, recipient=wrong_generation)
     local = local_token(root, session_key(target.provider, target.session_id), target.generation)
     with pytest.raises(ChatError, match="remote recipient handle"):
-        runtime.owner_event_status(root, event_id, recipient=local)
+        tracking.owner_event_status(root, event_id, recipient=local)
     with pytest.raises(ChatError):
-        runtime.owner_event_status(root, event_id, recipient="not-a-token")
+        tracking.owner_event_status(root, event_id, recipient="not-a-token")
     assert probed == []
 
 
@@ -1012,10 +1013,10 @@ def test_status_recipient_failures_stay_unknown_with_a_safe_next_action(
         "nTarget", session_key(target.provider, target.session_id), target.generation
     )
     if mode == "no_tailscale":
-        monkeypatch.setattr(runtime, "tailnet_identity", lambda: None)
+        monkeypatch.setattr(tailnet, "tailnet_identity", lambda: None)
     else:
         monkeypatch.setattr(
-            runtime,
+            tailnet,
             "tailnet_identity",
             lambda: TailnetIdentity(
                 self_node_id="nSender",
@@ -1045,10 +1046,10 @@ def test_status_recipient_failures_stay_unknown_with_a_safe_next_action(
             "reason": "no_local_receiver",
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
     observation = cast(
         dict[str, object],
-        runtime.owner_event_status(root, event_id, recipient=token)["receiving_observation"],
+        tracking.owner_event_status(root, event_id, recipient=token)["receiving_observation"],
     )
     assert observation["stage"] == "unknown"
     assert observation["reason"] == reason
@@ -1066,12 +1067,12 @@ def test_broker_inspect_answers_the_bound_courier_without_effects(
     authorize, receive, peek, ack, or durable write."""
     root = tmp_path / "receiver"
     original, helper = _bound_helper_pair(root, tmp_path)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     event_id = str(uuid4())
     # Inbound remote custody lives at the sender. The receiving courier can
     # answer inspection even though owner status has no local intent to read.
     with pytest.raises(ChatError, match="event is unavailable"):
-        runtime.owner_event_status(root, event_id)
+        tracking.owner_event_status(root, event_id)
     asked: list[dict[str, object]] = []
 
     def socket(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
@@ -1083,7 +1084,7 @@ def test_broker_inspect_answers_the_bound_courier_without_effects(
             oldest_pending_age_seconds=0.5,
         )
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
     request = {
         "schema_version": 1,
         "operation": "inspect",
@@ -1224,12 +1225,12 @@ def test_cli_status_recipient_flag_reaches_the_owner_observation(
         "nTarget", session_key(target.provider, target.session_id), target.generation
     )
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSender", peers={"nTarget": "100.64.0.2"}),
     )
     monkeypatch.setattr(
-        runtime,
+        wire_module,
         "request_tailnet",
         lambda _address, _payload, **_k: {
             "schema_version": 1,
@@ -1262,9 +1263,9 @@ def test_status_malformed_local_inspect_state_stays_unknown(
     before = store.path.read_bytes()
     response = _inspect_answer(target.generation, "unseen")
     response["event_state"] = malformed
-    monkeypatch.setattr(runtime, "request_socket", lambda *_a, **_k: response)
+    monkeypatch.setattr(wire_module, "request_socket", lambda *_a, **_k: response)
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["stage"] == "unknown"
     assert observation["reason"] == "observation_invalid"
@@ -1284,7 +1285,7 @@ def test_status_malformed_remote_inspect_fields_stay_unknown(
         "nTarget", session_key(target.provider, target.session_id), target.generation
     )
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSender", peers={"nTarget": "100.64.0.2"}),
     )
@@ -1306,10 +1307,10 @@ def test_status_malformed_remote_inspect_fields_stay_unknown(
             "reason": "courier_unavailable",
         }
     response[field] = malformed
-    monkeypatch.setattr(runtime, "request_tailnet", lambda *_a, **_k: response)
+    monkeypatch.setattr(wire_module, "request_tailnet", lambda *_a, **_k: response)
     observation = cast(
         dict[str, object],
-        runtime.owner_event_status(root, event_id, recipient=recipient)["receiving_observation"],
+        tracking.owner_event_status(root, event_id, recipient=recipient)["receiving_observation"],
     )
     assert observation["stage"] == "unknown"
     assert observation["reason"] == "remote_observation_invalid"
@@ -1324,11 +1325,11 @@ def test_status_bound_helper_with_stale_original_cannot_claim_a_current_receivin
     original, _helper = _bound_helper_pair(root, tmp_path)
     store, event_id = _accepted_intent(root, source, original)
     before = store.path.read_bytes()
-    monkeypatch.setattr(runtime, "_route_current", lambda _root, route: route != original)
+    monkeypatch.setattr(ownership, "_route_current", lambda _root, route: route != original)
     calls: list[object] = []
-    monkeypatch.setattr(runtime, "request_socket", lambda *args, **_kw: calls.append(args))
+    monkeypatch.setattr(wire_module, "request_socket", lambda *args, **_kw: calls.append(args))
     observation = cast(
-        dict[str, object], runtime.owner_event_status(root, event_id)["receiving_observation"]
+        dict[str, object], tracking.owner_event_status(root, event_id)["receiving_observation"]
     )
     assert observation["stage"] == "unknown"
     assert observation["reason"] == "original_unavailable"
@@ -1360,14 +1361,14 @@ def test_status_no_courier_queue_preserves_the_sender_outcome(
         }
         return _inspect_answer(target.generation, "no_courier_queue")
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
     recipient: str | None = None
     if remote:
         recipient = remote_token(
             "nTarget", session_key(target.provider, target.session_id), target.generation
         )
         monkeypatch.setattr(
-            runtime,
+            tailnet,
             "tailnet_identity",
             lambda: TailnetIdentity(self_node_id="nSender", peers={"nTarget": "100.64.0.2"}),
         )
@@ -1377,9 +1378,9 @@ def test_status_no_courier_queue_preserves_the_sender_outcome(
             assert payload["operation"] == "inspect"
             return handle_broker_request(receiver_root, payload, "100.64.0.1")
 
-        monkeypatch.setattr(runtime, "request_tailnet", wire)
+        monkeypatch.setattr(wire_module, "request_tailnet", wire)
 
-    payload = runtime.owner_event_status(root, event_id, recipient=recipient)
+    payload = tracking.owner_event_status(root, event_id, recipient=recipient)
     observation = cast(dict[str, object], payload["receiving_observation"])
     assert payload["status"] == status
     assert payload["delivery_observation"] == "not_observed"
@@ -1411,15 +1412,15 @@ def test_status_no_helper_queue_never_establishes_original_handoff(
     store, event_id = _accepted_intent(root, source, original)
     store.mark(event_id, status)
     before = store.path.read_bytes()
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
 
     def socket(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
         assert payload["operation"] == "inspect"
         assert payload["generation"] == helper.generation
         return _inspect_answer(helper.generation, "no_courier_queue")
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
-    payload = runtime.owner_event_status(root, event_id)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
+    payload = tracking.owner_event_status(root, event_id)
     observation = cast(dict[str, object], payload["receiving_observation"])
     assert payload["status"] == status
     assert observation["observer"] == "native_helper"
@@ -1453,8 +1454,8 @@ def test_status_no_queue_does_not_bypass_inspect_qualification(
             raise OSError("inspect timed out")
         return response
 
-    monkeypatch.setattr(runtime, "request_socket", socket)
-    payload = runtime.owner_event_status(root, event_id)
+    monkeypatch.setattr(wire_module, "request_socket", socket)
+    payload = tracking.owner_event_status(root, event_id)
     observation = cast(dict[str, object], payload["receiving_observation"])
     assert payload["status"] == "UNKNOWN_DELIVERY"
     assert observation["stage"] == "unknown"

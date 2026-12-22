@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import claude_runtime, runtime
+from cross_agent_chat import claude_runtime, couriers, hook_io, ownership, registration, wire
 from cross_agent_chat.core import (
     ChatError,
     IntentStore,
@@ -47,16 +47,16 @@ def _bind_hook(
     monkeypatch: pytest.MonkeyPatch, session_id: str, cwd: Path, profile_root: str
 ) -> None:
     hook = {"hook_event_name": "SessionStart", "session_id": session_id, "cwd": str(cwd)}
-    monkeypatch.setattr(runtime, "hook_input", lambda _event: hook)
+    monkeypatch.setattr(hook_io, "hook_input", lambda _event: hook)
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: (OWNER, Path("/bin/echo"))
+        ownership, "recipient_owner_identity", lambda *_args: (OWNER, Path("/bin/echo"))
     )
-    monkeypatch.setattr(runtime, "recipient_profile_root", lambda _provider: profile_root)
+    monkeypatch.setattr(ownership, "recipient_profile_root", lambda _provider: profile_root)
 
 
 def _record_spawns(monkeypatch: pytest.MonkeyPatch) -> list[Route]:
     spawned: list[Route] = []
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda _root, route: spawned.append(route))
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda _root, route: spawned.append(route))
     return spawned
 
 
@@ -73,7 +73,7 @@ def _bootstrap_stub(
             "generation": route.generation,
         }
 
-    monkeypatch.setattr(runtime, "request_socket", bootstrap)
+    monkeypatch.setattr(wire, "request_socket", bootstrap)
     return calls
 
 
@@ -134,7 +134,7 @@ def test_drifted_claude_start_keeps_live_generation_route_and_custody(
     calls = _bootstrap_stub(monkeypatch, root, first)
     spawned = _record_spawns(monkeypatch)
 
-    repeated = runtime.register("claude", "studio", os.getpid(), str(root))
+    repeated = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert repeated == first
     assert Registry(root).routes() == [first]
@@ -144,7 +144,7 @@ def test_drifted_claude_start_keeps_live_generation_route_and_custody(
     assert _selector_still_resolves(root, reply_selector, first)
     assert calls == [
         (
-            runtime.socket_path(root, first),
+            wire.socket_path(root, first),
             {
                 "schema_version": 1,
                 "operation": "bootstrap",
@@ -169,7 +169,7 @@ def test_drifted_claude_start_keeps_generation_while_courier_state_is_ambiguous(
         session_id=session_id, cwd=project_a, pid=os.getpid(), profile_root=profile
     )
     Registry(root).upsert(first)
-    socket_marker = runtime.socket_path(root, first)
+    socket_marker = wire.socket_path(root, first)
     socket_marker.touch(mode=0o600)
     try:
         _bind_hook(monkeypatch, session_id, project_b, profile)
@@ -187,10 +187,10 @@ def test_drifted_claude_start_keeps_generation_while_courier_state_is_ambiguous(
             del timeout
             raise UnknownDeliveryError("courier state is unknown") from TimeoutError()
 
-        monkeypatch.setattr(runtime, "request_socket", busy_courier)
+        monkeypatch.setattr(wire, "request_socket", busy_courier)
         spawned = _record_spawns(monkeypatch)
 
-        repeated = runtime.register("claude", "studio", os.getpid(), str(root))
+        repeated = registration.register("claude", "studio", os.getpid(), str(root))
 
         assert repeated == first
         assert Registry(root).routes() == [first]
@@ -224,7 +224,7 @@ def test_drifted_claude_start_replaces_route_only_when_courier_is_gone(
     monkeypatch.setattr(claude_runtime, "claude_agents", native_agents)
     spawned = _record_spawns(monkeypatch)
 
-    repeated = runtime.register("claude", "studio", os.getpid(), str(root))
+    repeated = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert repeated is not None
     assert repeated != first
@@ -267,7 +267,7 @@ def test_drifted_claude_start_recovers_when_native_cwd_is_incoming(
     _bootstrap_stub(monkeypatch, root, first)
     spawned = _record_spawns(monkeypatch)
 
-    repeated = runtime.register("claude", "studio", os.getpid(), str(root))
+    repeated = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert repeated is not None
     assert repeated.cwd == str(project_b.resolve())
@@ -311,7 +311,7 @@ def test_drifted_claude_start_keeps_prior_when_native_lookup_is_not_exact(
     _bootstrap_stub(monkeypatch, root, first)
     spawned = _record_spawns(monkeypatch)
 
-    repeated = runtime.register("claude", "studio", os.getpid(), str(root))
+    repeated = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert repeated == first
     assert Registry(root).routes() == [first]
@@ -341,7 +341,7 @@ def test_drifted_claude_start_without_same_session_identity_replaces_route(
     _bind_hook(monkeypatch, session_id, project_b, profile)
     spawned = _record_spawns(monkeypatch)
 
-    repeated = runtime.register("claude", "studio", os.getpid(), str(root))
+    repeated = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert repeated is not None
     assert repeated.generation != first.generation
@@ -379,7 +379,7 @@ def test_drifted_codex_start_replaces_route_unchanged(
     monkeypatch.setattr(claude_runtime, "claude_agents", native_agents)
     spawned = _record_spawns(monkeypatch)
 
-    repeated = runtime.register("codex", "studio", os.getpid(), str(root))
+    repeated = registration.register("codex", "studio", os.getpid(), str(root))
 
     assert repeated is not None
     assert repeated != first
@@ -411,7 +411,7 @@ def test_repeated_claude_start_same_cwd_reuses_live_generation(
     _bootstrap_stub(monkeypatch, root, first)
     spawned = _record_spawns(monkeypatch)
 
-    repeated = runtime.register("claude", "studio", os.getpid(), str(root))
+    repeated = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert repeated == first
     assert Registry(root).routes() == [first]
@@ -430,7 +430,7 @@ def test_first_claude_start_registers_and_spawns_unchanged(
     _bind_hook(monkeypatch, session_id, project, profile)
     spawned = _record_spawns(monkeypatch)
 
-    registered = runtime.register("claude", "studio", os.getpid(), str(root))
+    registered = registration.register("claude", "studio", os.getpid(), str(root))
 
     assert registered is not None
     assert registered.cwd == str(project.resolve())

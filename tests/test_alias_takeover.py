@@ -15,7 +15,8 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import cli, runtime
+from cross_agent_chat import cli, couriers, hook_io, ownership, wire
+from cross_agent_chat import registration as registration_module
 from cross_agent_chat.core import (
     AliasInUse,
     ChatError,
@@ -72,10 +73,10 @@ def detached_pid() -> Iterator[int]:
 def registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_TEAM_NAME", raising=False)
-    monkeypatch.setattr(runtime, "_devin_hook_invocation", lambda pid: False)
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *args: None)
-    monkeypatch.setattr(runtime, "_owner_anchor_document", lambda *args: None)
-    monkeypatch.setattr(runtime, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))
+    monkeypatch.setattr(hook_io, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *args: None)
+    monkeypatch.setattr(ownership, "_owner_anchor_document", lambda *args: None)
+    monkeypatch.setattr(ownership, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))
     return tmp_path / "state"
 
 
@@ -88,11 +89,11 @@ def test_a_detached_worker_does_not_take_a_live_sessions_alias(
     Registry(root).upsert(route(tmp_path, "claude", os.getpid()))
     monkeypatch.setenv("CAC_ALIAS", ALIAS)
     assert process_facts(detached_pid) is not None
-    assert runtime._environment_alias(root, detached_pid) is None
+    assert ownership._environment_alias(root, detached_pid) is None
     # Neither may any other live process, ancestor or not.
-    assert runtime._environment_alias(root, os.getppid()) is None
+    assert ownership._environment_alias(root, os.getppid()) is None
     # The holder itself keeps it.
-    assert runtime._environment_alias(root, os.getpid()) == ALIAS
+    assert ownership._environment_alias(root, os.getpid()) == ALIAS
 
 
 def test_a_restarted_session_reclaims_its_alias_from_a_gone_holder(
@@ -102,10 +103,10 @@ def test_a_restarted_session_reclaims_its_alias_from_a_gone_holder(
     registry = Registry(root)
     registry.upsert(route(tmp_path, "codex", dead_pid()))
     monkeypatch.setenv("CAC_ALIAS", ALIAS)
-    assert runtime._environment_alias(root, os.getpid()) == ALIAS
+    assert ownership._environment_alias(root, os.getpid()) == ALIAS
     registry.compact_dead()  # the binding is now offline, not removed
     assert registry.bound_alias(ALIAS) is not None
-    assert runtime._environment_alias(root, os.getpid()) == ALIAS
+    assert ownership._environment_alias(root, os.getpid()) == ALIAS
 
 
 def test_the_routes_lock_refuses_any_live_holders_alias(tmp_path: Path, detached_pid: int) -> None:
@@ -132,10 +133,10 @@ def test_registration_racing_a_live_holder_registers_without_the_alias(
     Registry(root).upsert(holder)
     monkeypatch.setenv("CAC_ALIAS", ALIAS)
     # The environment check ran before the holder published its route.
-    monkeypatch.setattr(runtime, "_environment_alias", lambda root, pid: ALIAS)
+    monkeypatch.setattr(ownership, "_environment_alias", lambda root, pid: ALIAS)
     session = str(uuid4())
     monkeypatch.setattr(
-        runtime,
+        hook_io,
         "hook_input",
         lambda event: {"session_id": session, "cwd": str(tmp_path), "hook_event_name": event},
     )
@@ -160,7 +161,7 @@ def test_a_zombie_holder_gives_up_its_alias(
         Registry(root).upsert(holder)
         assert not holder.process_is_live()
         monkeypatch.setenv("CAC_ALIAS", ALIAS)
-        assert runtime._environment_alias(root, os.getpid()) == ALIAS
+        assert ownership._environment_alias(root, os.getpid()) == ALIAS
         assert Registry(root).compact_dead() == []
     finally:
         exited.wait()
@@ -194,7 +195,7 @@ def test_a_stale_binding_on_a_recycled_pid_is_reclaimed(
     stale = replace(route(tmp_path, "codex", detached_pid), process_start=(birth[0] - 1, 0))
     Registry(root).upsert(stale)
     monkeypatch.setenv("CAC_ALIAS", ALIAS)
-    assert runtime._environment_alias(root, os.getpid()) == ALIAS
+    assert ownership._environment_alias(root, os.getpid()) == ALIAS
     claimant = route(tmp_path, "claude", os.getpid())
     assert Registry(root).upsert_or_reuse_live_owner(claimant) == claimant
 
@@ -215,7 +216,7 @@ def test_courier_recovery_does_not_take_an_alias_claimed_meanwhile(
     session = str(uuid4())
 
     def register() -> Route:
-        return runtime.register_route(
+        return registration_module.register_route(
             "codex", "node", os.getpid(), root, session, str(tmp_path), ALIAS
         )
 
@@ -229,7 +230,7 @@ def test_courier_recovery_does_not_take_an_alias_claimed_meanwhile(
         Registry(root).upsert(holder)
         raise ChatError("synthetic missing courier socket")
 
-    monkeypatch.setattr(runtime, "request_socket", courier_gone)
+    monkeypatch.setattr(wire, "request_socket", courier_gone)
     with pytest.raises(AliasInUse):
         register()
     assert Registry(root).bound_alias(ALIAS) == holder

@@ -49,15 +49,14 @@ from cross_agent_chat.core import (
     UnknownDeliveryError,
     session_key,
 )
-from cross_agent_chat.remote import parse_remote_envelope
-from cross_agent_chat.runtime import (
+from cross_agent_chat.couriers import (
     ACCEPT_TIMEOUT_SECONDS,
-    REMOTE_TIMEOUT_SECONDS,
-    Target,
-    _send_local_target,
     courier_accept,
     unknown_delivery_diagnostic,
 )
+from cross_agent_chat.remote import parse_remote_envelope
+from cross_agent_chat.roster import Target
+from cross_agent_chat.sending import REMOTE_TIMEOUT_SECONDS, _send_local_target
 
 
 def _write_private_marker(path: Path, value: bytes) -> None:
@@ -1737,10 +1736,10 @@ def test_claude_lookup_discovery_and_revalidation_fail_before_effect(
             raise ChatError("ListAgents failed")
         return "API A [ABC123]"
 
-    monkeypatch.setattr("cross_agent_chat.runtime.exact_agent", exact_agent)
-    monkeypatch.setattr("cross_agent_chat.runtime.discover_target_ref", discover)
+    monkeypatch.setattr("cross_agent_chat.claude_runtime.exact_agent", exact_agent)
+    monkeypatch.setattr("cross_agent_chat.claude_runtime.discover_target_ref", discover)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.sendmessage",
+        "cross_agent_chat.claude_runtime.sendmessage",
         lambda *_: pytest.fail("SendMessage ran after a pre-effect failure"),
     )
 
@@ -1766,10 +1765,12 @@ def test_claude_unknown_response_keeps_actual_provider(
         "kind": "interactive",
         "cwd": route.cwd,
     }
-    monkeypatch.setattr("cross_agent_chat.runtime.exact_agent", lambda *_: agent)
-    monkeypatch.setattr("cross_agent_chat.runtime.discover_target_ref", lambda *_: "API A [ABC123]")
+    monkeypatch.setattr("cross_agent_chat.claude_runtime.exact_agent", lambda *_: agent)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.sendmessage",
+        "cross_agent_chat.claude_runtime.discover_target_ref", lambda *_: "API A [ABC123]"
+    )
+    monkeypatch.setattr(
+        "cross_agent_chat.claude_runtime.sendmessage",
         lambda *_: (_ for _ in ()).throw(UnknownDeliveryError("receipt lost")),
     )
 
@@ -1808,10 +1809,12 @@ def test_claude_unknown_phase_is_body_free_and_exact_response_gated(
         "kind": "interactive",
         "cwd": route.cwd,
     }
-    monkeypatch.setattr("cross_agent_chat.runtime.exact_agent", lambda *_: agent)
-    monkeypatch.setattr("cross_agent_chat.runtime.discover_target_ref", lambda *_: "API A [ABC123]")
+    monkeypatch.setattr("cross_agent_chat.claude_runtime.exact_agent", lambda *_: agent)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.sendmessage",
+        "cross_agent_chat.claude_runtime.discover_target_ref", lambda *_: "API A [ABC123]"
+    )
+    monkeypatch.setattr(
+        "cross_agent_chat.claude_runtime.sendmessage",
         lambda *_: (_ for _ in ()).throw(ClaudeSendMessageUnknownDelivery(phase)),
     )
     event_id = str(uuid4())
@@ -1876,7 +1879,7 @@ def test_local_claude_diagnostic_marks_one_unknown_without_body_leakage(
         pid=target_route.pid,
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.canonical_source_alias", lambda *_, **__: source.alias
+        "cross_agent_chat.sending.canonical_source_alias", lambda *_, **__: source.alias
     )
 
     def response(_path: Path, payload: dict[str, object], **_: object) -> dict[str, object]:
@@ -1893,7 +1896,7 @@ def test_local_claude_diagnostic_marks_one_unknown_without_body_leakage(
             value["provider"] = "codex"
         return value
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", response)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", response)
 
     with pytest.raises(UnknownDeliveryError) as error:
         _send_local_target(
@@ -1930,12 +1933,12 @@ def test_claude_alias_is_validated_before_sendmessage(
         "kind": "interactive",
         "cwd": route.cwd,
     }
-    monkeypatch.setattr("cross_agent_chat.runtime.exact_agent", lambda *_: agent)
+    monkeypatch.setattr("cross_agent_chat.claude_runtime.exact_agent", lambda *_: agent)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.discover_target_ref", lambda *_: "Long name [ABC123]"
+        "cross_agent_chat.claude_runtime.discover_target_ref", lambda *_: "Long name [ABC123]"
     )
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.sendmessage",
+        "cross_agent_chat.claude_runtime.sendmessage",
         lambda *_: pytest.fail("SendMessage ran before alias validation"),
     )
 

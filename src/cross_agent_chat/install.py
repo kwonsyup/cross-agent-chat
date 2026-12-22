@@ -57,8 +57,8 @@ from cross_agent_chat.native_helper import (
     native_helper_create_hook_group,
     native_helper_dispatch_hook_group,
 )
-from cross_agent_chat.runtime import MCP_TOOL_TIMEOUT_SECONDS
 from cross_agent_chat.tailnet import LOCAL_BROKER_HOST, LOCAL_BROKER_PORT, valid_tailnet_address
+from cross_agent_chat.wire import MCP_TOOL_TIMEOUT_SECONDS
 
 SERVER_NAME: Final = "cross-agent-chat"
 OWNED_MCP_TOOLS: Final[tuple[str, ...]] = ("chat_peers", "chat_send", "chat_status")
@@ -3144,7 +3144,7 @@ class Installer:
         if service is None or service.program != self.executable:
             return False
         try:
-            from cross_agent_chat.runtime import request_tailnet
+            from cross_agent_chat.wire import request_tailnet
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -3207,7 +3207,7 @@ class Installer:
                 or self._local_broker_listener_pid(timeout=min(5.0, remaining)) != service.pid
             ):
                 return False
-            from cross_agent_chat.runtime import request_tailnet
+            from cross_agent_chat.wire import request_tailnet
 
             remaining = health_deadline - time.monotonic()
             if remaining <= 0:
@@ -3516,7 +3516,7 @@ class Installer:
     def _stop_couriers(self) -> None:
         if not self.state.exists():
             return
-        from cross_agent_chat.runtime import shutdown_couriers
+        from cross_agent_chat.couriers import shutdown_couriers
 
         shutdown_couriers(self.state)
 

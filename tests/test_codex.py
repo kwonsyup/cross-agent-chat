@@ -13,15 +13,17 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import __version__, runtime
+from cross_agent_chat import __version__, codex_hooks, couriers, hook_io, tracking, wire
 from cross_agent_chat.codex import (
     CodexCourier,
     hook_context,
     native_thread_titles,
     queue_native_input,
 )
+from cross_agent_chat.codex_hooks import codex_stop
 from cross_agent_chat.core import ChatError, IntentStore, Registry, Route, UnknownDeliveryError
-from cross_agent_chat.runtime import MAX_FRAME_BYTES, codex_stop, register, unregister
+from cross_agent_chat.registration import register, unregister
+from cross_agent_chat.wire import MAX_FRAME_BYTES
 
 FAKE_SERVER_READY_SECONDS = 30.0
 
@@ -78,7 +80,7 @@ def test_exec_courier_accept_is_decided_pre_effect() -> None:
     )
     courier = CodexCourier(alias=route.alias, generation=route.generation)
 
-    response = runtime.courier_accept(
+    response = couriers.courier_accept(
         route,
         courier,
         str(uuid4()),
@@ -87,7 +89,7 @@ def test_exec_courier_accept_is_decided_pre_effect() -> None:
     )
 
     assert response["status"] == "PRE_EFFECT_REJECTED"
-    assert response.get("error") == runtime.COURIER_EXEC_PRE_EFFECT_REASON
+    assert response.get("error") == couriers.COURIER_EXEC_PRE_EFFECT_REASON
     assert courier.peek() == []
 
 
@@ -137,7 +139,7 @@ def test_interactive_courier_accept_remains_deliverable() -> None:
     courier = CodexCourier(alias=route.alias, generation=route.generation)
     event_id = str(uuid4())
 
-    response = runtime.courier_accept(
+    response = couriers.courier_accept(
         route, courier, event_id, "interactive delivery", consumer_kind="interactive"
     )
 
@@ -217,25 +219,25 @@ def test_sender_status_surfaces_exec_refusal_as_terminal_no_effect(
     )
     IntentStore(root).mark(event_id, "TRANSPORT_ACCEPTED")
     monkeypatch.setattr(
-        runtime,
+        tracking,
         "_receiving_delivery",
         lambda *_args: (target, target, "original_courier", None),
     )
     monkeypatch.setattr(
-        runtime,
+        tracking,
         "_inspect_receiving_courier",
         lambda *_args: (
             {
                 "event_state": "pre_effect_rejected",
                 "courier_version": "0.5.11",
                 "courier_incarnation": str(uuid4()),
-                "reason": runtime.COURIER_EXEC_PENDING_REFUSAL_REASON,
+                "reason": couriers.COURIER_EXEC_PENDING_REFUSAL_REASON,
             },
             None,
         ),
     )
 
-    status = runtime.owner_event_status(root, event_id)
+    status = tracking.owner_event_status(root, event_id)
 
     assert status["status"] == "PRE_EFFECT_REJECTED"
     assert status["delivery_observation"] == "pre_effect_rejected"
@@ -256,7 +258,7 @@ def test_exec_stop_hook_does_not_peek_or_ack(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -285,7 +287,7 @@ def test_exec_stop_hook_does_not_peek_or_ack(
             "consumer_kind": "exec",
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
     codex_stop(os.getpid(), str(root))
 
     assert calls == ["health", "reject_exec_pending"]
@@ -304,7 +306,7 @@ def test_unknown_consumer_kind_defers_stop_and_records_pending_reason(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -332,10 +334,10 @@ def test_unknown_consumer_kind_defers_stop_and_records_pending_reason(
             "schema_version": 1,
             "status": "STOP_DEFERRED",
             "generation": route.generation,
-            "reason": runtime.COURIER_STOP_METADATA_UNKNOWN_REASON,
+            "reason": codex_hooks.COURIER_STOP_METADATA_UNKNOWN_REASON,
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
     codex_stop(os.getpid(), str(root))
 
     assert calls == ["health", "defer_stop"]
@@ -354,7 +356,7 @@ def test_exec_hook_source_upgrades_unknown_cached_kind_and_rejects_pending(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -389,10 +391,10 @@ def test_exec_hook_source_upgrades_unknown_cached_kind_and_rejects_pending(
             "generation": route.generation,
             "event_ids": [],
             "unknown_event_ids": [],
-            "reason": runtime.COURIER_EXEC_PENDING_REFUSAL_REASON,
+            "reason": couriers.COURIER_EXEC_PENDING_REFUSAL_REASON,
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
     codex_stop(os.getpid(), str(root))
 
     assert calls == [("health", None), ("reject_exec_pending", "exec")]
@@ -414,9 +416,9 @@ def test_process_consumer_kind_uses_only_codex_argv(
         returncode = 0
         stdout = " ".join(argv)
 
-    monkeypatch.setattr("cross_agent_chat.runtime.subprocess.run", lambda *args, **kwargs: Result())
+    monkeypatch.setattr("cross_agent_chat.hook_io.subprocess.run", lambda *args, **kwargs: Result())
 
-    assert runtime._process_consumer_kind(os.getpid()) == expected
+    assert hook_io._process_consumer_kind(os.getpid()) == expected
 
 
 def test_stop_shares_one_deadline_across_health_peek_and_ack(
@@ -431,7 +433,7 @@ def test_stop_shares_one_deadline_across_health_peek_and_ack(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -446,7 +448,7 @@ def test_stop_shares_one_deadline_across_health_peek_and_ack(
         ),
     )
     now = [100.0]
-    monkeypatch.setattr("cross_agent_chat.runtime.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("cross_agent_chat.wire.time.monotonic", lambda: now[0])
     event_id = str(uuid4())
     calls: list[tuple[str, float]] = []
 
@@ -467,7 +469,7 @@ def test_stop_shares_one_deadline_across_health_peek_and_ack(
             return {"messages": [{"event_id": event_id, "message": "hello"}]}
         return {"schema_version": 1, "status": "ACKNOWLEDGED", "event_ids": [event_id]}
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
 
     codex_stop(os.getpid(), str(root))
 
@@ -490,7 +492,7 @@ def test_stop_does_not_ack_without_remaining_budget_and_reports_unknown_ack_once
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -505,7 +507,7 @@ def test_stop_does_not_ack_without_remaining_budget_and_reports_unknown_ack_once
         ),
     )
     now = [200.0]
-    monkeypatch.setattr("cross_agent_chat.runtime.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("cross_agent_chat.wire.time.monotonic", lambda: now[0])
     event_id = str(uuid4())
     calls: list[str] = []
 
@@ -524,7 +526,7 @@ def test_stop_does_not_ack_without_remaining_budget_and_reports_unknown_ack_once
             return {"messages": [{"event_id": event_id, "message": "hello"}]}
         raise UnknownDeliveryError("delivery state is unknown")
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
     codex_stop(os.getpid(), str(root))
     assert calls == ["health", "peek", "ack"]
     captured = capsys.readouterr()
@@ -544,7 +546,7 @@ def test_stop_does_not_ack_without_remaining_budget_and_reports_unknown_ack_once
             return response
         return original_request(path, payload, **kwargs)
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", exhausted_before_ack)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", exhausted_before_ack)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -575,7 +577,7 @@ def test_stop_deadline_bounds_slow_real_unix_socket_exchanges(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -590,7 +592,7 @@ def test_stop_deadline_bounds_slow_real_unix_socket_exchanges(
         ),
     )
     event_id = str(uuid4())
-    path = runtime.socket_path(root, route)
+    path = wire.socket_path(root, route)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     path.chmod(0o600)
@@ -681,7 +683,7 @@ def test_stop_skips_legacy_experimental_native_queue_without_peeking(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -706,7 +708,7 @@ def test_stop_skips_legacy_experimental_native_queue_without_peeking(
             "delivery_mode": "codex_experimental_queue",
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
 
     codex_stop(os.getpid(), str(root))
 
@@ -729,7 +731,7 @@ def test_stop_requires_exact_stop_bound_health_before_peeking(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -761,7 +763,7 @@ def test_stop_requires_exact_stop_bound_health_before_peeking(
             response["generation"] = str(uuid4())
         return response
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
 
     codex_stop(os.getpid(), str(root))
 
@@ -781,7 +783,7 @@ def test_stop_uses_direct_stop_mode_when_helper_routing_mode_is_experimental(
     )
     Registry(root).upsert(route)
     event_id = str(uuid4())
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -818,7 +820,7 @@ def test_stop_uses_direct_stop_mode_when_helper_routing_mode_is_experimental(
         assert operation == "ack"
         return {"schema_version": 1, "status": "ACKNOWLEDGED", "event_ids": [event_id]}
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
 
     codex_stop(os.getpid(), str(root))
 
@@ -838,7 +840,7 @@ def test_stop_rejects_a_health_answer_carrying_an_unrequested_key(
         pid=os.getpid(),
     )
     Registry(root).upsert(route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -864,7 +866,7 @@ def test_stop_rejects_a_health_answer_carrying_an_unrequested_key(
             "delivery_mechanism": "stop_bound",
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime.request_socket", request)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", request)
 
     codex_stop(os.getpid(), str(root))
 

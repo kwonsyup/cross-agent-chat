@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import tailnet, wire
 from cross_agent_chat.core import (
     DeliveryReceiptStore,
     Intent,
@@ -19,15 +19,11 @@ from cross_agent_chat.core import (
     Route,
     session_key,
 )
+from cross_agent_chat.couriers import _record_transport_receipt
 from cross_agent_chat.native_helper import NativeHelperStore
 from cross_agent_chat.recipient import remote_token
-from cross_agent_chat.runtime import (
-    _record_transport_receipt,
-    event_status,
-    inspect_remote_receiving,
-    owner_event_status,
-)
 from cross_agent_chat.tailnet import TailnetIdentity
+from cross_agent_chat.tracking import event_status, inspect_remote_receiving, owner_event_status
 
 ACCOUNT = "b" * 64
 
@@ -353,9 +349,9 @@ def test_remote_receipt_settles_undecided_custody_over_the_inspect_channel(
             },
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    monkeypatch.setattr(wire, "request_tailnet", broker)
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nBroker": "100.64.0.9"}),
     )
@@ -402,9 +398,9 @@ def test_a_remote_receipt_for_another_event_fails_the_observation(
             },
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
+    monkeypatch.setattr(wire, "request_tailnet", broker)
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nBroker": "100.64.0.9"}),
     )

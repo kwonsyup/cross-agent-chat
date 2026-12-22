@@ -692,12 +692,9 @@ class CourierInbox:
         self.last_wake: dict[str, str] = {}
 
     def take(self, session_id: str, still_open: Callable[[], bool]) -> tuple[str, str] | None:
-        from cross_agent_chat.runtime import (
-            _devin_messages,
-            _route_current,
-            request_socket,
-            socket_path,
-        )
+        from cross_agent_chat.devin_hooks import _devin_messages
+        from cross_agent_chat.ownership import _route_current
+        from cross_agent_chat.wire import request_socket, socket_path
 
         routes = [
             route
@@ -840,7 +837,7 @@ def run(*, state_root_value: str | None, devin: Path | None, engine_args: list[s
 def run_engine(
     binary: Path, provider: str, *, state_root_value: str | None, engine_args: list[str]
 ) -> int:
-    from cross_agent_chat.runtime import presence_is_enabled, state_root
+    from cross_agent_chat.wire import presence_is_enabled, state_root
 
     args = engine_args[1:] if engine_args[:1] == ["--"] else engine_args
 

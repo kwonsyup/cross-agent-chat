@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import codex_desktop, ownership
 from cross_agent_chat.core import ChatError, Registry, Route
 from cross_agent_chat.native_helper import (
     NativeHelperStore,
@@ -279,10 +279,10 @@ def test_dead_registered_helper_is_replaced_before_recreation(
     registry = Registry(tmp_path / "state")
     registry.upsert(original)
     registry.upsert(dead_helper)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
 
     assert store.helper_for_original(original, [original, dead_helper]) is None
-    assert runtime.native_helper_tools(tmp_path / "state", original) == ("native_bootstrap",)
+    assert codex_desktop.native_helper_tools(tmp_path / "state", original) == ("native_bootstrap",)
     replacement, replacement_nonce = store.reserve(original, "a" * 64, [original, dead_helper])
 
     assert replacement.state == "UNKNOWN"
