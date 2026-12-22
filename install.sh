@@ -3,7 +3,7 @@ set -eu
 
 # Installs the latest release by default. CROSS_AGENT_CHAT_VERSION pins a release;
 # CROSS_AGENT_CHAT_SOURCE installs any pip requirement (for example a local checkout).
-repository=https://github.com/kwonsyup/cross-agent-chat.git
+releases=https://github.com/kwonsyup/cross-agent-chat/releases
 
 fail() {
     printf '%s\n' "$1" >&2
@@ -13,18 +13,7 @@ fail() {
 # Prerequisite checks run before any mkdir, staging, or download.
 [ "$(uname -s)" = "Darwin" ] || fail 'Cross Agent Chat supports macOS only.'
 command -v launchctl >/dev/null 2>&1 || fail 'Cross Agent Chat requires launchctl.'
-if [ -z "${CROSS_AGENT_CHAT_SOURCE:-}" ]; then
-    command -v git >/dev/null 2>&1 || fail 'Cross Agent Chat requires git.'
-fi
-if ! command -v uv >/dev/null 2>&1; then
-    if ! {
-        command -v python3 >/dev/null 2>&1 &&
-            python3 -B -c 'import sys; raise SystemExit(sys.version_info < (3, 11))'
-    }; then
-        command -v curl >/dev/null 2>&1 ||
-            fail 'Cross Agent Chat requires uv, python3 >= 3.11, or curl for bootstrap.'
-    fi
-fi
+command -v curl >/dev/null 2>&1 || fail 'Cross Agent Chat requires curl.'
 # shellcheck disable=SC3067 # macOS /bin/sh implements -O; the ownership check is required.
 { [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] && [ -d "$HOME" ] && [ -O "$HOME" ] &&
     [ -w "$HOME" ]; } || fail 'Cross Agent Chat requires a safe owned HOME directory.'
@@ -55,7 +44,10 @@ if [ -n "${CROSS_AGENT_CHAT_PROVIDERS:-}" ]; then
 fi
 
 if [ "${CROSS_AGENT_CHAT_APPROVE:-0}" != "1" ]; then
-    cat >&2 <<'EOF'
+    # Piped into sh, the script itself is stdin, so show the plan and ask on the terminal.
+    terminal=
+    if { : </dev/tty; } 2>/dev/null; then terminal=1; fi
+    plan=$(cat <<'EOF'
 Cross Agent Chat setup will:
 - integrate the installed provider roots (or those named by
   CROSS_AGENT_CHAT_PROVIDERS=claude,codex,devin,agy)
@@ -67,23 +59,22 @@ Cross Agent Chat setup will:
   ~/.cache/cross-agent-chat/backups (backup files may contain secrets)
 - install a runtime under ~/.local/share/cross-agent-chat-runtime, repoint the
   cross-agent-chat entrypoint, and restart the launchd broker (runs now and at login)
-To approve, run the same command with CROSS_AGENT_CHAT_APPROVE=1, for example:
-  curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh
 EOF
-    exit 2
-fi
-
-if [ -z "${CROSS_AGENT_CHAT_SOURCE:-}" ]; then
-    version=${CROSS_AGENT_CHAT_VERSION:-}
-    if [ -z "$version" ]; then
-        version=$(git ls-remote --tags --refs "$repository" 'v*' |
-            sed -n 's|.*refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' |
-            sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
-        [ -n "$version" ] || fail 'Could not find a Cross Agent Chat release.'
+)
+    answer=
+    if [ -z "$terminal" ]; then
+        printf '%s\n' "$plan" >&2
+    else
+        printf '%s\nInstall? [y/N] ' "$plan" >/dev/tty
+        read -r answer </dev/tty || answer=
     fi
-    source_ref=git+$repository@v${version#v}
-else
-    source_ref=$CROSS_AGENT_CHAT_SOURCE
+    case "$answer" in
+        y | Y | yes | YES) ;;
+        *)
+            [ -n "$terminal" ] || fail 'Nothing was changed. To approve, set CROSS_AGENT_CHAT_APPROVE=1.'
+            fail 'Nothing was changed.'
+            ;;
+    esac
 fi
 
 home_root=$(cd "$HOME" && pwd -P)
@@ -112,7 +103,7 @@ if [ -L "$product_root" ] || [ -L "$releases_root" ]; then
     exit 2
 fi
 staged_runtime=
-bootstrap_dir=
+work_dir=
 owner_identity=
 cleanup() {
     if [ -n "$staged_runtime" ]; then
@@ -124,14 +115,37 @@ cleanup() {
         fi
     fi
     rmdir "$releases_root" "$product_root" 2>/dev/null || true
-    if [ -n "$bootstrap_dir" ]; then
-        rm -rf "${bootstrap_dir:?}"
+    if [ -n "$work_dir" ]; then
+        rm -rf "${work_dir:?}"
     fi
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+work_dir=$(mktemp -d /tmp/cross-agent-chat.XXXXXX)
+if [ -n "${CROSS_AGENT_CHAT_SOURCE:-}" ]; then
+    source_ref=$CROSS_AGENT_CHAT_SOURCE
+else
+    version=${CROSS_AGENT_CHAT_VERSION:-}
+    if [ -z "$version" ]; then
+        latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$releases/latest") ||
+            fail 'Could not reach GitHub to find the latest release.'
+        version=${latest##*/}
+    fi
+    version=${version#v}
+    wheel=cross_agent_chat-$version-py3-none-any.whl
+    for file in "$wheel" SHA256SUMS; do
+        curl -fsSL -o "$work_dir/$file" "$releases/download/v$version/$file" ||
+            fail "Could not download Cross Agent Chat $version."
+    done
+    expected=$(awk -v name="$wheel" '$2 == name && length($1) == 64 { print $1 }' "$work_dir/SHA256SUMS")
+    actual=$(shasum -a 256 "$work_dir/$wheel" | awk '{ print $1 }')
+    [ -n "$expected" ] && [ "$expected" = "$actual" ] ||
+        fail 'The downloaded release does not match its checksum.'
+    source_ref=$work_dir/$wheel
+fi
 
 mkdir -p "$releases_root"
 chmod 700 "$product_root" "$releases_root"
@@ -151,10 +165,9 @@ if command -v uv >/dev/null 2>&1; then
 elif python_is_compatible; then
     uv_command=
 else
-    bootstrap_dir=$(mktemp -d /tmp/cross-agent-chat-uv.XXXXXX)
-    curl -fsSL https://astral.sh/uv/install.sh -o "$bootstrap_dir/install-uv.sh"
-    UV_UNMANAGED_INSTALL="$bootstrap_dir/bin" sh "$bootstrap_dir/install-uv.sh"
-    uv_command=$bootstrap_dir/bin/uv
+    curl -fsSL https://astral.sh/uv/install.sh -o "$work_dir/install-uv.sh"
+    UV_UNMANAGED_INSTALL="$work_dir/bin" sh "$work_dir/install-uv.sh"
+    uv_command=$work_dir/bin/uv
 fi
 
 if [ -n "$uv_command" ]; then

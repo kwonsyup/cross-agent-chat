@@ -21,24 +21,24 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import codex_daemon, runtime
+from cross_agent_chat import codex_daemon, courier_server, couriers, ownership, wire
 from cross_agent_chat.codex import CodexCourier
 from cross_agent_chat.codex_daemon import CodexDaemonIngress
 from cross_agent_chat.core import (
     ChatError,
-    DeliveryReceiptStore,
     Inbox,
     Registry,
     Route,
     UnknownDeliveryError,
     session_key,
 )
+from cross_agent_chat.intents import DeliveryReceiptStore
 from cross_agent_chat.native_helper import (
     NATIVE_QUEUE_BINARY_ENV_VAR,
     NATIVE_QUEUE_ENV_VALUE,
     NATIVE_QUEUE_ENV_VAR,
 )
-from cross_agent_chat.runtime import request_socket
+from cross_agent_chat.wire import request_socket
 
 
 @contextmanager
@@ -294,45 +294,6 @@ def test_expected_turn_refusal_stays_pre_effect_without_idle_fallback(tmp_path: 
         assert not any(c["method"] in {"turn/start", "thread/queue/add"} for c in calls)
 
 
-def test_new_ingress_mode_is_negotiated_and_old_health_consumers_keep_their_shape(
-    tmp_path: Path,
-) -> None:
-    with provider(tmp_path) as (ingress, _, _):
-        old = runtime.courier_health(
-            ingress.route,
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            daemon_ingress=ingress,
-        )
-        assert old["delivery_mode"] == "codex_stop_bound"
-        assert old["delivery_mechanism"] == "stop_bound"
-        new = runtime.courier_health(
-            ingress.route,
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            include_owning_daemon=True,
-            daemon_ingress=ingress,
-        )
-        assert new["delivery_mode"] == "codex_daemon_input"
-        assert new["delivery_mechanism"] == "owning_daemon"
-        target = runtime.Target(
-            alias=ingress.route.alias,
-            provider="codex",
-            device="test",
-            project="task",
-            generation=ingress.route.generation,
-            session_key="a" * 64,
-            remote=False,
-            delivery_mode="codex_daemon_input",
-            delivery_mechanism="owning_daemon",
-        )
-        assert target.public(include_delivery_mode=True)["delivery_mode"] == "codex_stop_bound"
-        assert (
-            target.public(include_delivery_mode=True, include_owning_daemon=True)["delivery_mode"]
-            == "codex_daemon_input"
-        )
-
-
 def test_unversioned_daemon_qualifies_by_input_capabilities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -362,63 +323,6 @@ def test_unversioned_daemon_qualifies_by_input_capabilities(
         assert calls[-1]["params"] == calls[-2]["params"] == {}
 
 
-def test_negotiated_daemon_roster_reaches_sender_capabilities_and_legacy_parser_stays_usable(
-    tmp_path: Path,
-) -> None:
-    """New vocabulary must never leak into a strict old broker response."""
-    with provider(tmp_path) as (ingress, _, _):
-        target = runtime.Target(
-            alias=ingress.route.alias,
-            provider="codex",
-            device="test",
-            project="task",
-            generation=ingress.route.generation,
-            session_key="a" * 64,
-            remote=False,
-            delivery_mode="codex_daemon_input",
-            delivery_mechanism="owning_daemon",
-        )
-
-        def roster(owning: bool) -> dict[str, object]:
-            row = target.public(
-                include_delivery_mode=True,
-                include_delivery_mechanism=True,
-                include_owning_daemon=owning,
-                include_handle=False,
-            )
-            row.update(generation=target.generation, session_key=target.session_key)
-            return {"schema_version": 1, "peers": [row]}
-
-        new = roster(True)
-        with pytest.raises(ChatError, match="invalid discovery"):
-            runtime._targets_from_tailnet(
-                "100.64.0.2",
-                new,
-                include_delivery_mode=True,
-                include_delivery_mechanism=True,
-            )
-        [parsed] = runtime._targets_from_tailnet(
-            "100.64.0.2",
-            new,
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-            include_owning_daemon=True,
-        )
-        receiving = runtime.destination_receiving(parsed)
-        assert receiving["parked_wake"] is True
-        assert receiving["active_turn_input"] is True
-        assert receiving["delivery_observation"] == "not_observed"
-        [legacy] = runtime._targets_from_tailnet(
-            "100.64.0.2",
-            roster(False),
-            include_delivery_mode=True,
-            include_delivery_mechanism=True,
-        )
-        assert legacy.delivery_mode == "codex_stop_bound"
-        assert legacy.session_key == parsed.session_key
-        assert legacy.generation == parsed.generation
-
-
 def _running_daemon_report(version: str, endpoint: Path) -> Callable[..., object]:
     def running(command: list[str], **_: object) -> object:
         return subprocess.CompletedProcess(
@@ -439,7 +343,7 @@ def _running_daemon_report(version: str, endpoint: Path) -> Callable[..., object
 
 def _started_courier(root: Path, route: Route) -> threading.Thread:
     worker = threading.Thread(
-        target=runtime.courier_server,
+        target=courier_server.courier_server,
         kwargs={
             "provider": route.provider,
             "state_root_value": str(root),
@@ -451,7 +355,7 @@ def _started_courier(root: Path, route: Route) -> threading.Thread:
         daemon=True,
     )
     worker.start()
-    path = runtime.socket_path(root, route)
+    path = wire.socket_path(root, route)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         try:
@@ -478,7 +382,7 @@ def _started_courier(root: Path, route: Route) -> threading.Thread:
 
 def _stop_courier(root: Path, route: Route, worker: threading.Thread) -> None:
     request_socket(
-        runtime.socket_path(root, route),
+        wire.socket_path(root, route),
         {"schema_version": 1, "operation": "shutdown", "generation": route.generation},
         timeout=30.0,
     )
@@ -505,7 +409,7 @@ def test_courier_accept_prefers_daemon_ingress_over_configured_queue(
             lambda **kwargs: pytest.fail("queue must not run behind a daemon ingress"),
         )
         event = str(uuid4())
-        result = runtime.courier_accept(
+        result = couriers.courier_accept(
             ingress.route, courier, event, "through the owner", daemon_ingress=ingress
         )
         assert result["status"] == "TRANSPORT_ACCEPTED"
@@ -521,8 +425,8 @@ def test_experimental_env_yields_to_exact_qualified_owning_daemon(
         Registry(root).upsert(ingress.route)
         monkeypatch.setenv(NATIVE_QUEUE_ENV_VAR, NATIVE_QUEUE_ENV_VALUE)
         monkeypatch.setenv(NATIVE_QUEUE_BINARY_ENV_VAR, sys.executable)
-        monkeypatch.setattr(runtime, "_route_owner_current", lambda *_args: True)
-        monkeypatch.setattr(runtime, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
+        monkeypatch.setattr(ownership, "_route_owner_current", lambda *_args: True)
+        monkeypatch.setattr(ownership, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
@@ -533,7 +437,7 @@ def test_experimental_env_yields_to_exact_qualified_owning_daemon(
             lambda **kwargs: pytest.fail("queue must not run for a daemon-owned route"),
         )
         worker = _started_courier(root, ingress.route)
-        path = runtime.socket_path(root, ingress.route)
+        path = wire.socket_path(root, ingress.route)
         event = str(uuid4())
         try:
             response = request_socket(
@@ -582,8 +486,8 @@ def test_missing_daemon_method_falls_back_to_durable_inbox(
         Registry(root).upsert(ingress.route)
         monkeypatch.setenv(NATIVE_QUEUE_ENV_VAR, NATIVE_QUEUE_ENV_VALUE)
         monkeypatch.setenv(NATIVE_QUEUE_BINARY_ENV_VAR, sys.executable)
-        monkeypatch.setattr(runtime, "_route_owner_current", lambda *_args: True)
-        monkeypatch.setattr(runtime, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
+        monkeypatch.setattr(ownership, "_route_owner_current", lambda *_args: True)
+        monkeypatch.setattr(ownership, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
@@ -595,7 +499,7 @@ def test_missing_daemon_method_falls_back_to_durable_inbox(
             lambda **kwargs: queued.append(kwargs),
         )
         worker = _started_courier(root, ingress.route)
-        path = runtime.socket_path(root, ingress.route)
+        path = wire.socket_path(root, ingress.route)
         event = str(uuid4())
         try:
             response = request_socket(
@@ -656,7 +560,7 @@ def test_removed_method_at_send_falls_back_once(tmp_path: Path) -> None:
         ingress.check()
         assert ingress.available
         event = str(uuid4())
-        result = runtime.courier_accept(
+        result = couriers.courier_accept(
             ingress.route, courier, event, "hello", daemon_ingress=ingress
         )
         assert result["status"] == "TRANSPORT_ACCEPTED"
@@ -673,10 +577,10 @@ def test_no_env_and_no_owning_daemon_stays_stop_bound(
         root = tmp_path / "state"
         Registry(root).upsert(ingress.route)
         monkeypatch.delenv(NATIVE_QUEUE_ENV_VAR, raising=False)
-        monkeypatch.setattr(runtime, "_route_owner_current", lambda *_args: True)
-        monkeypatch.setattr(runtime, "_courier_owner_binary", lambda *_args: None)
+        monkeypatch.setattr(ownership, "_route_owner_current", lambda *_args: True)
+        monkeypatch.setattr(ownership, "_courier_owner_binary", lambda *_args: None)
         worker = _started_courier(root, ingress.route)
-        path = runtime.socket_path(root, ingress.route)
+        path = wire.socket_path(root, ingress.route)
         event = str(uuid4())
         try:
             response = request_socket(
@@ -729,15 +633,15 @@ def test_daemon_ingress_accept_lands_the_receipt_before_the_answer(
     with provider(tmp_path) as (ingress, calls, _):
         root = tmp_path / "state"
         Registry(root).upsert(ingress.route)
-        monkeypatch.setattr(runtime, "_route_owner_current", lambda *_args: True)
-        monkeypatch.setattr(runtime, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
+        monkeypatch.setattr(ownership, "_route_owner_current", lambda *_args: True)
+        monkeypatch.setattr(ownership, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
             _running_daemon_report("development", ingress.endpoint),
         )
         worker = _started_courier(root, ingress.route)
-        path = runtime.socket_path(root, ingress.route)
+        path = wire.socket_path(root, ingress.route)
         event = str(uuid4())
         try:
             response = request_socket(
@@ -787,8 +691,8 @@ def test_uncertain_daemon_effect_never_falls_through_to_the_queue(
         Registry(root).upsert(ingress.route)
         monkeypatch.setenv(NATIVE_QUEUE_ENV_VAR, NATIVE_QUEUE_ENV_VALUE)
         monkeypatch.setenv(NATIVE_QUEUE_BINARY_ENV_VAR, sys.executable)
-        monkeypatch.setattr(runtime, "_route_owner_current", lambda *_args: True)
-        monkeypatch.setattr(runtime, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
+        monkeypatch.setattr(ownership, "_route_owner_current", lambda *_args: True)
+        monkeypatch.setattr(ownership, "_courier_owner_binary", lambda *_args: Path("/bound/codex"))
         monkeypatch.setattr(
             codex_daemon.subprocess,
             "run",
@@ -799,7 +703,7 @@ def test_uncertain_daemon_effect_never_falls_through_to_the_queue(
             lambda **kwargs: pytest.fail("an uncertain daemon effect must not fall through"),
         )
         worker = _started_courier(root, ingress.route)
-        path = runtime.socket_path(root, ingress.route)
+        path = wire.socket_path(root, ingress.route)
         event = str(uuid4())
         try:
             response = request_socket(

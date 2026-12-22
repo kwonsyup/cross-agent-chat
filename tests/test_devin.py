@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import couriers, devin_hooks, ownership, roster, sending, tailnet, wire
 from cross_agent_chat.core import (
     MAX_MESSAGE_BYTES,
     ChatError,
@@ -43,6 +43,9 @@ from cross_agent_chat.recipient import remote_token
 from cross_agent_chat.remote import parse_remote_envelope
 from cross_agent_chat.tailnet import TailnetIdentity
 
+# Fixed, because it is part of a test name and parallel runs must agree on those.
+EVENT_SESSION = "6b85d3e0-4827-4d9c-a61b-a1b4fac41cc8"
+
 
 def _hook(event: str, *, session_id: str | None = None, prompt_id: str | None = None) -> str:
     payload: dict[str, object] = {
@@ -62,10 +65,10 @@ def test_duplicate_absent_devin_session_end_is_a_noop_but_pid_mismatch_fails(
 ) -> None:
     state = tmp_path / "state"
     session_id = str(uuid4())
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
     monkeypatch.setattr("sys.stdin", io.StringIO(_hook("SessionEnd", session_id=session_id)))
 
-    runtime.unregister_devin(123, str(state))
+    devin_hooks.unregister_devin(123, str(state))
 
     route = Route.create(
         provider="devin",
@@ -77,7 +80,7 @@ def test_duplicate_absent_devin_session_end_is_a_noop_but_pid_mismatch_fails(
     Registry(state).upsert(route)
     monkeypatch.setattr("sys.stdin", io.StringIO(_hook("SessionEnd", session_id=session_id)))
     with pytest.raises(ChatError, match="exact Devin session route is unavailable"):
-        runtime.unregister_devin(123, str(state))
+        devin_hooks.unregister_devin(123, str(state))
 
 
 def _devin_live_session(
@@ -111,7 +114,7 @@ def _devin_live_session(
 def _session_end(monkeypatch: pytest.MonkeyPatch, session_id: str) -> Callable[[int, str], None]:
     def end(pid: int, state: str) -> None:
         monkeypatch.setattr("sys.stdin", io.StringIO(_hook("SessionEnd", session_id=session_id)))
-        runtime.unregister_devin(pid, state)
+        devin_hooks.unregister_devin(pid, state)
 
     return end
 
@@ -123,7 +126,7 @@ def test_rejected_devin_session_end_preserves_route_capability_and_custody(
     state = tmp_path / "state"
     session_id = str(uuid4())
     route = _devin_live_session(state, tmp_path, session_id, pid=456)
-    marker = runtime.devin_tool_boundary_path(state, route)
+    marker = couriers.devin_tool_boundary_path(state, route)
     marker.touch()
     requests: list[tuple[Path, dict[str, object]]] = []
 
@@ -131,9 +134,9 @@ def test_rejected_devin_session_end_preserves_route_capability_and_custody(
         requests.append((path, payload))
         return {}
 
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(tmp_path))
-    monkeypatch.setattr(runtime, "request_socket", request)
+    monkeypatch.setattr(wire, "request_socket", request)
 
     with pytest.raises(ChatError, match="exact Devin session route is unavailable"):
         _session_end(monkeypatch, session_id)(457, str(state))
@@ -155,7 +158,7 @@ def test_rejected_devin_session_end_wrong_cwd_preserves_state(
     other.mkdir()
     session_id = str(uuid4())
     route = _devin_live_session(state, workspace, session_id, pid=456)
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(other))
 
     with pytest.raises(ChatError, match="exact Devin session route is unavailable"):
@@ -173,7 +176,7 @@ def test_rejected_devin_session_end_keeps_custom_child_hold_at_boundaries(
     state = tmp_path / "state"
     session_id = str(uuid4())
     route = _devin_live_session(state, tmp_path, session_id, pid=456)
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(tmp_path))
 
     with pytest.raises(ChatError, match="exact Devin session route is unavailable"):
@@ -182,23 +185,23 @@ def test_rejected_devin_session_end_keeps_custom_child_hold_at_boundaries(
     # Mutating before refusing would release this queued body to a boundary that can
     # belong to the still-running custom child.
     message = {"event_id": str(uuid4()), "message": "root only"}
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args, **_kwargs: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_live_devin_keys", lambda _root: frozenset())
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: [message])
+    monkeypatch.setattr(devin_hooks, "_devin_route", lambda *_args, **_kwargs: route)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(devin_hooks, "_live_devin_keys", lambda _root: frozenset())
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: [message])
     acknowledged: list[list[dict[str, str]]] = []
     monkeypatch.setattr(
-        runtime, "_ack_devin", lambda _root, _route, value: acknowledged.append(value)
+        devin_hooks, "_ack_devin", lambda _root, _route, value: acknowledged.append(value)
     )
     monkeypatch.setattr("sys.stdin", _tool_hook("PostToolUse", "exec", session_id=session_id))
 
-    runtime.devin_post_tool(route.pid, str(state))
+    devin_hooks.devin_post_tool(route.pid, str(state))
 
     assert capsys.readouterr().out == ""
     assert acknowledged == []
 
     monkeypatch.setattr("sys.stdin", io.StringIO(_hook("Stop", session_id=session_id)))
-    runtime.devin_stop(route.pid, str(state))
+    devin_hooks.devin_stop(route.pid, str(state))
 
     assert capsys.readouterr().out == "{}\n"
     assert acknowledged == []
@@ -213,13 +216,13 @@ def test_stale_devin_session_end_waits_for_registration_and_spares_the_new_owner
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     session_id = str(uuid4())
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(workspace))
     monkeypatch.setattr("sys.stdin", io.StringIO(_hook("SessionEnd", session_id=session_id)))
     # The ended original's route is still listed while its delayed hook waits.
     _devin_live_session(state, workspace, session_id, pid=123)
     entered = threading.Event()
-    real_route = runtime._devin_route
+    real_route = devin_hooks._devin_route
 
     def observed(
         root: Path, event_session_id: str, pid: int, *, require_cwd: bool = True
@@ -227,12 +230,12 @@ def test_stale_devin_session_end_waits_for_registration_and_spares_the_new_owner
         entered.set()
         return real_route(root, event_session_id, pid, require_cwd=require_cwd)
 
-    monkeypatch.setattr(runtime, "_devin_route", observed)
+    monkeypatch.setattr(devin_hooks, "_devin_route", observed)
     outcomes: list[str] = []
 
     def end() -> None:
         try:
-            runtime.unregister_devin(123, str(state))
+            devin_hooks.unregister_devin(123, str(state))
         except ChatError as error:
             outcomes.append(str(error))
             return
@@ -265,8 +268,8 @@ def test_valid_devin_session_end_retires_only_its_exact_route(
     session_a, session_b = str(uuid4()), str(uuid4())
     route_a = _devin_live_session(state, workspace_a, session_a, pid=456)
     route_b = _devin_live_session(state, workspace_b, session_b, pid=789)
-    marker_a = runtime.devin_tool_boundary_path(state, route_a)
-    marker_b = runtime.devin_tool_boundary_path(state, route_b)
+    marker_a = couriers.devin_tool_boundary_path(state, route_a)
+    marker_b = couriers.devin_tool_boundary_path(state, route_b)
     marker_a.touch()
     marker_b.touch()
     requests: list[tuple[Path, dict[str, object]]] = []
@@ -275,8 +278,8 @@ def test_valid_devin_session_end_retires_only_its_exact_route(
         requests.append((path, payload))
         return {"schema_version": 1, "status": "STOPPED"}
 
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "request_socket", request)
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "request_socket", request)
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(workspace_a))
     _session_end(monkeypatch, session_a)(456, str(state))
 
@@ -288,7 +291,7 @@ def test_valid_devin_session_end_retires_only_its_exact_route(
     assert DevinSubagentStore(state).custody(session_b) == "hold"
     assert requests == [
         (
-            runtime.socket_path(state, route_a),
+            wire.socket_path(state, route_a),
             {
                 "schema_version": 1,
                 "operation": "shutdown",
@@ -315,7 +318,7 @@ def test_absent_devin_session_end_stays_idempotent_cleanup(
         route, prompt_id=str(uuid4()), tool_name="chat_peers", arguments={}
     )
     DevinSubagentStore(state).launch(session_id, "call_1", "swe-2")
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(tmp_path))
     end = _session_end(monkeypatch, session_id)
 
@@ -422,7 +425,7 @@ def test_stop_requires_prompt_id() -> None:
         ("[]", "JSON object"),
         (json.dumps({"hook_event_name": "Stop", "stop_hook_active": False}), "session identity"),
         (
-            json.dumps({"hook_event_name": "NoSuchEvent", "session_id": str(uuid4())}),
+            json.dumps({"hook_event_name": "NoSuchEvent", "session_id": EVENT_SESSION}),
             "event is invalid",
         ),
         (
@@ -541,7 +544,7 @@ def test_devin_stop_hook_emits_one_bounded_callback_and_acknowledges_once(
         ),
     )
 
-    runtime.devin_stop(123, str(tmp_path))
+    devin_hooks.devin_stop(123, str(tmp_path))
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["decision"] == "block"
@@ -560,7 +563,7 @@ def test_devin_user_prompt_hook_injects_context_before_one_ack(
         nonlocal acknowledgements
         acknowledgements += 1
 
-    monkeypatch.setattr(runtime, "_ack_devin", acknowledge)
+    monkeypatch.setattr(devin_hooks, "_ack_devin", acknowledge)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -574,7 +577,7 @@ def test_devin_user_prompt_hook_injects_context_before_one_ack(
         ),
     )
 
-    runtime.devin_user_prompt(123, str(tmp_path))
+    devin_hooks.devin_user_prompt(123, str(tmp_path))
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
@@ -586,14 +589,14 @@ def test_devin_session_start_validates_without_publishing_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     state = tmp_path / "state"
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "devin_hook_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(devin_hooks, "devin_hook_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
+        ownership, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(_hook("SessionStart", session_id=str(uuid4()))))
 
-    assert runtime.register_devin("studio", 123, str(state)) is None
+    assert devin_hooks.register_devin("studio", 123, str(state)) is None
     assert Registry(state).routes() == []
 
 
@@ -602,16 +605,18 @@ def test_first_devin_prompt_registers_once_and_reuses_generation(
 ) -> None:
     state = tmp_path / "state"
     session_id = str(uuid4())
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "devin_hook_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(devin_hooks, "devin_hook_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
+        ownership, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
     )
-    monkeypatch.setattr(runtime, "recipient_profile_root", lambda *_args: str(tmp_path / "profile"))
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: None)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(
+        ownership, "recipient_profile_root", lambda *_args: str(tmp_path / "profile")
+    )
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: None)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     monkeypatch.setattr(Route, "process_is_live", lambda _route: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: [])
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: [])
 
     def bootstrapped(*_args: object, **_kwargs: object) -> dict[str, object]:
         return {
@@ -620,44 +625,46 @@ def test_first_devin_prompt_registers_once_and_reuses_generation(
             "generation": Registry(state).routes()[0].generation,
         }
 
-    monkeypatch.setattr(runtime, "request_socket", bootstrapped)
+    monkeypatch.setattr(wire, "request_socket", bootstrapped)
     prompt = _hook("UserPromptSubmit", session_id=session_id)
     monkeypatch.setattr("sys.stdin", io.StringIO(prompt))
 
-    runtime.devin_user_prompt(123, str(state), "studio")
+    devin_hooks.devin_user_prompt(123, str(state), "studio")
     first = Registry(state).routes()
     assert len(first) == 1
 
     monkeypatch.setattr("sys.stdin", io.StringIO(prompt))
-    runtime.devin_user_prompt(123, str(state), "studio")
+    devin_hooks.devin_user_prompt(123, str(state), "studio")
     repeated = Registry(state).routes()
     assert len(repeated) == 1
     assert repeated[0].generation == first[0].generation
 
     other = tmp_path / "other"
     other.mkdir()
-    monkeypatch.setattr(runtime, "devin_hook_cwd", lambda: str(other))
+    monkeypatch.setattr(devin_hooks, "devin_hook_cwd", lambda: str(other))
     with pytest.raises(ChatError, match="exact Devin session route is unavailable"):
         monkeypatch.setattr("sys.stdin", io.StringIO(prompt))
-        runtime.devin_user_prompt(123, str(state), "studio")
+        devin_hooks.devin_user_prompt(123, str(state), "studio")
 
 
 def test_first_devin_prompt_accepts_root_working_directory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     state = tmp_path / "state"
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "devin_hook_cwd", lambda: "/")
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(devin_hooks, "devin_hook_cwd", lambda: "/")
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
+        ownership, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
     )
-    monkeypatch.setattr(runtime, "recipient_profile_root", lambda *_args: str(tmp_path / "profile"))
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: None)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: [])
+    monkeypatch.setattr(
+        ownership, "recipient_profile_root", lambda *_args: str(tmp_path / "profile")
+    )
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: None)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: [])
     monkeypatch.setattr("sys.stdin", io.StringIO(_hook("UserPromptSubmit")))
 
-    runtime.devin_user_prompt(123, str(state), "studio")
+    devin_hooks.devin_user_prompt(123, str(state), "studio")
 
     route = Registry(state).routes()[0]
     assert route.cwd == "/"
@@ -671,31 +678,33 @@ def test_repeated_devin_prompt_keeps_busy_registered_courier_on_bootstrap_timeou
     session_id = str(uuid4())
     socket = tmp_path / "courier.sock"
     spawns: list[Route] = []
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "devin_hook_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(devin_hooks, "devin_hook_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
+        ownership, "recipient_owner_identity", lambda *_args: ("a" * 64, Path("/devin"))
     )
-    monkeypatch.setattr(runtime, "recipient_profile_root", lambda *_args: str(tmp_path / "profile"))
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda _root, route: spawns.append(route))
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(
+        ownership, "recipient_profile_root", lambda *_args: str(tmp_path / "profile")
+    )
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda _root, route: spawns.append(route))
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     monkeypatch.setattr(Route, "process_is_live", lambda _route: True)
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: [])
-    monkeypatch.setattr(runtime, "socket_path", lambda *_args: socket)
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: [])
+    monkeypatch.setattr(wire, "socket_path", lambda *_args: socket)
     prompt = _hook("UserPromptSubmit", session_id=session_id)
     monkeypatch.setattr("sys.stdin", io.StringIO(prompt))
 
-    runtime.devin_user_prompt(123, str(state), "studio")
+    devin_hooks.devin_user_prompt(123, str(state), "studio")
     original = Registry(state).routes()[0]
     socket.touch()
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(ChatError("courier timed out")),
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(prompt))
 
-    runtime.devin_user_prompt(123, str(state), "studio")
+    devin_hooks.devin_user_prompt(123, str(state), "studio")
 
     assert Registry(state).routes() == [original]
     assert spawns == [original]
@@ -735,7 +744,7 @@ def test_devin_local_transport_uses_process_memory_inbox_once(tmp_path: Path) ->
     courier = CodexCourier(alias=route.alias, generation=route.generation, provider="devin")
     event_id = str(uuid4())
 
-    accepted = runtime.courier_accept(route, courier, event_id, "bounded source fact")
+    accepted = couriers.courier_accept(route, courier, event_id, "bounded source fact")
 
     assert accepted == {
         "schema_version": 1,
@@ -759,7 +768,7 @@ def test_devin_hook_acknowledges_before_provider_output(
     def acknowledge(_root: Path, _route: object, _messages: list[dict[str, str]]) -> None:
         order.append("ack")
 
-    monkeypatch.setattr(runtime, "_ack_devin", acknowledge)
+    monkeypatch.setattr(devin_hooks, "_ack_devin", acknowledge)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -774,7 +783,7 @@ def test_devin_hook_acknowledges_before_provider_output(
         ),
     )
 
-    runtime.devin_stop(123, str(tmp_path))
+    devin_hooks.devin_stop(123, str(tmp_path))
 
     assert order == ["ack"]
     assert json.loads(capsys.readouterr().out)["decision"] == "block"
@@ -789,7 +798,7 @@ def test_devin_hook_ack_failure_emits_no_provider_output(
     def fail_ack(_root: Path, _route: object, _messages: list[dict[str, str]]) -> None:
         raise ChatError("ack unavailable")
 
-    monkeypatch.setattr(runtime, "_ack_devin", fail_ack)
+    monkeypatch.setattr(devin_hooks, "_ack_devin", fail_ack)
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(
@@ -804,7 +813,7 @@ def test_devin_hook_ack_failure_emits_no_provider_output(
     )
 
     with pytest.raises(ChatError, match="ack unavailable"):
-        runtime.devin_user_prompt(123, str(tmp_path))
+        devin_hooks.devin_user_prompt(123, str(tmp_path))
     assert capsys.readouterr().out == ""
 
 
@@ -913,9 +922,9 @@ def test_devin_pretool_overwrites_model_capability_field(
         pid=123,
     )
     state = tmp_path / "state"
-    monkeypatch.setattr(runtime, "state_root", lambda _value: state)
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(wire, "state_root", lambda _value: state)
+    monkeypatch.setattr(devin_hooks, "_devin_route", lambda *_args: route)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
     monkeypatch.setattr(os, "getppid", lambda: 123)
     payload = {
         "hook_event_name": "PreToolUse",
@@ -926,7 +935,7 @@ def test_devin_pretool_overwrites_model_capability_field(
     }
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
 
-    runtime.devin_pretool(str(state))
+    devin_hooks.devin_pretool(str(state))
 
     output = json.loads(capsys.readouterr().out)
     updated = output["hookSpecificOutput"]["updatedInput"]
@@ -1101,8 +1110,10 @@ def test_pretool_capability_reaches_public_chat_peers_authentication(
     store = DevinCapabilityStore(state)
     token = store.issue(route, prompt_id=str(uuid4()), tool_name="chat_peers", arguments={})
     monkeypatch.setattr("cross_agent_chat.cli.os.getppid", lambda: 123)
-    monkeypatch.setattr("cross_agent_chat.runtime._devin_route", lambda *_args, **_kwargs: route)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr(
+        "cross_agent_chat.devin_hooks._devin_route", lambda *_args, **_kwargs: route
+    )
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     monkeypatch.setattr(
         "cross_agent_chat.cli.peers",
         lambda *_args, **_kwargs: {"schema_version": 1, "peers": []},
@@ -1137,8 +1148,9 @@ def test_pretool_capability_reaches_public_chat_peers_authentication(
 def test_devin_originates_local_send_with_exact_source_alias(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from cross_agent_chat.core import IntentStore, Registry, Route, session_key
-    from cross_agent_chat.runtime import Target
+    from cross_agent_chat.core import Registry, Route, session_key
+    from cross_agent_chat.intents import IntentStore
+    from cross_agent_chat.roster import Target
 
     root = tmp_path / "state"
     source = Route.create(
@@ -1169,10 +1181,10 @@ def test_devin_originates_local_send_with_exact_source_alias(
         cwd=target.cwd,
         pid=target.pid,
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _root: ([target_view], True))
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **_: ([], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([target_view], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **_: ([], True))
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda _path, _payload, **_kwargs: {
             "schema_version": 1,
@@ -1183,7 +1195,7 @@ def test_devin_originates_local_send_with_exact_source_alias(
         },
     )
 
-    result = runtime.send(root, source, target.alias, "bounded local fact")
+    result = sending.send(root, source, target.alias, "bounded local fact")
 
     assert result["to"] == target.alias
     intent = IntentStore(root).intents()[0]
@@ -1194,8 +1206,9 @@ def test_devin_originates_local_send_with_exact_source_alias(
 def test_devin_originates_remote_send_with_exact_source_alias_and_intent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from cross_agent_chat.core import IntentStore, Registry, Route
-    from cross_agent_chat.runtime import Target
+    from cross_agent_chat.core import Registry, Route
+    from cross_agent_chat.intents import IntentStore
+    from cross_agent_chat.roster import Target
 
     root = tmp_path / "state"
     source = Route.create(
@@ -1217,13 +1230,13 @@ def test_devin_originates_remote_send_with_exact_source_alias_and_intent(
         tailnet_address="100.64.0.2",
         tailnet_node_id="nOwner",
     )
-    monkeypatch.setattr(runtime, "_local_discovery", lambda _root: ([], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([], True))
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": "100.64.0.2"}),
     )
-    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *args, **kwargs: ([target], True))
+    monkeypatch.setattr(roster, "_remote_node_targets", lambda *args, **kwargs: ([target], True))
     seen: list[dict[str, object]] = []
 
     def remote(_address: str, payload: dict[str, object], **_kwargs: object) -> dict[str, object]:
@@ -1241,10 +1254,10 @@ def test_devin_originates_remote_send_with_exact_source_alias_and_intent(
             "provider": target.provider,
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", remote)
+    monkeypatch.setattr(wire, "request_tailnet", remote)
 
     token = remote_token("nOwner", target.session_key, target.generation)
-    result = runtime.send(root, source, token, "bounded remote fact")
+    result = sending.send(root, source, token, "bounded remote fact")
 
     assert result["to"] == target.alias
     intent = IntentStore(root).intents()[0]
@@ -1293,12 +1306,12 @@ def _queued_devin_route(
         cwd=str(tmp_path),
         pid=123,
     )
-    monkeypatch.setattr(runtime, "presence_is_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "state_root", lambda _value: tmp_path)
-    monkeypatch.setattr(runtime, "_devin_route", lambda *_args, **_kwargs: route)
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_live_devin_keys", lambda _root: frozenset())
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: list(messages))
+    monkeypatch.setattr(wire, "presence_is_enabled", lambda: True)
+    monkeypatch.setattr(wire, "state_root", lambda _value: tmp_path)
+    monkeypatch.setattr(devin_hooks, "_devin_route", lambda *_args, **_kwargs: route)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(devin_hooks, "_live_devin_keys", lambda _root: frozenset())
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: list(messages))
     acknowledged: list[list[dict[str, str]]] = []
 
     def acknowledge(_root: Path, _route: object, value: list[dict[str, str]]) -> None:
@@ -1306,7 +1319,7 @@ def _queued_devin_route(
         for item in value:
             messages.remove(item)
 
-    monkeypatch.setattr(runtime, "_ack_devin", acknowledge)
+    monkeypatch.setattr(devin_hooks, "_ack_devin", acknowledge)
     return acknowledged
 
 
@@ -1336,7 +1349,7 @@ class _DevinHooks:
         stdin = _tool_hook(
             "PreToolUse", tool, session_id=self.session_id, tool_input=tool_input, tool_use_id=call
         )
-        return self._run(stdin, lambda: runtime.devin_pretool(str(self.root)))
+        return self._run(stdin, lambda: devin_hooks.devin_pretool(str(self.root)))
 
     def post(
         self,
@@ -1353,15 +1366,15 @@ class _DevinHooks:
             output=output,
             tool_use_id=call,
         )
-        return self._run(stdin, lambda: runtime.devin_post_tool(123, str(self.root)))
+        return self._run(stdin, lambda: devin_hooks.devin_post_tool(123, str(self.root)))
 
     def stop(self) -> str:
         stdin = io.StringIO(_hook("Stop", session_id=self.session_id))
-        return self._run(stdin, lambda: runtime.devin_stop(123, str(self.root)))
+        return self._run(stdin, lambda: devin_hooks.devin_stop(123, str(self.root)))
 
     def prompt(self) -> str:
         stdin = io.StringIO(_hook("UserPromptSubmit", session_id=self.session_id))
-        return self._run(stdin, lambda: runtime.devin_user_prompt(123, str(self.root)))
+        return self._run(stdin, lambda: devin_hooks.devin_user_prompt(123, str(self.root)))
 
     def background(self, call: str, agent_id: str, profile: str = "subagent_general") -> None:
         run = {"profile": profile, "is_background": True, "task": "t", "title": "t"}
@@ -1388,7 +1401,7 @@ def test_devin_post_tool_hands_one_message_to_the_active_turn(
         _tool_hook("PostToolUse", "exec", session_id=session_id, response_bytes=200_000),
     )
 
-    runtime.devin_post_tool(123, str(tmp_path))
+    devin_hooks.devin_post_tool(123, str(tmp_path))
 
     output = json.loads(capsys.readouterr().out)
     assert output["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
@@ -1405,7 +1418,7 @@ def test_devin_post_tool_without_queued_messages_is_silent(
     acknowledged = _queued_devin_route(monkeypatch, tmp_path, [])
     monkeypatch.setattr("sys.stdin", _tool_hook("PostToolUse", "exec", session_id=str(uuid4())))
 
-    runtime.devin_post_tool(123, str(tmp_path))
+    devin_hooks.devin_post_tool(123, str(tmp_path))
 
     assert capsys.readouterr().out == ""
     assert acknowledged == []
@@ -1420,7 +1433,7 @@ def test_devin_post_tool_rejects_other_events(
     monkeypatch.setattr("sys.stdin", _tool_hook("PreToolUse", "exec", session_id=str(uuid4())))
 
     with pytest.raises(ChatError, match="expected event"):
-        runtime.devin_post_tool(123, str(tmp_path))
+        devin_hooks.devin_post_tool(123, str(tmp_path))
     assert acknowledged == []
 
 
@@ -1436,7 +1449,7 @@ def test_built_in_background_subagent_holds_ordinary_boundaries_until_it_finishe
     first = {"event_id": str(uuid4()), "message": "for the root"}
     second = {"event_id": str(uuid4()), "message": "after the child"}
     queue.extend([first, second])
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: list(queue))
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: list(queue))
 
     # A child's exec and Stop share the root's session id: nothing is handed over.
     assert hooks.post("exec") == ""
@@ -1521,7 +1534,7 @@ def test_one_finished_child_and_a_send_now_prompt_do_not_release_a_running_sibli
     hooks.prompt()
 
     message = {"event_id": str(uuid4()), "message": "must not reach child B"}
-    monkeypatch.setattr(runtime, "_devin_messages", lambda *_args: [message])
+    monkeypatch.setattr(devin_hooks, "_devin_messages", lambda *_args: [message])
     assert hooks.post("exec") == ""
     assert acknowledged == []
     assert DevinSubagentStore(tmp_path).custody(session_id) == "root_tools"
@@ -1605,7 +1618,7 @@ def test_lifecycle_write_failure_never_blocks_the_launch_and_holds_custody(
             tool_input={"profile": "subagent_general"},
         ),
     )
-    runtime.devin_pretool(str(tmp_path))
+    devin_hooks.devin_pretool(str(tmp_path))
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -1639,7 +1652,7 @@ def test_devin_stop_and_prompt_accept_payloads_above_the_lifecycle_bound(
     stop["last_assistant_message"] = "y" * (DEVIN_HOOK_INPUT_MAX_BYTES + 1)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(stop)))
 
-    runtime.devin_stop(123, str(tmp_path))
+    devin_hooks.devin_stop(123, str(tmp_path))
 
     assert json.loads(capsys.readouterr().out)["decision"] == "block"
     assert acknowledged == [[message]]
@@ -1647,7 +1660,7 @@ def test_devin_stop_and_prompt_accept_payloads_above_the_lifecycle_bound(
     prompt["prompt"] = "z" * (DEVIN_HOOK_INPUT_MAX_BYTES + 1)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(prompt)))
 
-    runtime.devin_user_prompt(123, str(tmp_path))
+    devin_hooks.devin_user_prompt(123, str(tmp_path))
 
 
 def test_devin_subagent_store_is_private_content_free_and_validated(tmp_path: Path) -> None:

@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 from test_native_bundle import fake_desktop_bundle
 
-from cross_agent_chat import runtime
+from cross_agent_chat import codex_desktop, hook_io, ownership
 from cross_agent_chat.codex import native_account_digest
 from cross_agent_chat.core import ChatError, Registry, Route
 from cross_agent_chat.native_helper import NativeHelperStore
@@ -192,13 +192,13 @@ def test_native_account_binary_returns_the_bound_bundle_client(
     bundle = fake_desktop_bundle(tmp_path / "home" / "Applications")
     executable = bundle / "Contents" / "Resources" / "codex"
     monkeypatch.setattr(
-        runtime,
+        ownership,
         "recipient_owner_identity",
         lambda *_args: (ACCOUNT_DIGEST, executable),
     )
-    monkeypatch.setattr(runtime, "native_desktop_process", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "native_desktop_process", lambda *_args: True)
 
-    assert runtime._native_account_binary(tmp_path, route) == executable.resolve(strict=True)
+    assert codex_desktop._native_account_binary(tmp_path, route) == executable.resolve(strict=True)
 
 
 def test_native_account_binary_rejects_missing_bundle_client(
@@ -218,14 +218,14 @@ def test_native_account_binary_rejects_missing_bundle_client(
     executable = bundle / "Contents" / "Resources" / "codex"
     executable.unlink()
     monkeypatch.setattr(
-        runtime,
+        ownership,
         "recipient_owner_identity",
         lambda *_args: (ACCOUNT_DIGEST, executable),
     )
-    monkeypatch.setattr(runtime, "native_desktop_process", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "native_desktop_process", lambda *_args: True)
 
     with pytest.raises(ChatError, match="account identity is unavailable"):
-        runtime._native_account_binary(tmp_path, route)
+        codex_desktop._native_account_binary(tmp_path, route)
 
 
 def startup_route(root: Path, *, session_id: str | None = None) -> Route:
@@ -254,15 +254,15 @@ def patch_startup(
 ) -> None:
     bundle = fake_desktop_bundle(Path(route.profile_root or "").parent / "home" / "Applications")
     monkeypatch.setattr(
-        runtime,
+        hook_io,
         "hook_input",
         lambda _event: {"session_id": route.session_id, "cwd": route.cwd},
     )
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_native_hook_ready", lambda *_args: True)
-    monkeypatch.setattr(runtime, "native_desktop_process", lambda *_args: desktop)
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "_native_hook_ready", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "native_desktop_process", lambda *_args: desktop)
     monkeypatch.setattr(
-        runtime,
+        ownership,
         "recipient_owner_identity",
         lambda *_args: (
             owner_identity,
@@ -279,7 +279,7 @@ def test_native_startup_offers_context_only_to_eligible_unprovisioned_original(
     Registry(root).upsert(route)
     patch_startup(monkeypatch, route)
 
-    assert runtime.native_startup(root, "studio", route.pid) == {
+    assert codex_desktop.native_startup(root, "studio", route.pid) == {
         "hookSpecificOutput": {
             "hookEventName": "UserPromptSubmit",
             "additionalContext": (
@@ -297,15 +297,15 @@ def test_native_startup_is_noop_for_cli_and_untrusted_original(
     Registry(root).upsert(route)
 
     patch_startup(monkeypatch, route, desktop=False)
-    assert runtime.native_startup(root, "studio", route.pid) == {}
-    assert runtime.native_bootstrap_context(root, route, "SessionStart") == {}
+    assert codex_desktop.native_startup(root, "studio", route.pid) == {}
+    assert codex_desktop.native_bootstrap_context(root, route, "SessionStart") == {}
 
     patch_startup(monkeypatch, route, executable=Path("/usr/local/bin/codex"))
-    assert runtime.native_startup(root, "studio", route.pid) == {}
-    assert runtime.native_bootstrap_context(root, route, "SessionStart") == {}
+    assert codex_desktop.native_startup(root, "studio", route.pid) == {}
+    assert codex_desktop.native_bootstrap_context(root, route, "SessionStart") == {}
 
     patch_startup(monkeypatch, route, owner_identity="b" * 64)
-    assert runtime.native_startup(root, "studio", route.pid) == {}
+    assert codex_desktop.native_startup(root, "studio", route.pid) == {}
 
 
 def test_native_startup_is_noop_for_helper_and_registered_original(
@@ -331,9 +331,9 @@ def test_native_startup_is_noop_for_helper_and_registered_original(
     NativeHelperStore(root).register(helper, nonce, original, ACCOUNT_DIGEST)
 
     patch_startup(monkeypatch, helper)
-    assert runtime.native_startup(root, "studio", helper.pid) == {}
+    assert codex_desktop.native_startup(root, "studio", helper.pid) == {}
     patch_startup(monkeypatch, original)
-    assert runtime.native_startup(root, "studio", original.pid) == {}
+    assert codex_desktop.native_startup(root, "studio", original.pid) == {}
 
 
 def test_native_session_start_uses_the_provider_hook_output_shape(
@@ -344,7 +344,7 @@ def test_native_session_start_uses_the_provider_hook_output_shape(
     Registry(root).upsert(route)
     patch_startup(monkeypatch, route)
 
-    assert runtime.native_bootstrap_context(root, route, "SessionStart") == {
+    assert codex_desktop.native_bootstrap_context(root, route, "SessionStart") == {
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
             "additionalContext": (

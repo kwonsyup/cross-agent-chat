@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import codex_desktop, ownership, wire
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError, Registry, Route
 from cross_agent_chat.native_helper import NativeDispatchStore, NativeHelperStore
 
@@ -70,15 +70,15 @@ def patch_dispatch_environment(
     *,
     request_socket: Callable[[Path, dict[str, object]], dict[str, object]],
 ) -> None:
-    monkeypatch.setattr(runtime, "_native_hook_ready", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_native_account_digest", lambda *_args: ACCOUNT_DIGEST)
+    monkeypatch.setattr(codex_desktop, "_native_hook_ready", lambda *_args: True)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", lambda *_args: ACCOUNT_DIGEST)
     monkeypatch.setattr(
-        runtime,
+        ownership,
         "recipient_owner_identity",
         lambda *_args: (ACCOUNT_DIGEST, Path("/usr/local/bin/codex")),
     )
-    monkeypatch.setattr(runtime, "socket_path", lambda *_args: fixture.root / "helper.sock")
-    monkeypatch.setattr(runtime, "request_socket", request_socket)
+    monkeypatch.setattr(wire, "socket_path", lambda *_args: fixture.root / "helper.sock")
+    monkeypatch.setattr(wire, "request_socket", request_socket)
 
 
 def dispatch_response(fixture: DispatchFixture, message: str) -> dict[str, object]:
@@ -124,7 +124,7 @@ def test_dispatch_peeks_claims_unknown_before_ack_and_keeps_body_in_meta(
         return ack_response(fixture)
 
     patch_dispatch_environment(monkeypatch, fixture, request_socket=request_socket)
-    result = runtime.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
+    result = codex_desktop.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
 
     assert operations == ["native_dispatch", "native_dispatch_ack"]
     assert result == {
@@ -158,11 +158,11 @@ def test_duplicate_dispatch_rejects_before_peek(
         return ack_response(fixture)
 
     patch_dispatch_environment(monkeypatch, fixture, request_socket=request_socket)
-    runtime.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
+    codex_desktop.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
     operations.clear()
 
     with pytest.raises(ChatError, match="native helper dispatch is unavailable"):
-        runtime.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
+        codex_desktop.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
     assert operations == []
 
 
@@ -183,7 +183,7 @@ def test_ack_failure_keeps_durable_unknown_claim_without_body(
 
     patch_dispatch_environment(monkeypatch, fixture, request_socket=request_socket)
     with pytest.raises(ChatError, match="ack socket failed"):
-        runtime.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
+        codex_desktop.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
 
     assert operations == ["native_dispatch", "native_dispatch_ack"]
     dispatches = NativeDispatchStore(fixture.root).dispatches()
@@ -211,7 +211,7 @@ def test_mark_failure_stops_before_ack_and_leaves_no_claim(
     patch_dispatch_environment(monkeypatch, fixture, request_socket=request_socket)
     monkeypatch.setattr(NativeDispatchStore, "claim", fail_claim)
     with pytest.raises(ChatError, match="dispatch mark failed"):
-        runtime.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
+        codex_desktop.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
 
     assert operations == ["native_dispatch"]
     assert not (fixture.root / "native-dispatches.json").exists()
@@ -229,7 +229,7 @@ def test_invalid_event_and_helper_identity_are_rejected_before_socket(
 
     patch_dispatch_environment(monkeypatch, fixture, request_socket=request_socket)
     with pytest.raises(ChatError, match="event id is invalid"):
-        runtime.native_dispatch(fixture.root, fixture.helper, "not-a-uuid")
+        codex_desktop.native_dispatch(fixture.root, fixture.helper, "not-a-uuid")
 
     wrong_helper = make_route(
         tmp_path / "wrong-helper",
@@ -237,7 +237,7 @@ def test_invalid_event_and_helper_identity_are_rejected_before_socket(
         profile_root=Path(fixture.original.profile_root or tmp_path / "profile"),
     )
     with pytest.raises(ChatError, match="native helper dispatch is unavailable"):
-        runtime.native_dispatch(fixture.root, wrong_helper, fixture.event_id)
+        codex_desktop.native_dispatch(fixture.root, wrong_helper, fixture.event_id)
     assert operations == []
 
 
@@ -258,7 +258,7 @@ def test_stale_helper_generation_or_profile_is_rejected_before_socket(
     else:
         stale_helper = replace(fixture.helper, profile_root=str(tmp_path / "other-profile"))
     with pytest.raises(ChatError, match="native helper dispatch is unavailable"):
-        runtime.native_dispatch(fixture.root, stale_helper, fixture.event_id)
+        codex_desktop.native_dispatch(fixture.root, stale_helper, fixture.event_id)
     assert operations == []
 
 
@@ -276,7 +276,7 @@ def test_account_digest_mismatch_is_rejected_before_socket(
         return "b" * 64 if route.session_id == fixture.helper.session_id else ACCOUNT_DIGEST
 
     patch_dispatch_environment(monkeypatch, fixture, request_socket=request_socket)
-    monkeypatch.setattr(runtime, "_native_account_digest", digest)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", digest)
     with pytest.raises(ChatError, match="native helper dispatch is unavailable"):
-        runtime.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
+        codex_desktop.native_dispatch(fixture.root, fixture.helper, fixture.event_id)
     assert operations == []

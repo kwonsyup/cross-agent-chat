@@ -7,69 +7,61 @@ import json
 import os
 import shlex
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, NoReturn, cast
 
 from cross_agent_chat import __version__
-from cross_agent_chat.core import (
-    ChatError,
-    Inbox,
-    IntentStore,
-    valid_name,
-    valid_uuid,
-)
-from cross_agent_chat.devin import DevinCapabilityExpiredError
-from cross_agent_chat.external import (
-    ExternalEndpointStore,
-    endpoint_effect_lock,
-    read_credential,
-    write_credential,
-)
-from cross_agent_chat.mcp_server import (
-    MethodNotFound,
-    normalize_send_arguments,
-    serve,
-)
-from cross_agent_chat.recipient import local_reply_to, local_token
-from cross_agent_chat.runtime import (
-    RemoteSelectionMiss,
-    authenticate_devin_capability,
-    authenticate_mcp_sender,
-    codex_stop,
-    courier_server,
-    devin_post_tool,
-    devin_pretool,
-    devin_stop,
-    devin_user_prompt,
-    drain_hook,
-    emit_inbox_hook,
-    event_status,
+from cross_agent_chat.codex_desktop import (
     native_bootstrap,
     native_bootstrap_context,
     native_desktop_mcp_host,
     native_dispatch,
     native_register,
     native_startup,
-    outbound_parent,
-    owner_event_status,
+)
+from cross_agent_chat.codex_hooks import codex_stop, drain_hook
+from cross_agent_chat.core import ChatError, Inbox, valid_name, valid_uuid
+from cross_agent_chat.courier_server import courier_server
+from cross_agent_chat.devin import DevinCapabilityExpiredError
+from cross_agent_chat.devin_hooks import (
+    authenticate_devin_capability,
+    devin_post_tool,
+    devin_pretool,
+    devin_stop,
+    devin_user_prompt,
+    register_devin,
+    unregister_devin,
+)
+from cross_agent_chat.external import (
+    ExternalEndpointStore,
+    endpoint_effect_lock,
+    read_credential,
+    write_credential,
+)
+from cross_agent_chat.hook_io import emit_inbox_hook
+from cross_agent_chat.intents import IntentStore
+from cross_agent_chat.mcp_server import (
+    MethodNotFound,
+    normalize_send_arguments,
+    serve,
+)
+from cross_agent_chat.ownership import authenticate_mcp_sender, outbound_parent, runs_inside_claude
+from cross_agent_chat.recipient import local_reply_to, local_token
+from cross_agent_chat.registration import register, unregister
+from cross_agent_chat.roster import (
     peer_title_metadata,
     peers,
-    presence_is_enabled,
-    register,
-    register_devin,
     reply_delivery,
-    runs_inside_claude,
-    send,
     sender_readiness,
     sender_readiness_for_route,
-    state_root,
-    unregister,
-    unregister_devin,
     unsupported_local_sessions,
 )
+from cross_agent_chat.sending import RemoteSelectionMiss, send
 from cross_agent_chat.tailnet import known_tailnet_address
 from cross_agent_chat.tailnet_broker import broker_server
+from cross_agent_chat.tracking import event_status, owner_event_status
+from cross_agent_chat.wire import presence_is_enabled, state_root
 
 if TYPE_CHECKING:
     from cross_agent_chat.install import Installer
@@ -119,13 +111,10 @@ def _installer(
     *,
     codex_native_queue: bool | None = None,
     requested: Iterable[str] | None = None,
+    executable: Path | None = None,
 ) -> Installer:
-    from cross_agent_chat.install import (
-        Installer,
-        default_device,
-        installed_device,
-        resolve_providers,
-    )
+    from cross_agent_chat.install import Installer
+    from cross_agent_chat.install_state import default_device, installed_device, resolve_providers
 
     home = Path.home()
     raw_codex_home = os.environ.get("CODEX_HOME")
@@ -153,7 +142,7 @@ def _installer(
         )
     return Installer(
         home=home,
-        executable=discover_executable(Path(sys.argv[0])),
+        executable=executable or discover_executable(Path(sys.argv[0])),
         device=default_device() if selected_device is None else selected_device,
         tailnet_address=known_tailnet_address(),
         codex_home=codex_home,
@@ -165,7 +154,7 @@ def _installer(
 
 
 def _doctor_installer(device: str | None) -> Installer | None:
-    from cross_agent_chat.install import NoProviderRootsError
+    from cross_agent_chat.config_files import NoProviderRootsError
 
     try:
         return _installer(device)
@@ -371,9 +360,6 @@ def _mcp_call_tool(
                 valid_name(query, "peer query")
             result = peers(
                 root,
-                include_delivery_mode=True,
-                include_delivery_mechanism=True,
-                include_external=True,
                 query=query,
             )
             result["sender"] = (
@@ -402,7 +388,7 @@ def _mcp_call_tool(
             delivery = reply_delivery(root, source)
             if parent is not None:
                 message = "Sent by a child session through its registered parent.\n\n" + message
-            result = send(root, source, target, message, include_external=True)
+            result = send(root, source, target, message)
             result["reply_delivery"] = delivery
             if parent is not None:
                 result["reply_to"] = local_reply_to(root, parent)
@@ -616,7 +602,7 @@ def _external_call_tool(
         if set(arguments) - {"query"} or ("query" in arguments and not isinstance(query, str)):
             _fail("external MCP tool call is invalid")
         exact_query = None if query is None else valid_name(cast(str, query), "peer query")
-        result = peers(root, include_delivery_mode=True, include_external=True)
+        result = peers(root)
         if source.allowed_recipients is not None:
             rows = cast(list[dict[str, str]], result["peers"])
             rows = [row for row in rows if row["handle"] in source.allowed_recipients]
@@ -694,7 +680,6 @@ def _external_call_tool(
                         target,
                         message,
                         event_id=identifier,
-                        include_external=True,
                         source_lock_fd=source_fd,
                     )
                 except ChatError as error:
@@ -956,434 +941,497 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
-def run(arguments: argparse.Namespace) -> int:
-    command = cast(str, arguments.command)
-    if command == "codex-bind":
-        from cross_agent_chat.core import session_key
-        from cross_agent_chat.install import installed_device
-        from cross_agent_chat.runtime import bind_codex_client, recipient_profile_root
+def _codex_bind_command(arguments: argparse.Namespace) -> int:
+    from cross_agent_chat.core import session_key
+    from cross_agent_chat.install_state import installed_device
+    from cross_agent_chat.ownership import recipient_profile_root
+    from cross_agent_chat.registration import bind_codex_client
 
-        device = installed_device(
-            home=Path.home(),
-            codex_home=Path(recipient_profile_root("codex")),
-            claude_config_dir=None,
-            providers=("codex",),
+    device = installed_device(
+        home=Path.home(),
+        codex_home=Path(recipient_profile_root("codex")),
+        claude_config_dir=None,
+        providers=("codex",),
+    )
+    if device is None:
+        raise ChatError("no installed Codex device identity in this profile")
+    root = state_root()
+    route = bind_codex_client(root, device, arguments.thread_id, arguments.client_pid)
+    print(
+        json.dumps(
+            {
+                "status": "bound",
+                "thread_id": route.session_id,
+                "client_pid": arguments.client_pid,
+                "alias": route.logical_alias,
+                "handle": local_token(
+                    root, session_key("codex", route.session_id), route.generation
+                ),
+                "generation": route.generation,
+            },
+            sort_keys=True,
         )
-        if device is None:
-            raise ChatError("no installed Codex device identity in this profile")
-        root = state_root()
-        route = bind_codex_client(root, device, arguments.thread_id, arguments.client_pid)
+    )
+    return 0
+
+
+def _external_call_command(arguments: argparse.Namespace) -> int:
+    root = state_root(arguments.state_root)
+    credential = read_credential(arguments.credential_file)
+    ExternalEndpointStore(root).authenticate(credential)
+    raw = sys.stdin.buffer.read(65537)
+    if len(raw) > 65536:
+        _fail("external tool request exceeds the bounded limit")
+    try:
+        request: object = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ChatError("external tool request is invalid") from error
+    if not isinstance(request, dict):
+        _fail("external tool request is invalid")
+    print(json.dumps(_external_call_tool(root, credential, cast(dict[str, object], request))))
+    return 0
+
+
+def _external_mcp_command(arguments: argparse.Namespace) -> int:
+    external_mcp(state_root(arguments.state_root), arguments.credential_file)
+    return 0
+
+
+def _external_command(arguments: argparse.Namespace) -> int:
+    store = ExternalEndpointStore(state_root(arguments.state_root))
+    if arguments.external_command == "revoke":
+        store.revoke(arguments.endpoint_id)
+        print("External endpoint revoked; accepted and uncertain work is preserved.")
+    elif arguments.external_command == "configure-scope":
+        recipient_tokens = cast(list[str] | None, arguments.allow_recipient)
+        if not recipient_tokens:
+            _fail("external recipient scope must contain at least one token")
+        endpoint, changed = store.configure_scope(
+            arguments.endpoint_id,
+            expected_generation=arguments.expected_generation,
+            allowed_recipients=tuple(recipient_tokens),
+        )
         print(
             json.dumps(
                 {
-                    "status": "bound",
-                    "thread_id": route.session_id,
-                    "client_pid": arguments.client_pid,
-                    "alias": route.logical_alias,
-                    "handle": local_token(
-                        root, session_key("codex", route.session_id), route.generation
-                    ),
-                    "generation": route.generation,
-                },
+                    "endpoint_id": endpoint.endpoint_id,
+                    "generation": endpoint.generation,
+                    "alias": endpoint.alias,
+                    "scope_changed": changed,
+                    "allowed_recipient_count": len(endpoint.allowed_recipients or ()),
+                    "identity_assurance": "owner_enrolled_endpoint",
+                }
+            )
+        )
+    elif arguments.external_command == "configure-callback":
+        endpoint = store.configure_callback(arguments.endpoint_id, arguments.config_file)
+        print(
+            json.dumps(
+                {
+                    "endpoint_id": endpoint.endpoint_id,
+                    "generation": endpoint.generation,
+                    "alias": endpoint.alias,
+                    "reply_delivery": "unknown",
+                }
+            )
+        )
+    else:
+        destination = cast(Path, arguments.credential_file)
+        if destination.exists() or destination.is_symlink():
+            _fail("external credential file already exists")
+        if arguments.external_command == "rotate":
+            endpoint, credential = store.rotate(arguments.endpoint_id)
+        else:
+            endpoint, credential = store.enroll(
+                device=arguments.device,
+                name=arguments.name,
+                context=arguments.context,
+                expires_at=arguments.expires_at,
+                allowed_recipients=None
+                if arguments.allow_recipient is None
+                else tuple(arguments.allow_recipient),
+            )
+        try:
+            write_credential(destination, credential)
+        except (OSError, ChatError) as error:
+            store.revoke(endpoint.endpoint_id)
+            raise ChatError(
+                "external credential file could not be created; enrollment revoked"
+            ) from error
+        print(
+            json.dumps(
+                {
+                    "endpoint_id": endpoint.endpoint_id,
+                    "generation": endpoint.generation,
+                    "alias": endpoint.alias,
+                    "identity_assurance": "owner_enrolled_endpoint",
+                    "reply_delivery": "unknown",
+                }
+            )
+        )
+    return 0
+
+
+def _setup_command(arguments: argparse.Namespace) -> int:
+    codex_native_queue = (
+        True
+        if arguments.enable_experimental_codex_native_queue
+        else False
+        if arguments.disable_experimental_codex_native_queue
+        else None
+    )
+    installer = _installer(
+        arguments.device,
+        codex_native_queue=codex_native_queue,
+        requested=arguments.provider,
+    )
+    installer.iterm2_bridge = arguments.iterm2_bridge
+    # The read-only plan discloses exact roots and effects before any
+    # Installer lock, parent creation, config, or service operation.
+    plan = installer.plan()
+    print(plan.describe())
+    if not arguments.yes:
+        if not sys.stdin.isatty():
+            _fail("setup requires --yes or an interactive terminal; refusing to read piped stdin")
+        if input("Apply this setup plan? [y/N] ").strip().lower() not in {"y", "yes"}:
+            _fail("setup was not approved")
+    installer.install()
+    _print_setup_completion(installer)
+    return 0
+
+
+def _doctor_command(arguments: argparse.Namespace) -> int:
+    doctor_installer = _doctor_installer(arguments.device)
+    integration_healthy = doctor_installer is not None and doctor_installer.verify_configuration()
+    broker_healthy = doctor_installer is not None and doctor_installer.broker_is_healthy()
+    healthy = integration_healthy and broker_healthy
+    doctor_result: dict[str, object] = {
+        "version": __version__,
+        "integration": "healthy" if integration_healthy else "needs setup",
+        "codex_native_queue": (
+            "experimental"
+            if doctor_installer is not None and doctor_installer._codex_native_queue_enabled()
+            else "stop-bound"
+        ),
+        "local_broker": "healthy" if broker_healthy else "unavailable",
+        "remote_trust": "tailscale_acl",
+        "next": _doctor_next(doctor_installer, healthy),
+    }
+    # Read-only: report unaddressable sessions without creating state.
+    default_root = Path.home() / ".local/state/cross-agent-chat"
+    unsupported = unsupported_local_sessions(default_root) if default_root.is_dir() else []
+    if unsupported:
+        doctor_result["unsupported_sessions"] = unsupported
+        doctor_result["unsupported_detail"] = (
+            "these Claude sessions are not addressable agents (hidden "
+            "child sessions or another unsupported kind); they cannot "
+            "receive direct sends. Children can send through an addressable parent."
+        )
+    if os.environ.get(CLAUDE_CHILD_SESSION_ENV) and not runs_inside_claude(os.getpid()):
+        doctor_result["terminal"] = CLAUDE_CHILD_SESSION_DIAGNOSTIC
+    print(
+        json.dumps(doctor_result, sort_keys=True)
+        if arguments.json
+        else "\n".join(f"{k}: {v}" for k, v in doctor_result.items())
+    )
+    return 0 if healthy else 1
+
+
+def _uninstall_command(arguments: argparse.Namespace) -> int:
+    retained = _installer(arguments.device).uninstall()
+    print("Removed Cross Agent Chat-owned provider and background configuration.")
+    if retained:
+        print("Delivery intent records remain available for owner inspection.")
+    return 0
+
+
+def _peers_command(arguments: argparse.Namespace) -> int:
+    if arguments.json:
+        # The JSON contract has no extra request metadata or fields.
+        print(
+            json.dumps(
+                peers(state_root(), include_remote=not arguments.local_only),
                 sort_keys=True,
             )
         )
-        return 0
-    if command == "external-call":
-        root = state_root(arguments.state_root)
-        credential = read_credential(arguments.credential_file)
-        ExternalEndpointStore(root).authenticate(credential)
-        raw = sys.stdin.buffer.read(65537)
-        if len(raw) > 65536:
-            _fail("external tool request exceeds the bounded limit")
-        try:
-            request: object = json.loads(raw)
-        except (ValueError, UnicodeDecodeError) as error:
-            raise ChatError("external tool request is invalid") from error
-        if not isinstance(request, dict):
-            _fail("external tool request is invalid")
-        print(json.dumps(_external_call_tool(root, credential, cast(dict[str, object], request))))
-        return 0
-    if command == "external-mcp":
-        external_mcp(state_root(arguments.state_root), arguments.credential_file)
-        return 0
-    if command == "external":
-        store = ExternalEndpointStore(state_root(arguments.state_root))
-        if arguments.external_command == "revoke":
-            store.revoke(arguments.endpoint_id)
-            print("External endpoint revoked; accepted and uncertain work is preserved.")
-        elif arguments.external_command == "configure-scope":
-            recipient_tokens = cast(list[str] | None, arguments.allow_recipient)
-            if not recipient_tokens:
-                _fail("external recipient scope must contain at least one token")
-            endpoint, changed = store.configure_scope(
-                arguments.endpoint_id,
-                expected_generation=arguments.expected_generation,
-                allowed_recipients=tuple(recipient_tokens),
-            )
+    else:
+        peer_result = peers(
+            state_root(),
+            include_remote=not arguments.local_only,
+        )
+        for peer_item in cast(list[dict[str, str]], peer_result["peers"]):
+            # One alias can name several live Devin sessions, so the title (or synthetic
+            # label), receiving mode, and current restriction keep rows distinguishable. All
+            # are display hints; selection uses the exact JSON handle.
             print(
-                json.dumps(
-                    {
-                        "endpoint_id": endpoint.endpoint_id,
-                        "generation": endpoint.generation,
-                        "alias": endpoint.alias,
-                        "scope_changed": changed,
-                        "allowed_recipient_count": len(endpoint.allowed_recipients or ()),
-                        "identity_assurance": "owner_enrolled_endpoint",
-                    }
+                "\t".join(
+                    [
+                        peer_item["alias"],
+                        peer_item["status"],
+                        peer_item.get("title", "-"),
+                        peer_item.get("delivery_mode", "-"),
+                        peer_item.get("current_boundary", "-"),
+                    ]
                 )
             )
-        elif arguments.external_command == "configure-callback":
-            endpoint = store.configure_callback(arguments.endpoint_id, arguments.config_file)
-            print(
-                json.dumps(
-                    {
-                        "endpoint_id": endpoint.endpoint_id,
-                        "generation": endpoint.generation,
-                        "alias": endpoint.alias,
-                        "reply_delivery": "unknown",
-                    }
-                )
-            )
-        else:
-            destination = cast(Path, arguments.credential_file)
-            if destination.exists() or destination.is_symlink():
-                _fail("external credential file already exists")
-            if arguments.external_command == "rotate":
-                endpoint, credential = store.rotate(arguments.endpoint_id)
+    return 0
+
+
+def _status_command(arguments: argparse.Namespace) -> int:
+    payload = owner_event_status(state_root(), arguments.event_id, recipient=arguments.recipient)
+    if arguments.json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        for key, value in payload.items():
+            if isinstance(value, dict):
+                observation = cast(dict[str, object], value)
+                for nested_key, nested_value in observation.items():
+                    print(f"{nested_key}: {nested_value}")
             else:
-                endpoint, credential = store.enroll(
-                    device=arguments.device,
-                    name=arguments.name,
-                    context=arguments.context,
-                    expires_at=arguments.expires_at,
-                    allowed_recipients=None
-                    if arguments.allow_recipient is None
-                    else tuple(arguments.allow_recipient),
-                )
-            try:
-                write_credential(destination, credential)
-            except (OSError, ChatError) as error:
-                store.revoke(endpoint.endpoint_id)
-                raise ChatError(
-                    "external credential file could not be created; enrollment revoked"
-                ) from error
-            print(
-                json.dumps(
-                    {
-                        "endpoint_id": endpoint.endpoint_id,
-                        "generation": endpoint.generation,
-                        "alias": endpoint.alias,
-                        "identity_assurance": "owner_enrolled_endpoint",
-                        "reply_delivery": "unknown",
-                    }
-                )
-            )
+                print(f"{key}: {value}")
+    return 0
+
+
+def _resolve_command(arguments: argparse.Namespace) -> int:
+    current = IntentStore(state_root()).resolve_by_owner(arguments.event_id)
+    if current == "RESOLVED_BY_OWNER":
+        # Idempotent: re-running must not error, and must not restate the record.
+        print(f"Event {arguments.event_id} was already resolved by its owner.")
         return 0
-    if command == "setup":
-        codex_native_queue = (
-            True
-            if arguments.enable_experimental_codex_native_queue
-            else False
-            if arguments.disable_experimental_codex_native_queue
-            else None
-        )
-        installer = _installer(
-            arguments.device,
-            codex_native_queue=codex_native_queue,
-            requested=arguments.provider,
-        )
-        installer.iterm2_bridge = arguments.iterm2_bridge
-        # The read-only plan discloses exact roots and effects before any
-        # Installer lock, parent creation, config, or service operation.
-        plan = installer.plan()
-        print(plan.describe())
-        if not arguments.yes:
-            if not sys.stdin.isatty():
-                _fail(
-                    "setup requires --yes or an interactive terminal; refusing to read piped stdin"
-                )
-            if input("Apply this setup plan? [y/N] ").strip().lower() not in {"y", "yes"}:
-                _fail("setup was not approved")
-        installer.install()
-        _print_setup_completion(installer)
-    elif command == "doctor":
-        doctor_installer = _doctor_installer(arguments.device)
-        integration_healthy = (
-            doctor_installer is not None and doctor_installer.verify_configuration()
-        )
-        broker_healthy = doctor_installer is not None and doctor_installer.broker_is_healthy()
-        healthy = integration_healthy and broker_healthy
-        doctor_result: dict[str, object] = {
-            "version": __version__,
-            "integration": "healthy" if integration_healthy else "needs setup",
-            "codex_native_queue": (
-                "experimental"
-                if doctor_installer is not None and doctor_installer._codex_native_queue_enabled()
-                else "stop-bound"
-            ),
-            "local_broker": "healthy" if broker_healthy else "unavailable",
-            "remote_trust": "tailscale_acl",
-            "next": _doctor_next(doctor_installer, healthy),
-        }
-        # Read-only: report unaddressable sessions without creating state.
-        default_root = Path.home() / ".local/state/cross-agent-chat"
-        unsupported = unsupported_local_sessions(default_root) if default_root.is_dir() else []
-        if unsupported:
-            doctor_result["unsupported_sessions"] = unsupported
-            doctor_result["unsupported_detail"] = (
-                "these Claude sessions are not addressable agents (hidden "
-                "child sessions or another unsupported kind); they cannot "
-                "receive direct sends. Children can send through an addressable parent."
-            )
-        if os.environ.get(CLAUDE_CHILD_SESSION_ENV) and not runs_inside_claude(os.getpid()):
-            doctor_result["terminal"] = CLAUDE_CHILD_SESSION_DIAGNOSTIC
-        print(
-            json.dumps(doctor_result, sort_keys=True)
-            if arguments.json
-            else "\n".join(f"{k}: {v}" for k, v in doctor_result.items())
-        )
-        return 0 if healthy else 1
-    elif command == "uninstall":
-        retained = _installer(arguments.device).uninstall()
-        print("Removed Cross Agent Chat-owned provider and background configuration.")
-        if retained:
-            print("Delivery intent records remain available for owner inspection.")
-    elif command == "peers":
-        if arguments.json:
-            # The JSON contract has no extra request metadata or fields.
-            print(
-                json.dumps(
-                    peers(state_root(), include_remote=not arguments.local_only),
-                    sort_keys=True,
-                )
-            )
-        else:
-            peer_result = peers(
-                state_root(),
-                include_remote=not arguments.local_only,
-                include_delivery_mode=True,
-                include_delivery_mechanism=True,
-            )
-            for peer_item in cast(list[dict[str, str]], peer_result["peers"]):
-                # One alias can name several live Devin sessions, so the title (or synthetic
-                # label), receiving mode, and current restriction keep rows distinguishable. All
-                # are display hints; selection uses the exact JSON handle.
-                print(
-                    "\t".join(
-                        [
-                            peer_item["alias"],
-                            peer_item["status"],
-                            peer_item.get("title", "-"),
-                            peer_item.get("delivery_mode", "-"),
-                            peer_item.get("current_boundary", "-"),
-                        ]
-                    )
-                )
-    elif command == "status":
-        payload = owner_event_status(
-            state_root(), arguments.event_id, recipient=arguments.recipient
-        )
-        if arguments.json:
-            print(json.dumps(payload, sort_keys=True))
-        else:
-            for key, value in payload.items():
-                if isinstance(value, dict):
-                    observation = cast(dict[str, object], value)
-                    for nested_key, nested_value in observation.items():
-                        print(f"{nested_key}: {nested_value}")
-                else:
-                    print(f"{key}: {value}")
-    elif command == "resolve":
-        current = IntentStore(state_root()).resolve_by_owner(arguments.event_id)
-        if current == "RESOLVED_BY_OWNER":
-            # Idempotent: re-running must not error, and must not restate the record.
-            print(f"Event {arguments.event_id} was already resolved by its owner.")
-            return 0
-        # Only PENDING/REMOTE_AUTHORIZED rows gate a fresh send to the same target,
-        # so only those are unblocked by this command.
-        unblocked = current in {"PENDING", "REMOTE_AUTHORIZED"}
-        was = (
-            "was still in flight with no recorded result"
+    # Only PENDING/REMOTE_AUTHORIZED rows gate a fresh send to the same target,
+    # so only those are unblocked by this command.
+    unblocked = current in {"PENDING", "REMOTE_AUTHORIZED"}
+    was = (
+        "was still in flight with no recorded result"
+        if unblocked
+        else "remains UNKNOWN_DELIVERY in fact"
+    )
+    print(
+        f"Recorded your acceptance of event {arguments.event_id}, which {was}: "
+        "whether the recipient received it is still unknown.\n"
+        "This did not contact the recipient, cancel any work it may already have "
+        "started, or confirm delivery.\n"
+        + (
+            "That target is no longer blocked by this intent, so this sender may "
+            "start new work toward it.\n"
             if unblocked
-            else "remains UNKNOWN_DELIVERY in fact"
+            else ""
+        )
+        + "Do not re-send that same task under a new event, wording, or transport."
+    )
+    return 0
+
+
+def _agy_command(arguments: argparse.Namespace) -> int:
+    from cross_agent_chat.agy import hook
+
+    hook(
+        cast(str, arguments.command).removeprefix("_agy-"),
+        arguments.device,
+        arguments.pid,
+        arguments.state_root,
+    )
+    return 0
+
+
+def _agy_acp_command(arguments: argparse.Namespace) -> int:
+    from cross_agent_chat.agy import run_acp
+
+    return run_acp(arguments.state_root)
+
+
+def _devin_acp_command(arguments: argparse.Namespace) -> int:
+    from cross_agent_chat import devin_acp
+
+    return devin_acp.run(
+        state_root_value=arguments.state_root,
+        devin=arguments.devin,
+        engine_args=arguments.engine_args,
+    )
+
+
+def _devin_acp_registry_command(arguments: argparse.Namespace) -> int:
+    from cross_agent_chat import devin_acp
+
+    registry_path = arguments.registry or devin_acp.DEFAULT_REGISTRY
+    if arguments.action == "add":
+        print(
+            devin_acp.register(registry_path, arguments.entrypoint or devin_acp.default_command())
         )
         print(
-            f"Recorded your acceptance of event {arguments.event_id}, which {was}: "
-            "whether the recipient received it is still unknown.\n"
-            "This did not contact the recipient, cancel any work it may already have "
-            "started, or confirm delivery.\n"
-            + (
-                "That target is no longer blocked by this intent, so this sender may "
-                "start new work toward it.\n"
-                if unblocked
-                else ""
-            )
-            + "Do not re-send that same task under a new event, wording, or transport."
+            "Next: in Devin Desktop open Devin User Settings > Agents, enable "
+            "'Devin + Cross Agent Chat', run 'Reload ACP Connections', then start a new "
+            "conversation with that agent."
         )
-    elif command.startswith("_agy-"):
-        from cross_agent_chat.agy import hook
+    elif arguments.action == "remove":
+        print(devin_acp.unregister(registry_path))
+    else:
+        print(json.dumps(devin_acp.registry_status(registry_path), sort_keys=True))
+    return 0
 
-        hook(command.removeprefix("_agy-"), arguments.device, arguments.pid, arguments.state_root)
-    elif command == "agy-acp":
-        from cross_agent_chat.agy import run_acp
 
-        return run_acp(arguments.state_root)
-    elif command == "devin-acp":
-        from cross_agent_chat import devin_acp
-
-        return devin_acp.run(
-            state_root_value=arguments.state_root,
-            devin=arguments.devin,
-            engine_args=arguments.engine_args,
-        )
-    elif command == "devin-acp-registry":
-        from cross_agent_chat import devin_acp
-
-        registry_path = arguments.registry or devin_acp.DEFAULT_REGISTRY
-        if arguments.action == "add":
-            print(
-                devin_acp.register(
-                    registry_path, arguments.entrypoint or devin_acp.default_command()
-                )
-            )
-            print(
-                "Next: in Devin Desktop open Devin User Settings > Agents, enable "
-                "'Devin + Cross Agent Chat', run 'Reload ACP Connections', then start a new "
-                "conversation with that agent."
-            )
-        elif arguments.action == "remove":
-            print(devin_acp.unregister(registry_path))
-        else:
-            print(json.dumps(devin_acp.registry_status(registry_path), sort_keys=True))
-    elif command == "_register":
-        if arguments.provider == "devin":
-            if arguments.alias is not None:
-                _fail("Devin binds its alias on the first _devin-prompt via --alias or CAC_ALIAS")
-            register_devin(arguments.device, arguments.pid, arguments.state_root)
-        else:
-            registered = register(
-                arguments.provider,
-                arguments.device,
-                arguments.pid,
-                arguments.state_root,
-                **({"alias": arguments.alias} if arguments.alias is not None else {}),
-            )
-            if registered is not None:
-                root = state_root(arguments.state_root)
-                Inbox(root, registered).prepare()
-                base = (
-                    native_bootstrap_context(root, registered, "SessionStart")
-                    if arguments.provider == "codex"
-                    else {}
-                )
-                if (
-                    not emit_inbox_hook(root, registered, "SessionStart", base)
-                    and arguments.provider == "codex"
-                ):
-                    print(json.dumps(base))
-    elif command == "_drain":
-        drain_hook(arguments.provider, arguments.pid, arguments.state_root, arguments.event)
-    elif command == "_unregister":
-        if arguments.provider == "devin":
-            unregister_devin(arguments.pid, arguments.state_root)
-        else:
-            unregister(arguments.provider, arguments.pid, arguments.state_root)
-    elif command == "_codex-stop":
-        codex_stop(arguments.pid, arguments.state_root)
-    elif command == "_native-startup":
-        startup = native_startup(
-            state_root(arguments.state_root), arguments.device, arguments.pid, drain=True
-        )
-        if startup is not None:
-            print(json.dumps(startup))
-    elif command == "_devin-stop":
-        devin_stop(arguments.pid, arguments.state_root)
-    elif command == "_devin-prompt":
-        devin_user_prompt(
+def _register_command(arguments: argparse.Namespace) -> int:
+    if arguments.provider == "devin":
+        if arguments.alias is not None:
+            _fail("Devin binds its alias on the first _devin-prompt via --alias or CAC_ALIAS")
+        register_devin(arguments.device, arguments.pid, arguments.state_root)
+    else:
+        registered = register(
+            arguments.provider,
+            arguments.device,
             arguments.pid,
             arguments.state_root,
-            arguments.device,
             **({"alias": arguments.alias} if arguments.alias is not None else {}),
         )
-    elif command == "_devin-pretool":
-        devin_pretool(arguments.state_root)
-    elif command == "_devin-posttool":
-        devin_post_tool(arguments.pid, arguments.state_root)
-    elif command == "_courier":
-        courier_server(
-            provider=arguments.provider,
-            state_root_value=arguments.state_root,
-            session_id=arguments.session_id,
-            cwd=arguments.cwd,
-            generation=arguments.generation,
-            pid=arguments.pid,
-        )
-    elif command == "_broker":
-        broker_server(arguments.state_root)
-    elif command == "_mcp":
-        mcp(arguments.provider, arguments.device, arguments.state_root)
-    elif command == "_pretool":
-        from cross_agent_chat.claude_runtime import run_pretool_gate
-
-        return 0 if run_pretool_gate(arguments.expected) else 2
-    elif command == "_install-staged":
-        # The hidden staged path is only ever invoked by an approved shell
-        # run; the approval is a hard requirement, not a parsed courtesy.
-        if not arguments.yes:
-            _fail("_install-staged requires --yes")
-        from cross_agent_chat.install import (
-            Installer,
-            default_device,
-            installed_device,
-            resolve_providers,
-        )
-
-        home = Path.home()
-        codex_home = (
-            None
-            if os.environ.get("CODEX_HOME") in {None, ""}
-            else Path(os.environ["CODEX_HOME"]).expanduser()
-        )
-        claude_config_dir = (
-            None
-            if os.environ.get("CLAUDE_CONFIG_DIR") in {None, ""}
-            else Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser()
-        )
-        selected = resolve_providers(
-            home=home,
-            requested=arguments.provider,
-            codex_home=codex_home,
-            claude_config_dir=claude_config_dir,
-            devin_global=True,
-        )
-        device = arguments.device
-        if device is None:
-            device = installed_device(
-                home=home,
-                codex_home=codex_home,
-                claude_config_dir=claude_config_dir,
-                providers=selected,
+        if registered is not None:
+            root = state_root(arguments.state_root)
+            Inbox(root, registered).prepare()
+            base = (
+                native_bootstrap_context(root, registered, "SessionStart")
+                if arguments.provider == "codex"
+                else {}
             )
-        if device is None:
-            device = default_device()
-        installer = Installer(
-            home=home,
-            executable=arguments.stable_entrypoint,
-            device=device,
-            tailnet_address=known_tailnet_address(),
-            codex_home=codex_home,
-            claude_config_dir=claude_config_dir,
-            devin_global=True,
-            providers=selected,
-        )
-        installer.iterm2_bridge = arguments.iterm2_bridge
-        print(installer.plan(staged=True).describe())
-        installer.install_staged(arguments.staged_runtime, arguments.stable_entrypoint)
-        _print_setup_completion(installer)
-    else:
-        _fail("unsupported command")
+            if (
+                not emit_inbox_hook(root, registered, "SessionStart", base)
+                and arguments.provider == "codex"
+            ):
+                print(json.dumps(base))
     return 0
+
+
+def _drain_command(arguments: argparse.Namespace) -> int:
+    drain_hook(arguments.provider, arguments.pid, arguments.state_root, arguments.event)
+    return 0
+
+
+def _unregister_command(arguments: argparse.Namespace) -> int:
+    if arguments.provider == "devin":
+        unregister_devin(arguments.pid, arguments.state_root)
+    else:
+        unregister(arguments.provider, arguments.pid, arguments.state_root)
+    return 0
+
+
+def _codex_stop_command(arguments: argparse.Namespace) -> int:
+    codex_stop(arguments.pid, arguments.state_root)
+    return 0
+
+
+def _native_startup_command(arguments: argparse.Namespace) -> int:
+    startup = native_startup(
+        state_root(arguments.state_root), arguments.device, arguments.pid, drain=True
+    )
+    if startup is not None:
+        print(json.dumps(startup))
+    return 0
+
+
+def _devin_stop_command(arguments: argparse.Namespace) -> int:
+    devin_stop(arguments.pid, arguments.state_root)
+    return 0
+
+
+def _devin_prompt_command(arguments: argparse.Namespace) -> int:
+    devin_user_prompt(
+        arguments.pid,
+        arguments.state_root,
+        arguments.device,
+        **({"alias": arguments.alias} if arguments.alias is not None else {}),
+    )
+    return 0
+
+
+def _devin_pretool_command(arguments: argparse.Namespace) -> int:
+    devin_pretool(arguments.state_root)
+    return 0
+
+
+def _devin_posttool_command(arguments: argparse.Namespace) -> int:
+    devin_post_tool(arguments.pid, arguments.state_root)
+    return 0
+
+
+def _courier_command(arguments: argparse.Namespace) -> int:
+    courier_server(
+        provider=arguments.provider,
+        state_root_value=arguments.state_root,
+        session_id=arguments.session_id,
+        cwd=arguments.cwd,
+        generation=arguments.generation,
+        pid=arguments.pid,
+    )
+    return 0
+
+
+def _broker_command(arguments: argparse.Namespace) -> int:
+    broker_server(arguments.state_root)
+    return 0
+
+
+def _mcp_command(arguments: argparse.Namespace) -> int:
+    mcp(arguments.provider, arguments.device, arguments.state_root)
+    return 0
+
+
+def _pretool_command(arguments: argparse.Namespace) -> int:
+    from cross_agent_chat.claude_runtime import run_pretool_gate
+
+    return 0 if run_pretool_gate(arguments.expected) else 2
+
+
+def _install_staged_command(arguments: argparse.Namespace) -> int:
+    # The hidden staged path is only ever invoked by an approved shell
+    # run; the approval is a hard requirement, not a parsed courtesy.
+    if not arguments.yes:
+        _fail("_install-staged requires --yes")
+    installer = _installer(
+        arguments.device,
+        requested=arguments.provider,
+        executable=arguments.stable_entrypoint,
+    )
+    installer.iterm2_bridge = arguments.iterm2_bridge
+    print(installer.plan(staged=True).describe())
+    installer.install_staged(arguments.staged_runtime, arguments.stable_entrypoint)
+    _print_setup_completion(installer)
+    return 0
+
+
+COMMANDS: Final[dict[str, Callable[[argparse.Namespace], int]]] = {
+    "codex-bind": _codex_bind_command,
+    "external-call": _external_call_command,
+    "external-mcp": _external_mcp_command,
+    "external": _external_command,
+    "setup": _setup_command,
+    "doctor": _doctor_command,
+    "uninstall": _uninstall_command,
+    "peers": _peers_command,
+    "status": _status_command,
+    "resolve": _resolve_command,
+    "_agy-register": _agy_command,
+    "_agy-drain": _agy_command,
+    "_agy-stop": _agy_command,
+    "agy-acp": _agy_acp_command,
+    "devin-acp": _devin_acp_command,
+    "devin-acp-registry": _devin_acp_registry_command,
+    "_register": _register_command,
+    "_drain": _drain_command,
+    "_unregister": _unregister_command,
+    "_codex-stop": _codex_stop_command,
+    "_native-startup": _native_startup_command,
+    "_devin-stop": _devin_stop_command,
+    "_devin-prompt": _devin_prompt_command,
+    "_devin-pretool": _devin_pretool_command,
+    "_devin-posttool": _devin_posttool_command,
+    "_courier": _courier_command,
+    "_broker": _broker_command,
+    "_mcp": _mcp_command,
+    "_pretool": _pretool_command,
+    "_install-staged": _install_staged_command,
+}
+
+
+def run(arguments: argparse.Namespace) -> int:
+    return COMMANDS[cast(str, arguments.command)](arguments)
 
 
 def main(argv: list[str] | None = None) -> int:

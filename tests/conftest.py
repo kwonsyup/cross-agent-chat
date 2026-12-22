@@ -176,6 +176,8 @@ def _isolate_live_surfaces(
     monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
     monkeypatch.delenv("CROSS_AGENT_CHAT_PRESENCE", raising=False)
     monkeypatch.setenv("TMPDIR", str(temporary))
+    # Couriers resolve their own executable from argv, which a parallel test worker lacks.
+    monkeypatch.setattr(sys, "argv", [sys.executable])
 
     socket_root = _fixture_socket_root(request)
     monkeypatch.setenv(_SOCKET_ROOT_ENV, str(socket_root))

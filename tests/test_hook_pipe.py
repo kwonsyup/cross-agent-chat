@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import hook_io
 from cross_agent_chat.core import ChatError
 
 
@@ -24,7 +24,7 @@ def test_native_startup_finishes_while_provider_keeps_stdin_open(tmp_path: Path)
             sys.executable,
             "-c",
             "import json,sys; from pathlib import Path; "
-            "from cross_agent_chat.runtime import native_startup; "
+            "from cross_agent_chat.codex_desktop import native_startup; "
             "print(json.dumps(native_startup(Path(sys.argv[1]), 'studio', int(sys.argv[2]))))",
             str(tmp_path / "state"),
             str(os.getpid()),
@@ -64,26 +64,26 @@ def test_framed_hook_preserves_event_and_identity_validation(
 ) -> None:
     payload = {"hook_event_name": event, "session_id": str(uuid4()), "cwd": str(tmp_path)}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    assert runtime.hook_input(event)["session_id"] == payload["session_id"]
+    assert hook_io.hook_input(event)["session_id"] == payload["session_id"]
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     with pytest.raises(ChatError, match="hook event is invalid"):
-        runtime.hook_input("SessionEnd")
+        hook_io.hook_input("SessionEnd")
     payload["session_id"] = "not-a-session"
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     with pytest.raises(ChatError):
-        runtime.hook_input(event)
+        hook_io.hook_input(event)
 
 
 def test_framed_hook_keeps_byte_bound_and_refuses_incomplete_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(runtime, "MAX_HOOK_INPUT_BYTES", 32)
+    monkeypatch.setattr(hook_io, "MAX_HOOK_INPUT_BYTES", 32)
     monkeypatch.setattr(sys, "stdin", io.StringIO('{"text":"' + "😃" * 8 + '"}'))
     with pytest.raises(ChatError, match="bounded limit"):
-        runtime.hook_input("UserPromptSubmit")
+        hook_io.hook_input("UserPromptSubmit")
     monkeypatch.setattr(sys, "stdin", io.StringIO('{"field":'))
     with pytest.raises(ChatError, match="not JSON"):
-        runtime.hook_input("UserPromptSubmit")
+        hook_io.hook_input("UserPromptSubmit")
 
 
 def test_hook_accepts_tool_output_larger_than_a_frame(
@@ -97,7 +97,7 @@ def test_hook_accepts_tool_output_larger_than_a_frame(
     }
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
-    assert runtime.hook_input("PostToolUse")["session_id"] == payload["session_id"]
+    assert hook_io.hook_input("PostToolUse")["session_id"] == payload["session_id"]
 
 
 def test_a_failing_provider_hook_never_blocks_the_provider(

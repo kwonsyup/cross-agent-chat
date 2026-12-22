@@ -15,8 +15,22 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import cli, codex_daemon, core, iterm2_bridge, runtime
+from cross_agent_chat import (
+    cli,
+    codex_daemon,
+    core,
+    couriers,
+    hook_io,
+    install_state,
+    iterm2_bridge,
+    ownership,
+    registration,
+    wire,
+)
 from cross_agent_chat.core import ChatError, CodexClient, Inbox, ProcessFacts, Registry, Route
+
+# The launch fixture replaces it.
+READ_LAUNCH_THREAD = codex_daemon.read_launch_thread
 
 
 @dataclass
@@ -31,10 +45,10 @@ class Launch:
         core.atomic_bytes(self.sockets[pid].with_name("cac-selection"), (thread + "\n").encode())
 
     def bind(self, thread: str, pid: int = 41) -> Route:
-        return runtime.bind_codex_client(self.root, "device", thread, pid)
+        return registration.bind_codex_client(self.root, "device", thread, pid)
 
     def ordinary(self, thread: str, alias: str | None = None, *, shared: bool = True) -> Route:
-        return runtime.register_route(
+        return registration.register_route(
             "codex",
             "device",
             os.getpid(),
@@ -57,26 +71,28 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Launch]:
     state = Launch(tmp_path / "state", binary, current / "bin" / "codex", {}, {})
     monkeypatch.setenv("CAC_ALIAS", "inbox")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "profile"))
-    monkeypatch.setattr(runtime, "process_facts", state.births.get)
+    monkeypatch.setattr(core, "process_facts", state.births.get)
     monkeypatch.setattr(core, "process_facts", state.births.get)
     monkeypatch.setattr(os, "getsid", lambda pid: 1)
     monkeypatch.setattr(
-        runtime,
+        ownership,
         "_darwin_process_argv",
         lambda pid: [str(state.arg_binary), "--remote", "unix://" + str(state.sockets[pid])],
     )
     monkeypatch.setattr(
-        runtime, "read_launch_thread", lambda profile, tid, client: (os.getpid(), str(tmp_path))
+        codex_daemon,
+        "read_launch_thread",
+        lambda profile, tid, client: (os.getpid(), str(tmp_path)),
     )
-    monkeypatch.setattr(runtime, "recipient_owner_identity", lambda *args: ("a" * 64, binary))
+    monkeypatch.setattr(ownership, "recipient_owner_identity", lambda *args: ("a" * 64, binary))
     monkeypatch.setattr(
-        runtime, "_owner_image_vnode", lambda pid: (binary.stat().st_dev, binary.stat().st_ino)
+        ownership, "_owner_image_vnode", lambda pid: (binary.stat().st_dev, binary.stat().st_ino)
     )
-    monkeypatch.setattr(runtime, "_owner_anchor_document", lambda *args: None)
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *args: None)
-    monkeypatch.setattr(runtime, "_handover_anchored_route", lambda root, r: r)
+    monkeypatch.setattr(ownership, "_owner_anchor_document", lambda *args: None)
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *args: None)
+    monkeypatch.setattr(couriers, "_handover_anchored_route", lambda root, r: r)
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda path, req, timeout: {
             "schema_version": 1,
@@ -106,15 +122,15 @@ def test_repeat_resume_and_late_shared_hook(
     first = launch.bind(tid)
     assert first.generation != ordinary.generation
     assert launch.bind(tid) == first
-    monkeypatch.setattr(runtime, "hook_input", lambda event: {"session_id": tid, "cwd": first.cwd})
-    monkeypatch.setattr(runtime, "is_profile_daemon", lambda profile, pid: True)
+    monkeypatch.setattr(hook_io, "hook_input", lambda event: {"session_id": tid, "cwd": first.cwd})
+    monkeypatch.setattr(codex_daemon, "is_profile_daemon", lambda profile, pid: True)
     monkeypatch.setenv("CAC_ALIAS", "creator")
     monkeypatch.setattr(iterm2_bridge, "register_pane", lambda *a: pytest.fail("creator pane"))
-    assert runtime.register("codex", "device", os.getpid(), str(launch.root)) == first
-    runtime.unregister("codex", os.getpid(), str(launch.root))
+    assert registration.register("codex", "device", os.getpid(), str(launch.root)) == first
+    registration.unregister("codex", os.getpid(), str(launch.root))
     assert Registry(launch.root).routes() == [first]
     launch.births.clear()
-    assert runtime.register("codex", "device", os.getpid(), str(launch.root)) is None
+    assert registration.register("codex", "device", os.getpid(), str(launch.root)) is None
 
 
 def test_concurrent_clients_cannot_cross_claim(launch: Launch) -> None:
@@ -122,7 +138,7 @@ def test_concurrent_clients_cannot_cross_claim(launch: Launch) -> None:
 
     def publish(pid: int, tid: str, alias: str) -> Route:
         launch.select(pid, tid)
-        return runtime.register_route(
+        return registration.register_route(
             "codex",
             "device",
             os.getpid(),
@@ -172,7 +188,7 @@ def test_replaced_pid_offline_reclaim_and_stale_hook_order(
     assert not Registry(launch.root).current(original)
     launch.births.pop(42)
     Registry(launch.root).compact_dead()
-    with pytest.raises(runtime.DetachedCodexClient):
+    with pytest.raises(registration.DetachedCodexClient):
         launch.ordinary(tid)
 
 
@@ -212,7 +228,7 @@ def test_binding_requires_exact_client_marker_and_native_tui(
         launch.bind(tid)
     with monkeypatch.context() as m:
         m.setattr(
-            runtime,
+            ownership,
             "_darwin_process_argv",
             lambda pid: ["codex", "exec", "--remote", "unix:///any"],
         )
@@ -263,13 +279,13 @@ def test_standalone_with_dead_daemon_socket_still_registers(
     def refused(*args: object) -> bool:
         raise ConnectionRefusedError()
 
-    monkeypatch.setattr(runtime, "is_profile_daemon", refused)
+    monkeypatch.setattr(codex_daemon, "is_profile_daemon", refused)
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(runtime, "_darwin_process_argv", lambda pid: ["codex", "--no-daemon"])
+    monkeypatch.setattr(ownership, "_darwin_process_argv", lambda pid: ["codex", "--no-daemon"])
     monkeypatch.setattr(
-        runtime, "hook_input", lambda event: {"session_id": tid, "cwd": str(launch.root.parent)}
+        hook_io, "hook_input", lambda event: {"session_id": tid, "cwd": str(launch.root.parent)}
     )
-    route = runtime.register("codex", "device", os.getpid(), str(launch.root))
+    route = registration.register("codex", "device", os.getpid(), str(launch.root))
     assert route is not None and route.logical_alias == "inbox"
 
 
@@ -278,11 +294,9 @@ def test_bound_cli_returns_exact_generation(
 ) -> None:
     import json
 
-    from cross_agent_chat import install
-
     tid = str(uuid4())
     launch.select(41, tid)
-    monkeypatch.setattr(install, "installed_device", lambda **kw: "device")
+    monkeypatch.setattr(install_state, "installed_device", lambda **kw: "device")
     monkeypatch.setattr(cli, "state_root", lambda: launch.root)
     assert cli.main(["codex-bind", "--thread-id", tid, "--client-pid", "41"]) == 0
     receipt = json.loads(capsys.readouterr().out)
@@ -332,7 +346,7 @@ def test_launch_read_rejects_other_threads(
         codex_daemon._Client, "call", lambda self, method, params: {"thread": response}
     )
     monkeypatch.setattr(codex_daemon._Client, "close", lambda self: None)
-    assert codex_daemon.read_launch_thread(str(tmp_path), tid, route.client) == (71, str(tmp_path))
+    assert READ_LAUNCH_THREAD(str(tmp_path), tid, route.client) == (71, str(tmp_path))
     client = codex_daemon._Client(launch.sockets[41], str(tmp_path), 1)
     ingress = codex_daemon.CodexDaemonIngress(launch.sockets[41], route)
     assert ingress._thread(client) == response
@@ -341,7 +355,7 @@ def test_launch_read_rejects_other_threads(
         ordinary._thread(client)
     response.update(override)
     with pytest.raises(ChatError):
-        codex_daemon.read_launch_thread(str(tmp_path), tid, route.client)
+        READ_LAUNCH_THREAD(str(tmp_path), tid, route.client)
     with pytest.raises(ChatError):
         ingress._thread(client)
 
@@ -362,11 +376,11 @@ def test_distinct_mapped_native_packages_in_the_selected_profile(
         st = binaries[pid].stat()
         return st.st_dev, st.st_ino
 
-    monkeypatch.setattr(runtime, "_owner_image_vnode", vnode)
-    assert runtime._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])
-    assert not runtime._codex_launch_binaries(tmp_path, 1, binaries[1], 2, binaries[2])
+    monkeypatch.setattr(ownership, "_owner_image_vnode", vnode)
+    assert registration._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])
+    assert not registration._codex_launch_binaries(tmp_path, 1, binaries[1], 2, binaries[2])
     binaries[2].chmod(0o666)
-    assert not runtime._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])
+    assert not registration._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])
     binaries[2].chmod(0o755)
-    monkeypatch.setattr(runtime, "_owner_image_vnode", lambda pid: (0, 0))
-    assert not runtime._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])
+    monkeypatch.setattr(ownership, "_owner_image_vnode", lambda pid: (0, 0))
+    assert not registration._codex_launch_binaries(profile, 1, binaries[1], 2, binaries[2])

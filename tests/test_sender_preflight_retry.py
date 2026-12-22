@@ -13,26 +13,17 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import claude_runtime, runtime
+from cross_agent_chat import claude_runtime, ownership, roster, sending, tailnet, wire
 from cross_agent_chat.claude_runtime import (
     AGENTS_TIMEOUT_SECONDS,
     ClaudeAgentsPreflightTimeout,
 )
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.native_helper import NativeHelperStore
 from cross_agent_chat.recipient import remote_token
-from cross_agent_chat.runtime import (
-    OPERATION_TIMEOUT_SECONDS,
-    Target,
-    canonical_source_alias,
-)
+from cross_agent_chat.roster import Target
+from cross_agent_chat.sending import OPERATION_TIMEOUT_SECONDS, canonical_source_alias
 from cross_agent_chat.tailnet import TailnetIdentity
 
 
@@ -76,11 +67,11 @@ def _bind_remote_peer(
 ) -> tuple[list[dict[str, object]], list[float]]:
     """Attest one remote claimant and record every delivery attempt."""
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": "100.64.0.10"}),
     )
-    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *_a, **_k: ([target], True))
+    monkeypatch.setattr(roster, "_remote_node_targets", lambda *_a, **_k: ([target], True))
     deliveries: list[dict[str, object]] = []
     timeouts: list[float] = []
 
@@ -97,7 +88,7 @@ def _bind_remote_peer(
         deliveries.append(response)
         return response
 
-    monkeypatch.setattr(runtime, "request_tailnet", receive)
+    monkeypatch.setattr(wire, "request_tailnet", receive)
     return deliveries, timeouts
 
 
@@ -122,7 +113,7 @@ def test_remote_send_retries_one_inventory_timeout_and_delivers(
     monkeypatch.setattr(claude_runtime, "claude_agents", agents)
 
     token = remote_token("nOwner", target.session_key, target.generation)
-    result = runtime.send(root, source, token, "synthetic reply")
+    result = sending.send(root, source, token, "synthetic reply")
 
     assert result["status"] == "TRANSPORT_ACCEPTED"
     assert attempts == [
@@ -153,7 +144,7 @@ def test_repeated_inventory_timeout_never_reaches_an_effect(
 
     token = remote_token("nOwner", target.session_key, target.generation)
     with pytest.raises(ClaudeAgentsPreflightTimeout, match="timed out"):
-        runtime.send(root, source, token, "synthetic reply")
+        sending.send(root, source, token, "synthetic reply")
 
     assert len(attempts) == 2
     assert deliveries == []
@@ -185,7 +176,7 @@ def test_retry_attempts_share_the_original_operation_deadline(
     monkeypatch.setattr(claude_runtime, "claude_agents", agents)
 
     token = remote_token("nOwner", target.session_key, target.generation)
-    result = runtime.send(root, source, token, "synthetic reply")
+    result = sending.send(root, source, token, "synthetic reply")
 
     assert result["status"] == "TRANSPORT_ACCEPTED"
     assert attempts == [AGENTS_TIMEOUT_SECONDS, 9.0]
@@ -215,7 +206,7 @@ def test_inventory_below_the_retry_floor_fails_closed(
 
     token = remote_token("nOwner", target.session_key, target.generation)
     with pytest.raises(ClaudeAgentsPreflightTimeout, match="timed out"):
-        runtime.send(root, source, token, "synthetic reply")
+        sending.send(root, source, token, "synthetic reply")
 
     assert attempts == [AGENTS_TIMEOUT_SECONDS]
     assert deliveries == []
@@ -233,7 +224,7 @@ def test_exhausted_deadline_never_spawns_the_inventory(
     Registry(root).upsert(source)
     target = _remote_target()
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": "100.64.0.10"}),
     )
@@ -242,9 +233,9 @@ def test_exhausted_deadline_never_spawns_the_inventory(
         now[0] += OPERATION_TIMEOUT_SECONDS + 1.0
         return [target], True
 
-    monkeypatch.setattr(runtime, "_remote_node_targets", node_targets)
+    monkeypatch.setattr(roster, "_remote_node_targets", node_targets)
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_tailnet",
         lambda *_a, **_k: pytest.fail("delivery ran after the operation deadline"),
     )
@@ -256,7 +247,7 @@ def test_exhausted_deadline_never_spawns_the_inventory(
 
     token = remote_token("nOwner", target.session_key, target.generation)
     with pytest.raises(ChatError, match="timed out") as error:
-        runtime.send(root, source, token, "synthetic reply")
+        sending.send(root, source, token, "synthetic reply")
 
     assert not isinstance(error.value, UnknownDeliveryError)
     assert IntentStore(root).intents() == []
@@ -297,7 +288,7 @@ def test_decided_inventory_failures_are_not_retried(
 
     token = remote_token("nOwner", target.session_key, target.generation)
     with pytest.raises(ChatError, match=match):
-        runtime.send(root, source, token, "synthetic reply")
+        sending.send(root, source, token, "synthetic reply")
 
     assert len(attempts) == 1
     assert deliveries == []
@@ -335,7 +326,7 @@ def test_source_generation_change_during_inventory_aborts_the_send(
 
     token = remote_token("nOwner", target.session_key, target.generation)
     with pytest.raises(ChatError, match="sender route changed"):
-        runtime.send(root, source, token, "synthetic reply")
+        sending.send(root, source, token, "synthetic reply")
 
     assert len(attempts) == (2 if timeout_first else 1)
     assert deliveries == []
@@ -351,11 +342,11 @@ def test_unknown_delivery_is_recorded_once_and_never_replayed(
     Registry(root).upsert(source)
     target = _remote_target()
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSelf", peers={"nOwner": "100.64.0.10"}),
     )
-    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *_a, **_k: ([target], True))
+    monkeypatch.setattr(roster, "_remote_node_targets", lambda *_a, **_k: ([target], True))
     agent = _sender_agent(source)
     monkeypatch.setattr(claude_runtime, "claude_agents", lambda *_a, **_k: [agent])
     deliveries = 0
@@ -365,11 +356,11 @@ def test_unknown_delivery_is_recorded_once_and_never_replayed(
         deliveries += 1
         raise UnknownDeliveryError("delivery state is unknown")
 
-    monkeypatch.setattr(runtime, "request_tailnet", receive)
+    monkeypatch.setattr(wire, "request_tailnet", receive)
 
     token = remote_token("nOwner", target.session_key, target.generation)
     with pytest.raises(UnknownDeliveryError, match="do not retry automatically"):
-        runtime.send(root, source, token, "synthetic reply")
+        sending.send(root, source, token, "synthetic reply")
 
     assert deliveries == 1
     intents = IntentStore(root).intents()
@@ -441,9 +432,9 @@ def test_local_send_retries_one_inventory_timeout_and_delivers(
             "provider": "claude",
         }
 
-    monkeypatch.setattr(runtime, "request_socket", accept)
+    monkeypatch.setattr(wire, "request_socket", accept)
 
-    result = runtime._send_local_target(
+    result = sending._send_local_target(
         root, source, target, "synthetic reply", deadline=time.monotonic() + 60.0
     )
 
@@ -533,13 +524,13 @@ def test_local_target_replaced_during_inventory_aborts_the_send(
 
     monkeypatch.setattr(claude_runtime, "claude_agents", agents)
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda *_a, **_k: pytest.fail("accept ran for a superseded target"),
     )
 
     with pytest.raises(ChatError, match="target changed before transport acceptance"):
-        runtime._send_local_target(
+        sending._send_local_target(
             root, source, target, "synthetic reply", deadline=time.monotonic() + 60.0
         )
 
@@ -558,7 +549,7 @@ def test_bound_original_replaced_during_inventory_aborts_the_send(
     target = _local_target_for(original)
     agent = _sender_agent(source)
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_a, **_k: ("a" * 64, Path("/bin/echo"))
+        ownership, "recipient_owner_identity", lambda *_a, **_k: ("a" * 64, Path("/bin/echo"))
     )
 
     def agents(_session_id: str, *, timeout: float) -> list[dict[str, str]]:
@@ -576,13 +567,13 @@ def test_bound_original_replaced_during_inventory_aborts_the_send(
 
     monkeypatch.setattr(claude_runtime, "claude_agents", agents)
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda *_a, **_k: pytest.fail("accept ran for a superseded target"),
     )
 
     with pytest.raises(ChatError, match="target changed before transport acceptance"):
-        runtime._send_local_target(
+        sending._send_local_target(
             root, source, target, "synthetic reply", deadline=time.monotonic() + 60.0
         )
 
@@ -601,7 +592,7 @@ def test_live_helper_still_delivers_after_the_sender_inventory(
     agent = _sender_agent(source)
     attempts: list[float] = []
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_a, **_k: ("a" * 64, Path("/bin/echo"))
+        ownership, "recipient_owner_identity", lambda *_a, **_k: ("a" * 64, Path("/bin/echo"))
     )
 
     def agents(_session_id: str, *, timeout: float) -> list[dict[str, str]]:
@@ -623,14 +614,14 @@ def test_live_helper_still_delivers_after_the_sender_inventory(
             "provider": "codex",
         }
 
-    monkeypatch.setattr(runtime, "request_socket", accept)
+    monkeypatch.setattr(wire, "request_socket", accept)
 
-    result = runtime._send_local_target(
+    result = sending._send_local_target(
         root, source, target, "synthetic reply", deadline=time.monotonic() + 60.0
     )
 
     assert result["status"] == "TRANSPORT_ACCEPTED"
-    assert socket_calls == [runtime.socket_path(root, helper)]
+    assert socket_calls == [wire.socket_path(root, helper)]
     assert len(attempts) == 2
     intents = IntentStore(root).intents()
     assert [intent.status for intent in intents] == ["TRANSPORT_ACCEPTED"]
@@ -648,7 +639,7 @@ def test_helper_replaced_during_inventory_is_not_used(
     agent = _sender_agent(source)
     attempts: list[float] = []
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_a, **_k: ("a" * 64, Path("/bin/echo"))
+        ownership, "recipient_owner_identity", lambda *_a, **_k: ("a" * 64, Path("/bin/echo"))
     )
 
     def agents(_session_id: str, *, timeout: float) -> list[dict[str, str]]:
@@ -680,14 +671,14 @@ def test_helper_replaced_during_inventory_is_not_used(
             "provider": "codex",
         }
 
-    monkeypatch.setattr(runtime, "request_socket", accept)
+    monkeypatch.setattr(wire, "request_socket", accept)
 
-    result = runtime._send_local_target(
+    result = sending._send_local_target(
         root, source, target, "synthetic reply", deadline=time.monotonic() + 60.0
     )
 
     assert result["status"] == "TRANSPORT_ACCEPTED"
-    assert socket_calls == [runtime.socket_path(root, original)]
+    assert socket_calls == [wire.socket_path(root, original)]
     assert len(attempts) == 2
     intents = IntentStore(root).intents()
     assert [intent.status for intent in intents] == ["TRANSPORT_ACCEPTED"]
@@ -715,12 +706,10 @@ def test_local_send_fails_closed_when_the_inventory_consumes_the_budget(
 
     monkeypatch.setattr(claude_runtime, "claude_agents", agents)
     socket_calls: list[Path] = []
-    monkeypatch.setattr(
-        runtime, "request_socket", lambda path, *_a, **_k: socket_calls.append(path)
-    )
+    monkeypatch.setattr(wire, "request_socket", lambda path, *_a, **_k: socket_calls.append(path))
 
     with pytest.raises(ClaudeAgentsPreflightTimeout, match="timed out"):
-        runtime._send_local_target(root, source, target, "synthetic reply", deadline=deadline)
+        sending._send_local_target(root, source, target, "synthetic reply", deadline=deadline)
 
     assert attempts == [AGENTS_TIMEOUT_SECONDS]
     assert socket_calls == []
@@ -753,7 +742,7 @@ def test_begin_time_counts_against_the_accept_budget(
             "provider": "claude",
         }
 
-    monkeypatch.setattr(runtime, "request_socket", accept)
+    monkeypatch.setattr(wire, "request_socket", accept)
     real_begin = IntentStore.begin_identity
 
     def slow_begin(self: IntentStore, **kwargs: Any) -> str:
@@ -762,7 +751,7 @@ def test_begin_time_counts_against_the_accept_budget(
 
     monkeypatch.setattr(IntentStore, "begin_identity", slow_begin)
 
-    result = runtime._send_local_target(
+    result = sending._send_local_target(
         root, source, target, "synthetic reply", deadline=now[0] + 60.0
     )
 
@@ -785,7 +774,7 @@ def test_a_begin_that_spends_the_deadline_ends_decided_not_pending(
     agent = _sender_agent(source)
     monkeypatch.setattr(claude_runtime, "claude_agents", lambda *_a, **_k: [agent])
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda *_a, **_k: pytest.fail("accept ran after the send deadline"),
     )
@@ -798,7 +787,7 @@ def test_a_begin_that_spends_the_deadline_ends_decided_not_pending(
     monkeypatch.setattr(IntentStore, "begin_identity", slow_begin)
 
     with pytest.raises(ChatError, match="timed out"):
-        runtime._send_local_target(root, source, target, "synthetic reply", deadline=now[0] + 60.0)
+        sending._send_local_target(root, source, target, "synthetic reply", deadline=now[0] + 60.0)
 
     assert [intent.status for intent in IntentStore(root).intents()] == ["PRE_EFFECT_REJECTED"]
 

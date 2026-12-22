@@ -18,18 +18,13 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from support import begin
 
 from cross_agent_chat import core
-from cross_agent_chat.core import (
-    ChatError,
-    DeliveryReceiptStore,
-    Intent,
-    IntentStatus,
-    IntentStore,
-    Route,
-    session_key,
-)
-from cross_agent_chat.runtime import owner_event_status
+from cross_agent_chat import intents as intents_module
+from cross_agent_chat.core import ChatError, Route, session_key
+from cross_agent_chat.intents import DeliveryReceiptStore, Intent, IntentStatus, IntentStore
+from cross_agent_chat.tracking import owner_event_status
 
 
 def route(
@@ -52,7 +47,7 @@ def _backdate(store: IntentStore, seconds: float) -> None:
 
 
 def _begin(store: IntentStore, source: Route, target: Route, status: IntentStatus) -> str:
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     if status != "PENDING":
         store.mark(event_id, status)
     return event_id
@@ -73,7 +68,7 @@ def small_compaction(monkeypatch: pytest.MonkeyPatch) -> None:
         "INTENT_COMPACTION_MIN_ARCHIVED": 2,
         "INTENT_ARCHIVE_AGE_SECONDS": 3600.0,
     }.items():
-        monkeypatch.setattr(core, name, value, raising=False)
+        monkeypatch.setattr(intents_module, name, value)
 
 
 def test_decided_rows_archive_while_undecided_stay_and_custody_is_intact(
@@ -209,7 +204,7 @@ def test_undecided_writes_never_compact(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(store, "_maybe_compact", explode)
 
     # The PENDING row lands and the send proceeds on a clean store.
-    event_id = store.begin(source, decided, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, decided, source_alias=source.alias, payload_digest="a" * 64)
     assert _stored(store, event_id).status == "PENDING"
 
     # The in-flight claim is an undecided transition; it does not compact.

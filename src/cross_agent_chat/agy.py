@@ -30,7 +30,7 @@ def binary() -> Path:
 
 def owner_pid(pid: int) -> int | None:
     """The nearest installed CLI in the hook or MCP server's same-user ancestry."""
-    from cross_agent_chat.runtime import _hook_invoker_binary
+    from cross_agent_chat.ownership import _hook_invoker_binary
 
     try:
         executable = binary()
@@ -49,14 +49,10 @@ def owner_pid(pid: int) -> int | None:
 
 
 def hook(operation: str, device: str, pid: int, state_root_value: str | None) -> None:
-    from cross_agent_chat.runtime import (
-        _environment_alias,
-        _hook_json_record,
-        _route_current,
-        presence_is_enabled,
-        register_route,
-        state_root,
-    )
+    from cross_agent_chat.hook_io import _hook_json_record
+    from cross_agent_chat.ownership import _environment_alias, _route_current
+    from cross_agent_chat.registration import register_route
+    from cross_agent_chat.wire import presence_is_enabled, state_root
 
     if not presence_is_enabled():
         return

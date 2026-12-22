@@ -7,7 +7,17 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import (
+    claude_runtime,
+    couriers,
+    hook_io,
+    receiving,
+    roster,
+    sending,
+    tailnet,
+    tracking,
+    wire,
+)
 from cross_agent_chat.claude_runtime import ClaudeSendMessageRefused
 from cross_agent_chat.core import (
     ChatError,
@@ -35,7 +45,7 @@ def _remote_delivery(
         pid=os.getpid(),
     )
     Registry(tmp_path).upsert(target)
-    runtime_target = runtime.Target(
+    runtime_target = roster.Target(
         alias=target.alias,
         provider=target.provider,
         device=target.device,
@@ -81,12 +91,12 @@ def _remote_delivery(
             return accept_response(target, payload)
         return accept_response
 
-    monkeypatch.setattr(runtime, "request_tailnet", authorize)
-    monkeypatch.setattr(runtime, "request_socket", socket)
+    monkeypatch.setattr(wire, "request_tailnet", authorize)
+    monkeypatch.setattr(wire, "request_socket", socket)
     monkeypatch.setattr(
-        runtime, "_local_discovery", lambda *_args, **_kwargs: ([runtime_target], True)
+        roster, "_local_discovery", lambda *_args, **_kwargs: ([runtime_target], True)
     )
-    return runtime.receive_remote(tmp_path, envelope, "100.64.0.11")
+    return receiving.receive_remote(tmp_path, envelope, "100.64.0.11")
 
 
 def test_provider_refusal_keeps_safe_reason_through_remote_consumer(
@@ -94,16 +104,16 @@ def test_provider_refusal_keeps_safe_reason_through_remote_consumer(
 ) -> None:
     def provider_refuses(_target: Route, payload: dict[str, object]) -> dict[str, object]:
         route = Registry(tmp_path).routes()[0]
-        monkeypatch.setattr(runtime, "exact_agent", lambda *_args: {"name": "fixture"})
-        monkeypatch.setattr(runtime, "discover_target_ref", lambda _name: "fixture-ref")
-        monkeypatch.setattr(runtime, "claude_alias", lambda *_args: route.alias)
-        monkeypatch.setattr(runtime, "executable", lambda: "fixture-claude")
+        monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_args: {"name": "fixture"})
+        monkeypatch.setattr(claude_runtime, "discover_target_ref", lambda _name: "fixture-ref")
+        monkeypatch.setattr(claude_runtime, "claude_alias", lambda *_args: route.alias)
+        monkeypatch.setattr(wire, "executable", lambda: "fixture-claude")
 
         def refused(*_args: object) -> None:
             raise ClaudeSendMessageRefused("provider detail contains private text")
 
-        monkeypatch.setattr(runtime, "sendmessage", refused)
-        return runtime.courier_accept(
+        monkeypatch.setattr(claude_runtime, "sendmessage", refused)
+        return couriers.courier_accept(
             route,
             None,
             str(payload["event_id"]),
@@ -157,7 +167,7 @@ def test_remote_consumer_suppresses_unrecognized_secret_reason(
     )
 
     assert response["status"] == "PRE_EFFECT_REJECTED"
-    assert response["error"] == runtime.REMOTE_COURIER_REFUSAL
+    assert response["error"] == receiving.REMOTE_COURIER_REFUSAL
     assert reason not in str(response)
     assert "fixture-secret" not in str(response)
 
@@ -174,7 +184,7 @@ def test_remote_consumer_exposes_exact_cac_route_reason(
     assert response["error"] == "remote target changed before transport acceptance"
 
 
-@pytest.mark.parametrize("reason", sorted(runtime.CLAUDE_INBOX_REASONS))
+@pytest.mark.parametrize("reason", sorted(receiving.CLAUDE_INBOX_REASONS))
 def test_remote_native_miss_reaches_exact_claude_hook_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], reason: str
 ) -> None:
@@ -191,9 +201,9 @@ def test_remote_native_miss_reaches_exact_claude_hook_once(
     answer = _remote_delivery(tmp_path, monkeypatch, refused)
     route = Registry(tmp_path).routes()[0]
     assert answer["status"] == "TRANSPORT_ACCEPTED"
-    assert runtime.emit_inbox_hook(tmp_path, route, "Stop")
+    assert hook_io.emit_inbox_hook(tmp_path, route, "Stop")
     assert "controlled message" in capsys.readouterr().out
-    assert not runtime.emit_inbox_hook(tmp_path, route, "Stop")
+    assert not hook_io.emit_inbox_hook(tmp_path, route, "Stop")
     assert Inbox(tmp_path, route).inspect(str(answer["event_id"]))["event_state"] == "handed_off"
 
 
@@ -254,9 +264,9 @@ def test_transient_health_miss_only_retries_read_only_probe(
             "generation": route.generation,
         }
 
-    monkeypatch.setattr(runtime, "request_socket", probe)
+    monkeypatch.setattr(wire, "request_socket", probe)
     assert (
-        runtime.local_targets(tmp_path, handle=session_key("codex", route.session_id))[0].alias
+        roster.local_targets(tmp_path, handle=session_key("codex", route.session_id))[0].alias
         == route.alias
     )
     assert len(calls) == 2 and calls[1] < calls[0]
@@ -270,7 +280,7 @@ def test_miss_refreshes_only_original_device_without_sending(
     address = "100.64.0.11"
     node = "nFixture"
     identity = TailnetIdentity(self_node_id="nSelf", peers={node: address, "nOther": "100.64.0.12"})
-    monkeypatch.setattr(runtime, "tailnet_identity", lambda: identity)
+    monkeypatch.setattr(tailnet, "tailnet_identity", lambda: identity)
     calls = []
 
     def broker(addr: str, payload: dict[str, object], **kwargs: object) -> dict[str, object]:
@@ -292,8 +302,8 @@ def test_miss_refreshes_only_original_device_without_sending(
             ],
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", broker)
-    miss = runtime.RemoteSelectionMiss("fixture", node, address)
+    monkeypatch.setattr(wire, "request_tailnet", broker)
+    miss = sending.RemoteSelectionMiss("fixture", node, address)
     assert miss.choices(tmp_path)[0]["alias"] == "claude@fixture:project:reader"
     identity.peers.clear()
     assert miss.choices(tmp_path) == []
@@ -315,7 +325,7 @@ def test_old_native_courier_does_not_hide_pending_hook_mail(
     event = str(uuid4())
     inbox.put(event, "fixture-body", pinned=True)
     monkeypatch.setattr(
-        runtime,
+        wire,
         "request_socket",
         lambda *args, **kwargs: {
             "schema_version": 1,
@@ -326,7 +336,7 @@ def test_old_native_courier_does_not_hide_pending_hook_mail(
             "event_state": "no_courier_queue",
         },
     )
-    fields, error = runtime._inspect_receiving_courier(tmp_path, route, event)
+    fields, error = tracking._inspect_receiving_courier(tmp_path, route, event)
     assert (
         error is None
         and fields
@@ -334,5 +344,5 @@ def test_old_native_courier_does_not_hide_pending_hook_mail(
         and "fixture-body" not in str(fields)
     )
     assert inbox.drain(lambda rows: None)
-    fields, error = runtime._inspect_receiving_courier(tmp_path, route, event)
+    fields, error = tracking._inspect_receiving_courier(tmp_path, route, event)
     assert error is None and fields and fields["event_state"] == "handed_off"

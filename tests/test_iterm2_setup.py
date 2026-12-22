@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from cross_agent_chat import cli
-from cross_agent_chat.install import Installer, SettingsError
+from cross_agent_chat.config_files import SettingsError
+from cross_agent_chat.install import Installer
 
 
 def test_bridge_flag_persists_only_after_successful_setup(

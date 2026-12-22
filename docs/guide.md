@@ -36,7 +36,7 @@ checks the pane, the provider process, the foreground job and that the prompt
 is empty. Enable iTerm2's Python API, then:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh | CROSS_AGENT_CHAT_APPROVE=1 sh -s -- --enable-iterm2-bridge
+curl -fsSL https://raw.githubusercontent.com/kwonsyup/cross-agent-chat/main/install.sh | sh -s -- --enable-iterm2-bridge
 ```
 
 `cross-agent-chat setup --disable-iterm2-bridge` turns it off.

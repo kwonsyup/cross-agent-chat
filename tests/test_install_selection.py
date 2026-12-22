@@ -12,12 +12,10 @@ import pytest
 
 from cross_agent_chat import __version__, cli
 from cross_agent_chat.cli import parser
+from cross_agent_chat.config_files import SettingsError
 from cross_agent_chat.core import ChatError
-from cross_agent_chat.install import (
-    Installer,
-    SettingsError,
-    resolve_providers,
-)
+from cross_agent_chat.install import Installer
+from cross_agent_chat.install_state import resolve_providers
 
 
 def _installer(
@@ -469,6 +467,7 @@ def test_install_script_requires_explicit_approval(tmp_path: Path) -> None:
             "PATH": "/usr/bin:/bin",
             "CROSS_AGENT_CHAT_APPROVE": "",
         },
+        start_new_session=True,  # no terminal to ask on
         capture_output=True,
         text=True,
         timeout=10.0,

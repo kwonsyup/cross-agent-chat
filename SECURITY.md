@@ -24,7 +24,8 @@ transcripts in a public issue.
 
 ## What setup changes
 
-The installer writes nothing unless `CROSS_AGENT_CHAT_APPROVE=1` is set;
+The installer writes nothing until you answer its question or set
+`CROSS_AGENT_CHAT_APPROVE=1`, and checks the release against its published SHA-256;
 `cross-agent-chat setup` prints its plan and asks for confirmation (or
 `--yes`). Only provider roots that exist, or those named in
 `CROSS_AGENT_CHAT_PROVIDERS`, are touched.

@@ -14,18 +14,13 @@ import pytest
 
 import cross_agent_chat.tailnet_broker as broker
 from cross_agent_chat.core import ChatError, UnknownDeliveryError
-from cross_agent_chat.runtime import (
-    MAX_FRAME_BYTES,
-    read_frame,
-    request_socket,
-    request_tailnet,
-)
 from cross_agent_chat.tailnet_broker import (
     BrokerAdmission,
     _serve_and_close,
     probe_broker_connection,
     serve_broker_connection,
 )
+from cross_agent_chat.wire import MAX_FRAME_BYTES, read_frame, request_socket, request_tailnet
 
 _PEER = "100.64.0.11"
 
@@ -608,7 +603,7 @@ def test_courier_scheduling_gap_cannot_extend_the_deadline(
     listener = _unix_listener(path)
     recorded: list[float | None] = []
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.read_frame",
+        "cross_agent_chat.wire.read_frame",
         _scheduling_gap_spy(clock, 0.4, recorded),
     )
     monkeypatch.setattr(socket, "socket", lambda *_args, **_kwargs: scripted)
@@ -634,7 +629,7 @@ def test_tailnet_scheduling_gap_cannot_extend_the_deadline(
     scripted.script.append((0.8, b'{"status":"READY"}\n'))
     recorded: list[float | None] = []
     monkeypatch.setattr(
-        "cross_agent_chat.runtime.read_frame",
+        "cross_agent_chat.wire.read_frame",
         _scheduling_gap_spy(clock, 0.4, recorded),
     )
 

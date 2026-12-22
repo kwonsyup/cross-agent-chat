@@ -14,7 +14,21 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import claude_runtime, cli, runtime
+from cross_agent_chat import (
+    claude_runtime,
+    cli,
+    core,
+    couriers,
+    envelope,
+    hook_io,
+    ownership,
+    receiving,
+    registration,
+    roster,
+    sending,
+    tailnet,
+    wire,
+)
 from cross_agent_chat.claude_runtime import ClaudeAgentUnlisted
 from cross_agent_chat.core import ChatError, Inbox, Registry, Route, session_key
 from cross_agent_chat.recipient import local_token, remote_token
@@ -42,7 +56,7 @@ def test_offline_alias_rebind_fences_old_token_and_drain(
     reg.upsert(old)
     reg.upsert(sender)
     reg.remove(old.provider, old.session_id, old.pid, generation=old.generation)
-    receipt = runtime.send(root, sender, "reader", "first")
+    receipt = sending.send(root, sender, "reader", "first")
     assert receipt["status"] == "TRANSPORT_ACCEPTED" and receipt["queued"]
     new = route(tmp_path, "codex", "READER")
     reg.upsert(new)
@@ -52,7 +66,7 @@ def test_offline_alias_rebind_fences_old_token_and_drain(
     with pytest.raises(ChatError, match="rebound"):
         Inbox(root, old).drain(lambda rows: pytest.fail("old generation drained"))
     with pytest.raises(ChatError, match="recipient is unavailable"):
-        runtime.send(
+        sending.send(
             root,
             sender,
             local_token(root, session_key("codex", old.session_id), old.generation),
@@ -65,8 +79,8 @@ def test_offline_alias_rebind_fences_old_token_and_drain(
     assert messages[0]["message"].endswith("first")
     reg.remove(old.provider, old.session_id, old.pid, generation=old.generation)
     assert reg.current(new)
-    monkeypatch.setattr(runtime, "_process_consumer_kind", lambda pid: "interactive")
-    assert runtime.emit_inbox_hook(root, new, "SessionStart")
+    monkeypatch.setattr(hook_io, "_process_consumer_kind", lambda pid: "interactive")
+    assert hook_io.emit_inbox_hook(root, new, "SessionStart")
     assert not inbox.peek()
 
 
@@ -126,26 +140,26 @@ def test_child_chat_send_and_return_to_parent(
     child_pid = 700001
     monkeypatch.setattr(os, "getppid", lambda: child_pid)
     monkeypatch.setattr(
-        runtime,
+        core,
         "process_facts",
         lambda pid: SimpleNamespace(ppid=parent.pid) if pid == child_pid else None,
     )
     child = route(tmp_path, "claude", None, child_pid)
     monkeypatch.setenv("CAC_ALIAS", "editor")
-    monkeypatch.setattr(runtime, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(hook_io, "_devin_hook_invocation", lambda pid: False)
     monkeypatch.setattr(
-        runtime, "hook_input", lambda _: {"session_id": child.session_id, "cwd": child.cwd}
+        hook_io, "hook_input", lambda _: {"session_id": child.session_id, "cwd": child.cwd}
     )
     # The inventory lists the child just like its parent in this native CLI.
-    monkeypatch.setattr(runtime, "exact_agent", lambda *args: {"name": "listed"})
-    assert runtime.register("claude", "node", child_pid, str(root)) is None
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *args: {"name": "listed"})
+    assert registration.register("claude", "node", child_pid, str(root)) is None
     assert reg.bound_alias("editor") == parent
     assert not any(item.pid == child_pid for item in reg.routes())
     # Pre-upgrade children may already have their own live route. The caller's
     # PID must still be excluded when selecting the Reply handle.
     reg.upsert(child)
     monkeypatch.setattr(Route, "process_is_live", lambda self: True)
-    monkeypatch.setattr(runtime, "_remote_discovery", lambda **kw: ([], True))
+    monkeypatch.setattr(roster, "_remote_discovery", lambda *_a, **kw: ([], True))
     monkeypatch.setattr(claude_runtime, "claude_agents", lambda *_args, **_kwargs: [])
     # Hook-only routes have no open socket. MCP + transport + registry +
     # disk custody + both provider hooks otherwise run normally.
@@ -156,7 +170,7 @@ def test_child_chat_send_and_return_to_parent(
     )
     receipt = json.loads(cast(list[dict[str, str]], result["content"])[0]["text"])
     assert receipt["reply_to"] == "editor"
-    runtime.unregister("claude", child_pid, str(root))
+    registration.unregister("claude", child_pid, str(root))
     assert reg.current(parent) and not reg.current(child)
     query = Inbox(root, peer).peek()[0]
     assert query["event_id"] == receipt["event_id"]
@@ -172,10 +186,10 @@ def test_child_chat_send_and_return_to_parent(
     )
     # Exact-handle discovery requires the parent's generation to answer health.
     # Its accept socket remains unavailable so the real hook inbox takes custody.
-    original_request = runtime.request_socket
+    original_request = wire.request_socket
 
     def request(path: Path, message: dict[str, object], *, timeout: float) -> dict[str, object]:
-        if path == runtime.socket_path(root, parent) and message["operation"] == "health":
+        if path == wire.socket_path(root, parent) and message["operation"] == "health":
             return {
                 "schema_version": 1,
                 "status": "READY",
@@ -184,7 +198,7 @@ def test_child_chat_send_and_return_to_parent(
             }
         return original_request(path, message, timeout=timeout)
 
-    monkeypatch.setattr(runtime, "request_socket", request)
+    monkeypatch.setattr(wire, "request_socket", request)
     monkeypatch.setattr(os, "getppid", lambda: peer.pid)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     result = cli._mcp_call_tool(
@@ -197,14 +211,14 @@ def test_child_chat_send_and_return_to_parent(
         },
     )
     reply = json.loads(cast(list[dict[str, str]], result["content"])[0]["text"])
-    assert runtime.emit_inbox_hook(root, parent, "PostToolUse")
+    assert hook_io.emit_inbox_hook(root, parent, "PostToolUse")
     output = json.loads(capsys.readouterr().out)
     text = output["hookSpecificOutput"]["additionalContext"]
     assert reply["event_id"] in text and text.endswith("answer")
     assert not Inbox(root, parent).peek()
-    monkeypatch.setattr(runtime, "process_facts", lambda pid: None)
+    monkeypatch.setattr(core, "process_facts", lambda pid: None)
     monkeypatch.setenv("CAC_ALIAS", "editor")
-    assert runtime.outbound_parent(root, "claude", child_pid, None) is None
+    assert ownership.outbound_parent(root, "claude", child_pid, None) is None
 
 
 def test_unmarked_mcp_server_requires_installed_native_child_and_strict_ancestor(
@@ -216,9 +230,9 @@ def test_unmarked_mcp_server_requires_installed_native_child_and_strict_ancestor
     child, shell = 700001, 700002
     ancestry = {child: shell, shell: parent.pid}
     monkeypatch.setattr(
-        runtime, "process_facts", lambda pid: SimpleNamespace(ppid=ancestry.get(pid, 1))
+        core, "process_facts", lambda pid: SimpleNamespace(ppid=ancestry.get(pid, 1))
     )
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_: {"name": "listed"})
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_: {"name": "listed"})
     # The parent still runs an older version. The child's image must be the
     # one installed by the account; HOME, PATH and CAC_ALIAS do not attest it.
     release = tmp_path / ".local/share/claude/versions/2.1.999"
@@ -229,15 +243,15 @@ def test_unmarked_mcp_server_requires_installed_native_child_and_strict_ancestor
     stable.symlink_to(release)
     monkeypatch.setattr(pwd, "getpwuid", lambda _: SimpleNamespace(pw_dir=str(tmp_path)))
     monkeypatch.setattr(
-        runtime, "_hook_invoker_binary", lambda pid: release if pid == child else Path("/bin/sh")
+        ownership, "_hook_invoker_binary", lambda pid: release if pid == child else Path("/bin/sh")
     )
     st = release.stat()
-    monkeypatch.setattr(runtime, "_owner_image_vnode", lambda _: (st.st_dev, st.st_ino))
-    assert runtime.outbound_parent(root, "claude", child, None) == parent
-    assert runtime.outbound_parent(root, "claude", shell, None) is None
-    assert runtime.outbound_parent(root, "claude", parent.pid, None) is None
-    monkeypatch.setattr(runtime, "_owner_image_vnode", lambda _: (st.st_dev, st.st_ino + 1))
-    assert runtime.outbound_parent(root, "claude", child, None) is None
+    monkeypatch.setattr(ownership, "_owner_image_vnode", lambda _: (st.st_dev, st.st_ino))
+    assert ownership.outbound_parent(root, "claude", child, None) == parent
+    assert ownership.outbound_parent(root, "claude", shell, None) is None
+    assert ownership.outbound_parent(root, "claude", parent.pid, None) is None
+    monkeypatch.setattr(ownership, "_owner_image_vnode", lambda _: (st.st_dev, st.st_ino + 1))
+    assert ownership.outbound_parent(root, "claude", child, None) is None
 
 
 def test_child_requires_an_unambiguous_addressable_ancestor(
@@ -253,18 +267,18 @@ def test_child_requires_an_unambiguous_addressable_ancestor(
     monkeypatch.setattr(Route, "process_is_live", lambda self: True)
     ancestry = {120: 115, 115: parent.pid, parent.pid: grandparent.pid}
     monkeypatch.setattr(
-        runtime, "process_facts", lambda pid: SimpleNamespace(ppid=ancestry.get(pid, 1))
+        core, "process_facts", lambda pid: SimpleNamespace(ppid=ancestry.get(pid, 1))
     )
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_: {"name": "listed"})
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_: {"name": "listed"})
     with pytest.raises(ChatError, match="ambiguous"):
-        runtime.outbound_parent(root, "claude", 120, None)
+        ownership.outbound_parent(root, "claude", 120, None)
 
     def unlisted(*_: object) -> Never:
         raise ClaudeAgentUnlisted("unlisted")
 
-    monkeypatch.setattr(runtime, "exact_agent", unlisted)
+    monkeypatch.setattr(claude_runtime, "exact_agent", unlisted)
     with pytest.raises(ChatError, match="no addressable CAC parent"):
-        runtime.outbound_parent(root, "claude", 120, None)
+        ownership.outbound_parent(root, "claude", 120, None)
 
 
 def test_remote_envelope_can_target_a_bound_alias(
@@ -278,8 +292,8 @@ def test_remote_envelope_can_target_a_bound_alias(
         "nSender", session_key(peer.provider, peer.session_id), peer.generation
     )
     event = str(uuid4())
-    message = runtime.wrapped_message("editor", peer_token, "question", event, owner.provider)
-    target = runtime.Target(
+    message = envelope.wrapped_message("editor", peer_token, "question", event, owner.provider)
+    target = roster.Target(
         alias="reader",
         provider="codex",
         device=owner.device,
@@ -291,9 +305,9 @@ def test_remote_envelope_can_target_a_bound_alias(
         cwd=owner.cwd,
         pid=owner.pid,
     )
-    monkeypatch.setattr(runtime, "local_targets", lambda *args, **kw: [target])
+    monkeypatch.setattr(roster, "local_targets", lambda *args, **kw: [target])
     monkeypatch.setattr(
-        runtime, "tailnet_identity", lambda: SimpleNamespace(peers={"nSender": "100.64.0.2"})
+        tailnet, "tailnet_identity", lambda: SimpleNamespace(peers={"nSender": "100.64.0.2"})
     )
 
     def authorize(addr: str, request: dict[str, object], **kwargs: object) -> dict[str, object]:
@@ -311,9 +325,9 @@ def test_remote_envelope_can_target_a_bound_alias(
             "status": "TRANSPORT_ACCEPTED",
         }
 
-    monkeypatch.setattr(runtime, "request_tailnet", authorize)
-    monkeypatch.setattr(runtime, "request_socket", accept)
-    received = runtime.receive_remote(
+    monkeypatch.setattr(wire, "request_tailnet", authorize)
+    monkeypatch.setattr(wire, "request_socket", accept)
+    received = receiving.receive_remote(
         root,
         remote_envelope(
             event_id=event,
@@ -333,15 +347,15 @@ def test_registration_flag_overrides_environment_without_stealing_parent(
 ) -> None:
     root = tmp_path / "state"
     monkeypatch.setenv("CAC_ALIAS", "shell")
-    monkeypatch.setattr(runtime, "_devin_hook_invocation", lambda pid: False)
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *args: None)
-    monkeypatch.setattr(runtime, "_owner_anchor_document", lambda *args: None)
-    monkeypatch.setattr(runtime, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))
+    monkeypatch.setattr(hook_io, "_devin_hook_invocation", lambda pid: False)
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *args: None)
+    monkeypatch.setattr(ownership, "_owner_anchor_document", lambda *args: None)
+    monkeypatch.setattr(ownership, "recipient_owner_identity", lambda *args: ("a" * 64, tmp_path))
 
     def start(*_: object) -> dict[str, str]:
         return {"session_id": str(uuid4()), "cwd": str(tmp_path)}
 
-    monkeypatch.setattr(runtime, "hook_input", start)
+    monkeypatch.setattr(hook_io, "hook_input", start)
 
     def run(*options: str) -> None:
         assert (
@@ -374,7 +388,7 @@ def test_registration_flag_overrides_environment_without_stealing_parent(
     def hidden(*args: object) -> Never:
         raise ClaudeAgentUnlisted("unlisted")
 
-    monkeypatch.setattr(runtime, "exact_agent", hidden)
+    monkeypatch.setattr(claude_runtime, "exact_agent", hidden)
     monkeypatch.setattr(claude_runtime, "session_of_process", lambda _pid: None)
     monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
     run()
@@ -384,7 +398,7 @@ def test_registration_flag_overrides_environment_without_stealing_parent(
     # still lists the process itself, so the session keeps its alias.
     resumed = str(uuid4())
     monkeypatch.setattr(
-        runtime,
+        hook_io,
         "hook_input",
         lambda _: {"session_id": resumed, "cwd": str(tmp_path), "source": "resume"},
     )
@@ -406,12 +420,12 @@ def test_a_child_process_does_not_inherit_its_live_parents_alias(
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         # A worker this session started (e.g. `codex exec`) registers without the alias.
-        assert runtime._environment_alias(root, child.pid) is None
+        assert ownership._environment_alias(root, child.pid) is None
         # The owner itself keeps it; no other live process takes it, related or not.
-        assert runtime._environment_alias(root, os.getpid()) == "reviewer"
-        assert runtime._environment_alias(root, os.getppid()) is None
+        assert ownership._environment_alias(root, os.getpid()) == "reviewer"
+        assert ownership._environment_alias(root, os.getppid()) is None
     finally:
         child.kill()
         child.wait()
     monkeypatch.delenv("CAC_ALIAS")
-    assert runtime._environment_alias(root, os.getpid()) is None
+    assert ownership._environment_alias(root, os.getpid()) is None

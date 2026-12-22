@@ -8,20 +8,16 @@ from typing import Literal, NoReturn, cast
 from uuid import uuid4
 
 import pytest
+from support import begin
 
-from cross_agent_chat import cli, runtime
+from cross_agent_chat import cli, ownership, receiving, roster, sending, tailnet
+from cross_agent_chat import wire as wire_module
 from cross_agent_chat.cli import mcp
-from cross_agent_chat.core import (
-    ChatError,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
-)
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.intents import IntentStore
 from cross_agent_chat.mcp_server import normalize_send_arguments
 from cross_agent_chat.recipient import local_token, remote_token
-from cross_agent_chat.runtime import Target
+from cross_agent_chat.roster import Target
 from cross_agent_chat.tailnet import TailnetIdentity
 
 
@@ -122,12 +118,12 @@ def test_mcp_status_requires_the_trusted_codex_thread_and_current_generation(
         pid=parent_pid + 1,
     )
     Registry(root).upsert(source)
-    event_id = IntentStore(root).begin(
-        source, target, source_alias=source.alias, payload_digest="a" * 64
+    event_id = begin(
+        IntentStore(root), source, target, source_alias=source.alias, payload_digest="a" * 64
     )
     monkeypatch.delenv("CROSS_AGENT_CHAT_PRESENCE", raising=False)
     monkeypatch.setattr("cross_agent_chat.cli.os.getppid", lambda: parent_pid)
-    monkeypatch.setattr("cross_agent_chat.runtime._route_current", lambda *_args: True)
+    monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_args: True)
     requests = [
         *_handshake(),
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -230,10 +226,7 @@ def test_chat_send_result_says_how_the_answer_returns(
     )
     sent: list[tuple[str, str]] = []
 
-    def fake_send(
-        _root: Path, _source: Route, target: str, message: str, *, include_external: bool = False
-    ) -> dict[str, object]:
-        assert include_external is True
+    def fake_send(_root: Path, _source: Route, target: str, message: str) -> dict[str, object]:
         sent.append((target, message))
         return {"schema_version": 1, "status": "TRANSPORT_ACCEPTED", "event_id": "e"}
 
@@ -300,11 +293,11 @@ def _discovered_target(
 
 def _stub_peer_discovery(monkeypatch: pytest.MonkeyPatch, targets: list[Target]) -> None:
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery", lambda *_args, **_kwargs: (targets, True)
+        "cross_agent_chat.roster._local_discovery", lambda *_args, **_kwargs: (targets, True)
     )
-    monkeypatch.setattr("cross_agent_chat.runtime.tailnet_identity", lambda: None)
+    monkeypatch.setattr("cross_agent_chat.tailnet.tailnet_identity", lambda: None)
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._with_session_titles",
+        "cross_agent_chat.roster._with_session_titles",
         lambda _root, found, _deadline: found,
     )
 
@@ -496,8 +489,8 @@ def test_chat_peers_rejects_a_malformed_query_before_any_discovery(
         probed.append("tailnet")
         return None
 
-    monkeypatch.setattr("cross_agent_chat.runtime._local_discovery", recorded_local)
-    monkeypatch.setattr("cross_agent_chat.runtime.tailnet_identity", recorded_identity)
+    monkeypatch.setattr("cross_agent_chat.roster._local_discovery", recorded_local)
+    monkeypatch.setattr("cross_agent_chat.tailnet.tailnet_identity", recorded_identity)
     monkeypatch.setattr(
         "sys.stdin",
         _feed(
@@ -532,12 +525,12 @@ def test_chat_peers_rejects_a_malformed_query_before_any_discovery(
 def _stub_alias_send(monkeypatch: pytest.MonkeyPatch, targets: list[Target]) -> list[Target]:
     resolved: list[Target] = []
     monkeypatch.setattr(
-        "cross_agent_chat.runtime._local_discovery", lambda *_args, **_kwargs: (targets, True)
+        "cross_agent_chat.roster._local_discovery", lambda *_args, **_kwargs: (targets, True)
     )
-    monkeypatch.setattr("cross_agent_chat.runtime._remote_discovery", lambda **_kwargs: ([], True))
+    monkeypatch.setattr("cross_agent_chat.roster._remote_discovery", lambda *_a, **_k: ([], True))
 
     def fake_local_send(
-        _root: Path, _source: Route, target: Target, _message: str, *, deadline: float
+        _root: Path, _source: Route, target: Target, _message: str, *, deadline: float, **_: object
     ) -> dict[str, object]:
         resolved.append(target)
         return {
@@ -548,7 +541,7 @@ def _stub_alias_send(monkeypatch: pytest.MonkeyPatch, targets: list[Target]) -> 
             "provider": target.provider,
         }
 
-    monkeypatch.setattr("cross_agent_chat.runtime._send_local_target", fake_local_send)
+    monkeypatch.setattr("cross_agent_chat.sending._send_local_target", fake_local_send)
     return resolved
 
 
@@ -610,8 +603,9 @@ def test_chat_send_malformed_recipient_exposes_decided_no_effect_on_the_wire(
     def unexpected(*_args: object, **_kwargs: object) -> NoReturn:
         pytest.fail("malformed MCP recipient reached intent admission or provider I/O")
 
-    for name in ("_begin_delivery", "request_socket", "request_tailnet"):
-        monkeypatch.setattr(runtime, name, unexpected)
+    monkeypatch.setattr("cross_agent_chat.sending._begin_delivery", unexpected)
+    monkeypatch.setattr("cross_agent_chat.wire.request_socket", unexpected)
+    monkeypatch.setattr("cross_agent_chat.wire.request_tailnet", unexpected)
     request = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -662,7 +656,7 @@ def test_chat_send_preserves_downstream_unknown_on_the_wire(
     def downstream(*_args: object, **_kwargs: object) -> NoReturn:
         raise UnknownDeliveryError("provider receipt unavailable; do not replay")
 
-    monkeypatch.setattr(runtime, "_send_local_token_target", downstream)
+    monkeypatch.setattr(sending, "_send_local_token_target", downstream)
     request = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -729,14 +723,14 @@ def test_remote_refusal_event_is_visible_on_mcp_and_readable_without_settling_un
     )
     event = uuid4()
     identifier = str(event)
-    monkeypatch.setattr(runtime, "uuid4", lambda: event)
+    monkeypatch.setattr(sending, "uuid4", lambda: event)
     monkeypatch.setattr(cli, "authenticate_mcp_sender", lambda *_args: source)
     monkeypatch.setattr(cli, "reply_delivery", lambda *_args: "unknown")
-    monkeypatch.setattr(runtime, "_route_current", lambda *_args: True)
-    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *_a, **_k: ([remote], True))
-    monkeypatch.setattr(runtime, "_local_discovery", lambda *_a, **_k: ([local], True))
+    monkeypatch.setattr(ownership, "_route_current", lambda *_args: True)
+    monkeypatch.setattr(roster, "_remote_node_targets", lambda *_a, **_k: ([remote], True))
+    monkeypatch.setattr(roster, "_local_discovery", lambda *_a, **_k: ([local], True))
     monkeypatch.setattr(
-        runtime,
+        tailnet,
         "tailnet_identity",
         lambda: TailnetIdentity(self_node_id="nSource", peers={"nTarget": "100.64.0.2"}),
     )
@@ -748,7 +742,7 @@ def test_remote_refusal_event_is_visible_on_mcp_and_readable_without_settling_un
         assert payload["operation"] == "receive"
         if fault == "unknown":
             raise UnknownDeliveryError("fixture remote receipt missing")
-        response = runtime.receive_remote(receiver, str(payload["envelope"]), "100.64.0.1")
+        response = receiving.receive_remote(receiver, str(payload["envelope"]), "100.64.0.1")
         assert set(response) == {"schema_version", "event_id", "status", "provider", "error"}
         assert response["error"] == "remote envelope is not authorized"
         frames.append(dict(response))
@@ -763,8 +757,8 @@ def test_remote_refusal_event_is_visible_on_mcp_and_readable_without_settling_un
     def unexpected(*_args: object, **_kwargs: object) -> NoReturn:
         pytest.fail("provider socket reached after authorization refusal")
 
-    monkeypatch.setattr(runtime, "request_tailnet", wire)
-    monkeypatch.setattr(runtime, "request_socket", unexpected)
+    monkeypatch.setattr(wire_module, "request_tailnet", wire)
+    monkeypatch.setattr(wire_module, "request_socket", unexpected)
     requests = [
         *_handshake(),
         {

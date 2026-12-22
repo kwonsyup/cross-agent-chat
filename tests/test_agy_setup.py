@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 
 from cross_agent_chat import cli
-from cross_agent_chat.install import Installer, SettingsError, installed_device, resolve_providers
+from cross_agent_chat.config_files import SettingsError
+from cross_agent_chat.install import Installer
+from cross_agent_chat.install_state import installed_device, resolve_providers
 
 
 def _installer(home: Path) -> Installer:

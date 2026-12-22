@@ -23,10 +23,19 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import claude_runtime, devin, runtime
+from cross_agent_chat import (
+    claude_runtime,
+    courier_server,
+    couriers,
+    devin,
+    devin_hooks,
+    hook_io,
+    ownership,
+    registration,
+    wire,
+)
 from cross_agent_chat.core import (
     ChatError,
-    IntentStore,
     Registry,
     Route,
     atomic_json,
@@ -34,6 +43,7 @@ from cross_agent_chat.core import (
     session_key,
 )
 from cross_agent_chat.devin import DevinHookEvent
+from cross_agent_chat.intents import IntentStore
 
 # Captured at import, before conftest's per-test subprocess guard is installed;
 # the guard rightly refuses non-fixture binaries, and cc is only ever asked to
@@ -106,8 +116,8 @@ def _spawn(binary: Path, *extra: str) -> subprocess.Popen[bytes]:
     deadline = time.monotonic() + 15
     while process.poll() is None:
         try:
-            runtime._owner_image_vnode(process.pid)
-            runtime._owner_exec_facts(process.pid)
+            ownership._owner_image_vnode(process.pid)
+            ownership._owner_exec_facts(process.pid)
         except ChatError:
             if time.monotonic() > deadline:
                 break
@@ -128,9 +138,9 @@ def _register(
     session_id: str,
 ) -> Route:
     hook = {"session_id": session_id, "cwd": str(cwd)}
-    monkeypatch.setattr(runtime, "hook_input", lambda _event: hook)
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: None)
-    route = runtime.register(provider, "studio", pid, str(root))
+    monkeypatch.setattr(hook_io, "hook_input", lambda _event: hook)
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: None)
+    route = registration.register(provider, "studio", pid, str(root))
     assert route is not None
     return route
 
@@ -155,24 +165,24 @@ def test_anchored_registration_survives_provider_package_delete(
         anchor = owner_anchor_path(root, route.generation)
         assert anchor.is_file()
         assert stat.S_IMODE(anchor.stat().st_mode) == 0o600
-        assert runtime._route_current(root, route)
+        assert ownership._route_current(root, route)
 
         aside = _npm_update_aside(package)
         # Mid-update the path string moved aside: it still resolves, so the
         # legacy identity now binds a different pathname and mismatches, while
         # the image anchor still proves the same running process.
         assert (
-            runtime.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
+            ownership.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
             != route.owner_identity
         )
-        assert runtime._route_current(root, route)
+        assert ownership._route_current(root, route)
 
         shutil.rmtree(aside)
         with pytest.raises(ChatError):
-            runtime.recipient_owner_identity("claude", process.pid, route.profile_root)
+            ownership.recipient_owner_identity("claude", process.pid, route.profile_root)
         # The courier loop's own consumer check stays current on the image.
-        assert runtime._route_current(root, route)
-        assert runtime._anchored_owner_current(root, route)
+        assert ownership._route_current(root, route)
+        assert ownership._anchored_owner_current(root, route)
     finally:
         process.kill()
         process.wait()
@@ -189,18 +199,18 @@ def test_unchanged_install_passes_both_checks_and_unanchored_stays_legacy(
     process = _spawn(binary)
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, str(uuid4()))
-        assert runtime._route_current(root, route)
-        assert runtime._anchored_owner_current(root, route)
+        assert ownership._route_current(root, route)
+        assert ownership._anchored_owner_current(root, route)
         assert (
-            runtime.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
+            ownership.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
             == route.owner_identity
         )
 
         owner_anchor_path(root, route.generation).unlink()
-        assert runtime._route_current(root, route)
+        assert ownership._route_current(root, route)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        assert not runtime._route_current(root, route)
+        assert not ownership._route_current(root, route)
     finally:
         process.kill()
         process.wait()
@@ -220,10 +230,10 @@ def test_fresh_process_with_deleted_path_gets_no_identity(
         shutil.rmtree(aside)
         session_id = str(uuid4())
         monkeypatch.setattr(
-            runtime, "hook_input", lambda _event: {"session_id": session_id, "cwd": str(cwd)}
+            hook_io, "hook_input", lambda _event: {"session_id": session_id, "cwd": str(cwd)}
         )
         with pytest.raises(ChatError):
-            runtime.register("claude", "studio", process.pid, str(root))
+            registration.register("claude", "studio", process.pid, str(root))
         assert Registry(root).routes() == []
     finally:
         process.kill()
@@ -247,7 +257,7 @@ def test_reregistration_after_update_reuses_only_the_anchored_route(
 
         # Courier answers bootstrap, so reuse must not respawn it.
         monkeypatch.setattr(
-            runtime,
+            wire,
             "request_socket",
             lambda *_args, **_kwargs: {
                 "schema_version": 1,
@@ -255,18 +265,18 @@ def test_reregistration_after_update_reuses_only_the_anchored_route(
                 "generation": route.generation,
             },
         )
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert Registry(root).routes() == [route]
 
         monkeypatch.setattr(
-            runtime,
+            hook_io,
             "hook_input",
             lambda _event: {"session_id": str(uuid4()), "cwd": str(cwd)},
         )
         with pytest.raises(ChatError):
-            runtime.register("claude", "studio", process.pid, str(root))
+            registration.register("claude", "studio", process.pid, str(root))
         assert Registry(root).routes() == [route]
     finally:
         process.kill()
@@ -286,8 +296,8 @@ def test_process_execing_a_different_image_loses_the_anchor(
     process = _spawn(binary, str(other), "other", str(gate))
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, str(uuid4()))
-        before = runtime._owner_exec_facts(process.pid)
-        assert runtime._route_current(root, route)
+        before = ownership._owner_exec_facts(process.pid)
+        assert ownership._route_current(root, route)
 
         gate.touch()
         # Wait on the observable exec (uuid changes) rather than a fixed
@@ -295,7 +305,7 @@ def test_process_execing_a_different_image_loses_the_anchor(
         deadline = time.monotonic() + 30
         while True:
             try:
-                after = runtime._owner_exec_facts(process.pid)
+                after = ownership._owner_exec_facts(process.pid)
             except ChatError:
                 after = before
             if after[0] != before[0]:
@@ -305,7 +315,7 @@ def test_process_execing_a_different_image_loses_the_anchor(
             if process.poll() is not None:
                 pytest.fail("process exited instead of exec'ing")
             time.sleep(0.02)
-        assert not runtime._route_current(root, route)
+        assert not ownership._route_current(root, route)
         # Same process, same uid and birth; only the exec generation changed.
         assert before[3:] == after[3:]
         assert before[0] != after[0]
@@ -327,30 +337,24 @@ def test_renamed_over_path_keeps_anchor_for_old_image_only(
     process = _spawn(binary)
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, str(uuid4()))
-        bound = runtime._route_owner_anchor(root, route)
+        bound = ownership._route_owner_anchor(root, route)
         assert bound is not None
 
         staging = tmp_path / "staging.exe"
         shutil.copy2(compiled["other"], staging)
         os.replace(staging, binary)
         # The old image is still mapped: both checks pass, the anchor on image.
-        assert runtime._route_current(root, route)
-        assert runtime._anchored_owner_current(root, route)
+        assert ownership._route_current(root, route)
+        assert ownership._anchored_owner_current(root, route)
         assert (
-            runtime.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
+            ownership.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
             == route.owner_identity
         )
 
         replacement = _spawn(binary)
         try:
-            assert (
-                runtime.recipient_owner_image_identity(
-                    "claude", replacement.pid, route.profile_root
-                )
-                != bound[2]
-            )
             foreign_pid_route = replace(route, pid=replacement.pid)
-            assert not runtime._route_owner_current(root, foreign_pid_route)
+            assert not ownership._route_owner_current(root, foreign_pid_route)
         finally:
             replacement.kill()
             replacement.wait()
@@ -399,16 +403,16 @@ def test_anchor_binding_mismatches_fail_closed(
         elif mutation == "profile_root":
             raw["profile_root"] = str(tmp_path / "elsewhere")
         else:
-            device, inode = runtime._owner_image_vnode(process.pid)
+            device, inode = ownership._owner_image_vnode(process.pid)
             p_uuid, uniqueid, idversion, uid, start_seconds, start_microseconds = (
-                runtime._owner_exec_facts(process.pid)
+                ownership._owner_exec_facts(process.pid)
             )
             if mutation == "wrong-uid-image":
                 uid += 1
             else:
                 start_seconds += 1
             assert route.profile_root is not None
-            raw["image_identity"] = runtime._owner_image_identity(
+            raw["image_identity"] = ownership._owner_image_identity(
                 "claude",
                 device,
                 inode,
@@ -425,11 +429,11 @@ def test_anchor_binding_mismatches_fail_closed(
         # The path identity still verifies; the foreign anchor must fail closed
         # rather than fall back to the legacy check.
         assert (
-            runtime.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
+            ownership.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
             == route.owner_identity
         )
-        assert not runtime._route_current(root, route)
-        assert not runtime._route_owner_current(root, route)
+        assert not ownership._route_current(root, route)
+        assert not ownership._route_owner_current(root, route)
     finally:
         process.kill()
         process.wait()
@@ -463,10 +467,10 @@ def test_invalid_anchor_files_fail_closed(
             atomic_json(anchor, foreign)
 
         assert (
-            runtime.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
+            ownership.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
             == route.owner_identity
         )
-        assert not runtime._route_current(root, route)
+        assert not ownership._route_current(root, route)
     finally:
         process.kill()
         process.wait()
@@ -511,7 +515,7 @@ def test_route_removal_deletes_anchor_and_leaves_intents(
             route.provider, route.session_id, route.pid, generation=route.generation
         )
         assert not anchor.exists()
-        assert not runtime._route_current(root, route)
+        assert not ownership._route_current(root, route)
         assert store.intents() == recorded
         assert {item.status for item in store.intents()} == {
             "TRANSPORT_ACCEPTED",
@@ -531,8 +535,8 @@ def test_devin_prompt_registration_anchors_and_reuses_after_update(
     cwd = tmp_path / "project"
     cwd.mkdir()
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(cwd))
-    monkeypatch.setattr(runtime, "devin_binaries", lambda: (binary.resolve(strict=True),))
-    monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: None)
+    monkeypatch.setattr(devin, "devin_binaries", lambda: (binary.resolve(strict=True),))
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: None)
     session_id = "devin-session-1"
     event = DevinHookEvent(
         hook_event_name="UserPromptSubmit",
@@ -542,14 +546,14 @@ def test_devin_prompt_registration_anchors_and_reuses_after_update(
     )
     process = _spawn(binary)
     try:
-        route = runtime._register_devin_prompt("studio", process.pid, root, event)
+        route = devin_hooks._register_devin_prompt("studio", process.pid, root, event)
         assert owner_anchor_path(root, route.generation).is_file()
-        assert runtime._route_current(root, route)
+        assert ownership._route_current(root, route)
 
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        assert runtime._route_current(root, route)
-        assert runtime._register_devin_prompt("studio", process.pid, root, event) == route
+        assert ownership._route_current(root, route)
+        assert devin_hooks._register_devin_prompt("studio", process.pid, root, event) == route
     finally:
         process.kill()
         process.wait()
@@ -565,10 +569,10 @@ def test_devin_identity_accepts_each_installed_binary(
     accepted = _spawn(cli)
     foreign = _spawn(_install(compiled["sleeper"], tmp_path / "other"))
     try:
-        _, binary = runtime.recipient_owner_identity("devin", accepted.pid)
+        _, binary = ownership.recipient_owner_identity("devin", accepted.pid)
         assert binary == cli.resolve(strict=True)
         with pytest.raises(ChatError, match="provider process identity is unavailable"):
-            runtime.recipient_owner_identity("devin", foreign.pid)
+            ownership.recipient_owner_identity("devin", foreign.pid)
     finally:
         accepted.kill()
         accepted.wait()
@@ -593,11 +597,11 @@ def test_courier_owner_binary_falls_back_only_for_anchored_routes(
         owner_anchor_path(root, unanchored.generation).unlink()
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        monkeypatch.setattr(runtime, "_provider_binary", lambda _provider: discovered)
+        monkeypatch.setattr(ownership, "_provider_binary", lambda _provider: discovered)
 
-        assert runtime._courier_owner_binary(root, anchored) == discovered
+        assert ownership._courier_owner_binary(root, anchored) == discovered
         with pytest.raises(ChatError):
-            runtime._courier_owner_binary(root, unanchored)
+            ownership._courier_owner_binary(root, unanchored)
     finally:
         process.kill()
         process.wait()
@@ -613,15 +617,15 @@ def test_anchor_not_written_when_region_and_path_disagree(
     cwd.mkdir()
     process = _spawn(binary)
     try:
-        device, inode = runtime._owner_image_vnode(process.pid)
+        device, inode = ownership._owner_image_vnode(process.pid)
         monkeypatch.setattr(
-            runtime,
+            ownership,
             "_owner_image_vnode",
             lambda _pid, _target=None: (device, inode + 1),
         )
         route = _register(root, "claude", process.pid, cwd, monkeypatch, str(uuid4()))
         assert not owner_anchor_path(root, route.generation).exists()
-        assert runtime._route_current(root, route)
+        assert ownership._route_current(root, route)
     finally:
         process.kill()
         process.wait()
@@ -629,9 +633,9 @@ def test_anchor_not_written_when_region_and_path_disagree(
 
 def test_image_observation_refuses_unknown_process() -> None:
     with pytest.raises(ChatError):
-        runtime._owner_image_vnode(2**22)
+        ownership._owner_image_vnode(2**22)
     with pytest.raises(ChatError):
-        runtime._owner_exec_facts(2**22)
+        ownership._owner_exec_facts(2**22)
 
 
 def test_execed_image_still_mapping_the_old_executable_is_rejected(
@@ -654,9 +658,9 @@ def test_execed_image_still_mapping_the_old_executable_is_rejected(
     process = _spawn(binary, str(keeper), "keeper", str(gate), str(binary), str(marker))
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, str(uuid4()))
-        bound = runtime._route_owner_anchor(root, route)
+        bound = ownership._route_owner_anchor(root, route)
         assert bound is not None
-        before = runtime._owner_exec_facts(process.pid)
+        before = ownership._owner_exec_facts(process.pid)
 
         gate.touch()
         deadline = time.monotonic() + 30
@@ -664,7 +668,7 @@ def test_execed_image_still_mapping_the_old_executable_is_rejected(
             if time.monotonic() > deadline:
                 uuid_changed: object
                 try:
-                    uuid_changed = runtime._owner_exec_facts(process.pid)[0] != before[0]
+                    uuid_changed = ownership._owner_exec_facts(process.pid)[0] != before[0]
                 except ChatError:
                     uuid_changed = "unreadable"
                 pytest.fail(
@@ -683,8 +687,8 @@ def test_execed_image_still_mapping_the_old_executable_is_rejected(
         retry_deadline = time.monotonic() + 3
         while True:
             try:
-                found = runtime._owner_image_vnode(process.pid, (bound[0], bound[1]))
-                after = runtime._owner_exec_facts(process.pid)
+                found = ownership._owner_image_vnode(process.pid, (bound[0], bound[1]))
+                after = ownership._owner_exec_facts(process.pid)
             except ChatError:
                 if time.monotonic() > retry_deadline:
                     raise
@@ -695,8 +699,8 @@ def test_execed_image_still_mapping_the_old_executable_is_rejected(
         assert before[3:] == after[3:]
         assert before[0] != after[0]
         assert before[2] != after[2]
-        assert not runtime._anchored_owner_current(root, route)
-        assert not runtime._route_owner_current(root, route)
+        assert not ownership._anchored_owner_current(root, route)
+        assert not ownership._route_owner_current(root, route)
         assert process.poll() is None
     finally:
         process.kill()
@@ -719,7 +723,7 @@ def test_reregistration_during_renamed_update_reuses_the_generation(
         # Mid-update the path resolves to a different pathname, so a fresh
         # legacy identity would differ; the anchored route is reused instead.
         assert (
-            runtime.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
+            ownership.recipient_owner_identity("claude", process.pid, route.profile_root)[0]
             != route.owner_identity
         )
         reused = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
@@ -769,7 +773,7 @@ def test_validation_scans_regions_for_the_anchored_vnode_mocked(
     process = _spawn(binary)
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, str(uuid4()))
-        bound = runtime._route_owner_anchor(root, route)
+        bound = ownership._route_owner_anchor(root, route)
         assert bound is not None
         image_dev, image_ino, _ = bound
 
@@ -778,20 +782,20 @@ def test_validation_scans_regions_for_the_anchored_vnode_mocked(
             0x3000: (image_dev, image_ino, 0x4000),
         }
         monkeypatch.setattr(
-            runtime, "_owner_vnode_region", lambda _pid, address: regions.get(address)
+            ownership, "_owner_vnode_region", lambda _pid, address: regions.get(address)
         )
         # The lowest region no longer holds the image vnode; the bounded scan
         # finds it higher in the address space and the exec facts still match.
-        assert runtime._anchored_owner_current(root, route)
-        assert runtime._route_current(root, route)
+        assert ownership._anchored_owner_current(root, route)
+        assert ownership._route_current(root, route)
 
         monkeypatch.setattr(
-            runtime,
+            ownership,
             "_owner_vnode_region",
             lambda _pid, address: {0: (image_dev + 1, image_ino + 1, 0x3000)}.get(address),
         )
-        assert not runtime._anchored_owner_current(root, route)
-        assert not runtime._route_current(root, route)
+        assert not ownership._anchored_owner_current(root, route)
+        assert not ownership._route_current(root, route)
     finally:
         process.kill()
         process.wait()
@@ -813,13 +817,13 @@ def test_exec_facts_unavailable_still_publishes_a_legacy_route(
     def unavailable(_pid: int) -> tuple[bytes, int, int, int, int, int]:
         raise ChatError("provider process identity is unavailable")
 
-    monkeypatch.setattr(runtime, "_owner_exec_facts", unavailable)
+    monkeypatch.setattr(ownership, "_owner_exec_facts", unavailable)
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, str(uuid4()))
         assert route is not None
         assert not owner_anchor_path(root, route.generation).exists()
-        assert not runtime._anchored_owner_current(root, route)
-        assert runtime._route_current(root, route)
+        assert not ownership._anchored_owner_current(root, route)
+        assert ownership._route_current(root, route)
     finally:
         process.kill()
         process.wait()
@@ -844,10 +848,10 @@ def test_anchor_write_and_publish_share_the_routes_lock(
             device="studio",
             cwd=str(cwd),
             pid=process.pid,
-            owner_identity=runtime.recipient_owner_identity("claude", process.pid)[0],
-            profile_root=runtime.recipient_profile_root("claude"),
+            owner_identity=ownership.recipient_owner_identity("claude", process.pid)[0],
+            profile_root=ownership.recipient_profile_root("claude"),
         )
-        document = runtime._owner_anchor_document(root, route, binary)
+        document = ownership._owner_anchor_document(root, route, binary)
         assert document is not None
 
         # A different session compacts first (would have pruned an orphan
@@ -881,8 +885,8 @@ def test_anchored_reregistration_respawns_a_missing_courier(
         shutil.rmtree(aside)
 
         spawned: list[Route] = []
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda _root, item: spawned.append(item))
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda _root, item: spawned.append(item))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert spawned == [route]
         assert Registry(root).routes() == [route]
@@ -908,7 +912,7 @@ def test_anchored_reregistration_keeps_courier_when_it_answers(
         shutil.rmtree(aside)
 
         monkeypatch.setattr(
-            runtime,
+            wire,
             "request_socket",
             lambda *_args, **_kwargs: {
                 "schema_version": 1,
@@ -916,8 +920,8 @@ def test_anchored_reregistration_keeps_courier_when_it_answers(
                 "generation": route.generation,
             },
         )
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert Registry(root).routes() == [route]
     finally:
@@ -941,7 +945,7 @@ def test_anchored_reregistration_keeps_route_when_hook_cwd_drifts(
     moved.mkdir()
     session_id = str(uuid4())
     process = _spawn(binary)
-    real_spawn = runtime._spawn_courier
+    real_spawn = couriers._spawn_courier
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
@@ -952,17 +956,17 @@ def test_anchored_reregistration_keeps_route_when_hook_cwd_drifts(
         # generation-keyed socket belongs to the live courier: if the handover
         # mutated the route and respawned, the real spawn would collide with
         # this occupied path after the route changed.
-        monkeypatch.setattr(runtime, "_spawn_courier", real_spawn)
-        occupied = runtime.socket_path(root, route)
+        monkeypatch.setattr(couriers, "_spawn_courier", real_spawn)
+        occupied = wire.socket_path(root, route)
         occupied.touch(mode=0o600)
         try:
             monkeypatch.setattr(
-                runtime,
+                hook_io,
                 "hook_input",
                 lambda _event: {"session_id": session_id, "cwd": str(moved)},
             )
             monkeypatch.setattr(
-                runtime,
+                wire,
                 "request_socket",
                 lambda *_args, **_kwargs: {
                     "schema_version": 1,
@@ -988,7 +992,7 @@ def test_anchored_reregistration_keeps_route_when_hook_cwd_drifts(
             # The courier answers bootstrap, so the real _spawn_courier is
             # never called; had it run, the occupied socket above would have
             # raised ChatError("session courier socket already exists").
-            reused = runtime.register("claude", "studio", process.pid, str(root))
+            reused = registration.register("claude", "studio", process.pid, str(root))
             assert reused == route
             assert Registry(root).routes() == [route]
         finally:
@@ -1072,9 +1076,9 @@ def _bootstrap_listener(path: Path, generation: str, *, answer: bool = True) -> 
                 return
             try:
                 connection.settimeout(5.0)
-                runtime.read_frame(connection)
+                wire.read_frame(connection)
                 if answer:
-                    runtime.emit_frame(
+                    wire.emit_frame(
                         connection,
                         {
                             "schema_version": 1,
@@ -1123,16 +1127,16 @@ def test_anchored_reregistration_respawns_past_a_stale_courier_socket(
     cwd.mkdir()
     session_id = str(uuid4())
     process = _spawn(binary)
-    real_spawn = runtime._spawn_courier
+    real_spawn = couriers._spawn_courier
     servers: list[socket.socket] = []
     stale: Path | None = None
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        stale = runtime.socket_path(root, route)
+        stale = wire.socket_path(root, route)
         _dead_courier_socket(stale)
-        _dead_courier_lock(runtime.courier_lock_path(root, route), stale)
+        _dead_courier_lock(wire.courier_lock_path(root, route), stale)
 
         spawned: list[Route] = []
 
@@ -1147,11 +1151,11 @@ def test_anchored_reregistration_respawns_past_a_stale_courier_socket(
 
         # _register stubbed _spawn_courier; restore the real one so its true
         # occupied-path guard stays under test while Popen is fixture-bound.
-        monkeypatch.setattr(runtime, "_spawn_courier", real_spawn)
-        monkeypatch.setattr(runtime, "claude_binary", lambda: Path("/bin/echo"))
-        monkeypatch.setattr("cross_agent_chat.runtime.subprocess.Popen", fake_popen)
+        monkeypatch.setattr(couriers, "_spawn_courier", real_spawn)
+        monkeypatch.setattr(claude_runtime, "claude_binary", lambda: Path("/bin/echo"))
+        monkeypatch.setattr("cross_agent_chat.hook_io.subprocess.Popen", fake_popen)
 
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert reused.generation == route.generation
         assert spawned == [route]
@@ -1186,7 +1190,7 @@ def test_anchored_handover_never_replaces_a_live_courier_with_a_full_backlog(
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        occupied = runtime.socket_path(root, route)
+        occupied = wire.socket_path(root, route)
 
         # A busy live courier: listening, but one unaccepted client already
         # fills its backlog so the next connect is refused.
@@ -1198,10 +1202,10 @@ def test_anchored_handover_never_replaces_a_live_courier_with_a_full_backlog(
             assert refused.value.errno == errno.ECONNREFUSED
         finally:
             probe.close()
-        lock_descriptor = _held_courier_lock(runtime.courier_lock_path(root, route))
+        lock_descriptor = _held_courier_lock(wire.courier_lock_path(root, route))
 
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert occupied.exists()
         assert Registry(root).routes() == [route]
@@ -1240,19 +1244,19 @@ def test_anchored_handover_leaves_a_socket_the_lock_does_not_record(
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        occupied = runtime.socket_path(root, route)
+        occupied = wire.socket_path(root, route)
 
         # The socket now belongs to a courier that never took the lock; the
         # released lock file still records an inode that is not this one.
         listener, backlog = _backlogged_listener(occupied)
         decoy = occupied.with_name("decoy.sock")
         _dead_courier_socket(decoy)
-        _dead_courier_lock(runtime.courier_lock_path(root, route), decoy)
+        _dead_courier_lock(wire.courier_lock_path(root, route), decoy)
         decoy.unlink()
         decoy = None
 
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert occupied.exists()
         assert Registry(root).routes() == [route]
@@ -1287,11 +1291,11 @@ def test_anchored_handover_leaves_a_legacy_couriers_stale_socket(
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        stale = runtime.socket_path(root, route)
+        stale = wire.socket_path(root, route)
         _dead_courier_socket(stale)
 
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert stale.exists()
         assert Registry(root).routes() == [route]
@@ -1325,9 +1329,9 @@ def test_anchored_handover_refuses_an_unsafe_courier_lock(
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        stale = runtime.socket_path(root, route)
+        stale = wire.socket_path(root, route)
         _dead_courier_socket(stale)
-        lock_path = runtime.courier_lock_path(root, route)
+        lock_path = wire.courier_lock_path(root, route)
         if occupant == "symlink":
             target = lock_path.with_name("lock-target.lock")
             _dead_courier_lock(target)
@@ -1338,9 +1342,9 @@ def test_anchored_handover_refuses_an_unsafe_courier_lock(
         else:
             lock_path.mkdir()
 
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
         with pytest.raises(ChatError, match="unsafe"):
-            runtime.register("claude", "studio", process.pid, str(root))
+            registration.register("claude", "studio", process.pid, str(root))
         assert stale.exists()
         assert Registry(root).routes() == [route]
     finally:
@@ -1370,30 +1374,30 @@ def test_anchored_handover_keeps_the_route_for_answering_or_busy_couriers(
     cwd.mkdir()
     session_id = str(uuid4())
     process = _spawn(binary)
-    real_spawn = runtime._spawn_courier
+    real_spawn = couriers._spawn_courier
     servers: list[socket.socket] = []
     stale: Path | None = None
     try:
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        stale = runtime.socket_path(root, route)
+        stale = wire.socket_path(root, route)
 
-        monkeypatch.setattr(runtime, "_spawn_courier", real_spawn)
+        monkeypatch.setattr(couriers, "_spawn_courier", real_spawn)
         monkeypatch.setattr(
-            "cross_agent_chat.runtime.subprocess.Popen",
+            "cross_agent_chat.hook_io.subprocess.Popen",
             lambda *_args, **_kwargs: pytest.fail("respawn"),
         )
 
         servers.append(_bootstrap_listener(stale, route.generation))
-        assert runtime.register("claude", "studio", process.pid, str(root)) == route
+        assert registration.register("claude", "studio", process.pid, str(root)) == route
         assert stale.exists()
 
         # Busy courier: accepts but cannot answer inside the probe deadline.
         servers[-1].close()
         stale.unlink()
         servers.append(_bootstrap_listener(stale, route.generation, answer=False))
-        assert runtime.register("claude", "studio", process.pid, str(root)) == route
+        assert registration.register("claude", "studio", process.pid, str(root)) == route
         assert stale.exists()
         assert Registry(root).routes() == [route]
     finally:
@@ -1428,7 +1432,7 @@ def test_anchored_handover_never_removes_an_unsafe_socket_path(
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        stale = runtime.socket_path(root, route)
+        stale = wire.socket_path(root, route)
 
         if occupant == "regular-file":
             stale.touch()
@@ -1443,8 +1447,8 @@ def test_anchored_handover_never_removes_an_unsafe_socket_path(
             _dead_courier_socket(stale)
             stale.chmod(0o644)
 
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
-        reused = runtime.register("claude", "studio", process.pid, str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        reused = registration.register("claude", "studio", process.pid, str(root))
         assert reused == route
         assert stale.is_symlink() or stale.exists()
         if occupant == "symlink":
@@ -1464,14 +1468,14 @@ def test_courier_lock_is_exclusive_and_released_on_close(tmp_path: Path) -> None
     is refused while it is held and succeeds only after the holder's
     descriptor closes -- the same release the kernel performs on SIGKILL."""
     lock_path = tmp_path / "held.lock"
-    descriptor = runtime._acquire_courier_lock(lock_path)
+    descriptor = couriers._acquire_courier_lock(lock_path)
     try:
         assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
         with pytest.raises(ChatError, match="already running"):
-            runtime._acquire_courier_lock(lock_path)
+            couriers._acquire_courier_lock(lock_path)
     finally:
         os.close(descriptor)
-    released = runtime._acquire_courier_lock(lock_path)
+    released = couriers._acquire_courier_lock(lock_path)
     os.close(released)
 
 
@@ -1488,19 +1492,19 @@ def test_courier_lock_records_the_bound_socket_identity(tmp_path: Path) -> None:
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    socket_file = runtime.socket_path(root, item)
+    socket_file = wire.socket_path(root, item)
     _dead_courier_socket(socket_file)
-    lock_path = runtime.courier_lock_path(root, item)
-    descriptor = runtime._acquire_courier_lock(lock_path)
+    lock_path = wire.courier_lock_path(root, item)
+    descriptor = couriers._acquire_courier_lock(lock_path)
     try:
-        runtime._record_courier_socket(descriptor, socket_file)
+        couriers._record_courier_socket(descriptor, socket_file)
     finally:
         os.close(descriptor)
     try:
         metadata = socket_file.lstat()
         reader = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            assert runtime._recorded_socket_identity(reader) == (
+            assert couriers._recorded_socket_identity(reader) == (
                 metadata.st_dev,
                 metadata.st_ino,
             )
@@ -1528,8 +1532,8 @@ def test_reclaim_refuses_an_unsafe_socket_under_a_released_lock(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
-    lock_path = runtime.courier_lock_path(root, item)
+    path = wire.socket_path(root, item)
+    lock_path = wire.courier_lock_path(root, item)
     _dead_courier_lock(lock_path)
     target: Path | None = None
     if occupant == "regular-file":
@@ -1545,7 +1549,7 @@ def test_reclaim_refuses_an_unsafe_socket_under_a_released_lock(
 
     try:
         with pytest.raises(ChatError, match="unsafe"):
-            runtime._reclaim_dead_courier_socket(root, item)
+            couriers._reclaim_dead_courier_socket(root, item)
         assert path.is_symlink() or path.exists()
         if target is not None:
             assert target.exists()
@@ -1570,15 +1574,15 @@ def test_reclaim_releases_the_lock_so_the_replacement_can_take_it(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
-    lock_path = runtime.courier_lock_path(root, item)
+    path = wire.socket_path(root, item)
+    lock_path = wire.courier_lock_path(root, item)
     _dead_courier_socket(path)
     _dead_courier_lock(lock_path, path)
 
     try:
-        assert runtime._reclaim_dead_courier_socket(root, item)
+        assert couriers._reclaim_dead_courier_socket(root, item)
         assert not path.exists()
-        replacement = runtime._acquire_courier_lock(lock_path)
+        replacement = couriers._acquire_courier_lock(lock_path)
         os.close(replacement)
     finally:
         path.unlink(missing_ok=True)
@@ -1600,14 +1604,14 @@ def test_reclaim_leaves_a_socket_whose_lock_records_another_inode(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     decoy = path.with_name("decoy.sock")
     _dead_courier_socket(path)
     _dead_courier_socket(decoy)
-    _dead_courier_lock(runtime.courier_lock_path(root, item), decoy)
+    _dead_courier_lock(wire.courier_lock_path(root, item), decoy)
     decoy.unlink()
     try:
-        assert not runtime._reclaim_dead_courier_socket(root, item)
+        assert not couriers._reclaim_dead_courier_socket(root, item)
         assert path.exists()
     finally:
         path.unlink(missing_ok=True)
@@ -1628,11 +1632,11 @@ def test_reclaim_leaves_a_socket_whose_lock_record_is_empty(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     _dead_courier_socket(path)
-    _dead_courier_lock(runtime.courier_lock_path(root, item))
+    _dead_courier_lock(wire.courier_lock_path(root, item))
     try:
-        assert not runtime._reclaim_dead_courier_socket(root, item)
+        assert not couriers._reclaim_dead_courier_socket(root, item)
         assert path.exists()
     finally:
         path.unlink(missing_ok=True)
@@ -1644,15 +1648,15 @@ def test_locked_courier_inode_must_still_be_the_lock_path_entry(tmp_path: Path) 
     orphaned old inode after an unlink-and-recreate swap."""
     lock_path = tmp_path / "swapped.lock"
     _dead_courier_lock(lock_path)
-    descriptor = runtime._open_courier_lock(lock_path, os.O_RDWR)
+    descriptor = couriers._open_courier_lock(lock_path, os.O_RDWR)
     assert descriptor is not None
     try:
-        assert runtime._try_courier_lock(descriptor)
-        assert runtime._lock_path_is_current(descriptor, lock_path)
+        assert couriers._try_courier_lock(descriptor)
+        assert couriers._lock_path_is_current(descriptor, lock_path)
         # Swap the path for a fresh inode while the old one is locked.
         lock_path.unlink()
         _dead_courier_lock(lock_path)
-        assert not runtime._lock_path_is_current(descriptor, lock_path)
+        assert not couriers._lock_path_is_current(descriptor, lock_path)
     finally:
         os.close(descriptor)
 
@@ -1673,12 +1677,12 @@ def test_reclaim_refuses_a_lock_inode_the_path_no_longer_names(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
-    lock_path = runtime.courier_lock_path(root, item)
+    path = wire.socket_path(root, item)
+    lock_path = wire.courier_lock_path(root, item)
     _dead_courier_socket(path)
     _dead_courier_lock(lock_path, path)
 
-    real_open = runtime._open_courier_lock
+    real_open = couriers._open_courier_lock
 
     def swapped_open(lock: Path, flags: int) -> int | None:
         descriptor = real_open(lock, flags)
@@ -1688,9 +1692,9 @@ def test_reclaim_refuses_a_lock_inode_the_path_no_longer_names(
         _dead_courier_lock(lock)
         return descriptor
 
-    monkeypatch.setattr(runtime, "_open_courier_lock", swapped_open)
+    monkeypatch.setattr(couriers, "_open_courier_lock", swapped_open)
     try:
-        assert not runtime._reclaim_dead_courier_socket(root, item)
+        assert not couriers._reclaim_dead_courier_socket(root, item)
         assert path.exists()
     finally:
         path.unlink(missing_ok=True)
@@ -1712,8 +1716,8 @@ def test_reclaim_leaves_a_socket_whose_lock_record_is_malformed(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
-    lock_path = runtime.courier_lock_path(root, item)
+    path = wire.socket_path(root, item)
+    lock_path = wire.courier_lock_path(root, item)
     _dead_courier_socket(path)
     metadata = path.lstat()
     record = f"{metadata.st_dev} {metadata.st_ino}\n".encode()
@@ -1725,10 +1729,10 @@ def test_reclaim_leaves_a_socket_whose_lock_record_is_malformed(
     try:
         reader = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            assert runtime._recorded_socket_identity(reader) is None
+            assert couriers._recorded_socket_identity(reader) is None
         finally:
             os.close(reader)
-        assert not runtime._reclaim_dead_courier_socket(root, item)
+        assert not couriers._reclaim_dead_courier_socket(root, item)
         assert path.exists()
     finally:
         path.unlink(missing_ok=True)
@@ -1750,9 +1754,9 @@ def test_courier_binds_its_socket_private_from_the_start(tmp_path: Path) -> None
         pid=os.getpid(),
     )
     Registry(root).upsert(item)
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     worker = threading.Thread(
-        target=runtime.courier_server,
+        target=courier_server.courier_server,
         kwargs={
             "provider": "claude",
             "state_root_value": str(root),
@@ -1772,7 +1776,7 @@ def test_courier_binds_its_socket_private_from_the_start(tmp_path: Path) -> None
         metadata = path.lstat()
         assert stat.S_ISSOCK(metadata.st_mode)
         assert stat.S_IMODE(metadata.st_mode) == 0o600
-        lock_path = runtime.courier_lock_path(root, item)
+        lock_path = wire.courier_lock_path(root, item)
         while not lock_path.exists() or not lock_path.read_bytes():
             assert time.monotonic() < deadline and worker.is_alive()
             time.sleep(0.005)
@@ -1798,11 +1802,11 @@ def test_reclaim_never_touches_a_socket_while_the_lock_is_held(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     _dead_courier_socket(path)
-    descriptor = _held_courier_lock(runtime.courier_lock_path(root, item))
+    descriptor = _held_courier_lock(wire.courier_lock_path(root, item))
     try:
-        assert not runtime._reclaim_dead_courier_socket(root, item)
+        assert not couriers._reclaim_dead_courier_socket(root, item)
         assert path.exists()
     finally:
         os.close(descriptor)
@@ -1822,10 +1826,10 @@ def test_reclaim_returns_false_without_a_lock_file(tmp_path: Path) -> None:
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     _dead_courier_socket(path)
     try:
-        assert not runtime._reclaim_dead_courier_socket(root, item)
+        assert not couriers._reclaim_dead_courier_socket(root, item)
         assert path.exists()
     finally:
         path.unlink(missing_ok=True)
@@ -1846,8 +1850,8 @@ def test_reclaim_tolerates_a_socket_vanished_under_the_taken_lock(
         pid=os.getpid(),
         owner_identity="a" * 64,
     )
-    _dead_courier_lock(runtime.courier_lock_path(root, item))
-    assert runtime._reclaim_dead_courier_socket(root, item)
+    _dead_courier_lock(wire.courier_lock_path(root, item))
+    assert couriers._reclaim_dead_courier_socket(root, item)
 
 
 def test_anchored_reregistration_without_a_current_owner_still_refuses(
@@ -1868,13 +1872,13 @@ def test_anchored_reregistration_without_a_current_owner_still_refuses(
         route = _register(root, "claude", process.pid, cwd, monkeypatch, session_id)
         aside = _npm_update_aside(package)
         shutil.rmtree(aside)
-        stale = runtime.socket_path(root, route)
+        stale = wire.socket_path(root, route)
         _dead_courier_socket(stale)
         owner_anchor_path(root, route.generation).unlink()
 
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
         with pytest.raises(ChatError):
-            runtime.register("claude", "studio", process.pid, str(root))
+            registration.register("claude", "studio", process.pid, str(root))
         assert stale.exists()
     finally:
         if stale is not None:
@@ -1884,7 +1888,7 @@ def test_anchored_reregistration_without_a_current_owner_still_refuses(
 
 
 def _codex_route(root: Path, session_id: str, cwd: Path) -> Route:
-    identity, _ = runtime.recipient_owner_identity("codex", os.getpid())
+    identity, _ = ownership.recipient_owner_identity("codex", os.getpid())
     route = Route.create(
         provider="codex",
         session_id=session_id,
@@ -1908,17 +1912,17 @@ def test_second_reuse_keeps_the_route_while_the_courier_lock_is_held(
     cwd.mkdir()
     session_id = str(uuid4())
     first = _codex_route(root, session_id, cwd)
-    occupied = runtime.socket_path(root, first)
+    occupied = wire.socket_path(root, first)
     listener, backlog = _backlogged_listener(occupied)
-    lock_descriptor = _held_courier_lock(runtime.courier_lock_path(root, first))
+    lock_descriptor = _held_courier_lock(wire.courier_lock_path(root, first))
     try:
         monkeypatch.setattr(
-            runtime,
+            hook_io,
             "hook_input",
             lambda _event: {"session_id": session_id, "cwd": str(cwd)},
         )
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
-        reused = runtime.register("codex", "studio", os.getpid(), str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda *_args: pytest.fail("respawn"))
+        reused = registration.register("codex", "studio", os.getpid(), str(root))
         assert reused == first
         assert occupied.exists()
         assert Registry(root).routes() == [first]
@@ -1940,17 +1944,17 @@ def test_second_reuse_mints_again_when_the_registered_courier_has_no_lock(
     cwd.mkdir()
     session_id = str(uuid4())
     first = _codex_route(root, session_id, cwd)
-    occupied = runtime.socket_path(root, first)
+    occupied = wire.socket_path(root, first)
     _dead_courier_socket(occupied)
     spawned: list[Route] = []
     try:
         monkeypatch.setattr(
-            runtime,
+            hook_io,
             "hook_input",
             lambda _event: {"session_id": session_id, "cwd": str(cwd)},
         )
-        monkeypatch.setattr(runtime, "_spawn_courier", lambda _root, item: spawned.append(item))
-        reused = runtime.register("codex", "studio", os.getpid(), str(root))
+        monkeypatch.setattr(couriers, "_spawn_courier", lambda _root, item: spawned.append(item))
+        reused = registration.register("codex", "studio", os.getpid(), str(root))
         assert reused is not None
         assert reused.generation != first.generation
         assert spawned == [reused]

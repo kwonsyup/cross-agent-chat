@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import runtime
+from cross_agent_chat import codex_desktop, ownership
 from cross_agent_chat.core import ChatError, Route
 
 OWNER = "a" * 64
@@ -65,8 +65,8 @@ def patch_process_chain(
             command, 0, f"{parents.get(int(command[-1]), int(command[-1]))}\n", ""
         )
 
-    monkeypatch.setattr(runtime, "recipient_owner_identity", identity)
-    monkeypatch.setattr("cross_agent_chat.runtime.subprocess.run", ps)
+    monkeypatch.setattr(ownership, "recipient_owner_identity", identity)
+    monkeypatch.setattr("cross_agent_chat.hook_io.subprocess.run", ps)
 
 
 def codex_route(tmp_path: Path, pid: int) -> Route:
@@ -110,14 +110,14 @@ def test_system_applications_layout_is_recognized(
 ) -> None:
     applications = tmp_path / "Applications"
     bundle = fake_desktop_bundle(applications)
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
 
     resolved = bundle.resolve(strict=True)
-    assert runtime.native_desktop_bundle(300) == resolved
-    assert runtime.native_desktop_process(300)
-    assert runtime._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
+    assert codex_desktop.native_desktop_bundle(300) == resolved
+    assert codex_desktop.native_desktop_process(300)
+    assert codex_desktop._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
 
 
 def test_home_applications_layout_is_recognized(
@@ -127,8 +127,8 @@ def test_home_applications_layout_is_recognized(
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
 
-    assert runtime.native_desktop_bundle(300) == bundle.resolve(strict=True)
-    assert runtime._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
+    assert codex_desktop.native_desktop_bundle(300) == bundle.resolve(strict=True)
+    assert codex_desktop._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
 
 
 def test_applications_subfolder_layout_is_recognized(
@@ -136,11 +136,11 @@ def test_applications_subfolder_layout_is_recognized(
 ) -> None:
     applications = tmp_path / "Applications"
     bundle = fake_desktop_bundle(applications / "Utilities")
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
 
-    assert runtime.native_desktop_bundle(300) == bundle.resolve(strict=True)
+    assert codex_desktop.native_desktop_bundle(300) == bundle.resolve(strict=True)
 
 
 @pytest.mark.parametrize("parent", ["home/Downloads", "home/Applications/Sub", "Applications/X/Y"])
@@ -148,20 +148,20 @@ def test_unsupported_install_locations_are_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(tmp_path / parent)
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
 
-    assert runtime.native_desktop_bundle(300) is None
-    assert not runtime.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert not codex_desktop.native_desktop_process(300)
 
 
 def test_child_and_desktop_ancestor_must_share_one_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     child_bundle = fake_desktop_bundle(applications)
     ancestor_bundle = fake_desktop_bundle(tmp_path / "home" / "Applications")
     patch_process_chain(
@@ -174,22 +174,22 @@ def test_child_and_desktop_ancestor_must_share_one_bundle(
         {300: 200, 200: 100},
     )
 
-    assert runtime.native_desktop_process(300)
-    assert runtime.native_desktop_bundle(300) is None
-    assert not runtime._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
+    assert codex_desktop.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert not codex_desktop._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
 
 
 def test_foreign_bundle_identifier_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications, identifier="com.example.clone")
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
 
-    assert runtime.native_desktop_bundle(300) is None
-    assert not runtime.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert not codex_desktop.native_desktop_process(300)
 
 
 @pytest.mark.parametrize("variant", ["missing", "unparseable"])
@@ -197,7 +197,7 @@ def test_missing_or_unparseable_info_plist_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications)
     info = bundle / "Contents" / "Info.plist"
     if variant == "missing":
@@ -207,15 +207,15 @@ def test_missing_or_unparseable_info_plist_is_rejected(
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
 
-    assert runtime.native_desktop_bundle(300) is None
-    assert not runtime.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert not codex_desktop.native_desktop_process(300)
 
 
 def test_non_bundle_codex_executable_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications)
     patch_process_chain(
         monkeypatch,
@@ -227,15 +227,15 @@ def test_non_bundle_codex_executable_is_rejected(
         {300: 200, 200: 100},
     )
 
-    assert runtime.native_desktop_bundle(300) is None
-    assert runtime.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert codex_desktop.native_desktop_process(300)
 
 
 def test_desktop_binary_itself_is_not_a_codex_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications)
     patch_process_chain(
         monkeypatch,
@@ -243,35 +243,35 @@ def test_desktop_binary_itself_is_not_a_codex_child(
         {200: 100},
     )
 
-    assert runtime.native_desktop_bundle(200) is None
+    assert codex_desktop.native_desktop_bundle(200) is None
 
 
 def test_desktop_ancestor_beyond_eight_hops_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications)
     executables = {pid: Path("/usr/libexec/helper") for pid in range(300, 309)}
     executables[300] = bundle / "Contents" / "Resources" / "codex"
     executables[309] = bundle / "Contents" / "MacOS" / "ChatGPT"
     patch_process_chain(monkeypatch, executables, {pid: pid + 1 for pid in range(300, 309)})
 
-    assert not runtime.native_desktop_process(300)
-    assert runtime.native_desktop_bundle(300) is None
+    assert not codex_desktop.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
 
 
 def test_account_binary_returns_the_bound_bundle_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications / "Utilities")
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
     route = codex_route(tmp_path, 300)
 
-    assert runtime._native_account_binary(tmp_path, route) == (
+    assert codex_desktop._native_account_binary(tmp_path, route) == (
         bundle / "Contents" / "Resources" / "codex"
     ).resolve(strict=True)
 
@@ -280,17 +280,17 @@ def test_account_binary_rejects_route_bound_to_another_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications)
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
     route = codex_route(tmp_path, 300)
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: ("b" * 64, executables[300])
+        ownership, "recipient_owner_identity", lambda *_args: ("b" * 64, executables[300])
     )
 
     with pytest.raises(ChatError, match="account identity is unavailable"):
-        runtime._native_account_binary(tmp_path, route)
+        codex_desktop._native_account_binary(tmp_path, route)
 
 
 def test_nested_codex_cli_layout_is_recognized(
@@ -298,27 +298,27 @@ def test_nested_codex_cli_layout_is_recognized(
 ) -> None:
     applications = tmp_path / "Applications"
     bundle = fake_desktop_bundle(applications, nested=True)
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     executables, parents = nested_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
 
     resolved = bundle.resolve(strict=True)
-    assert runtime.native_desktop_bundle(300) == resolved
-    assert runtime.native_desktop_process(300)
-    assert runtime._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
+    assert codex_desktop.native_desktop_bundle(300) == resolved
+    assert codex_desktop.native_desktop_process(300)
+    assert codex_desktop._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
 
 
 def test_account_binary_returns_the_nested_bundle_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications / "Utilities", nested=True)
     executables, parents = nested_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
     route = codex_route(tmp_path, 300)
 
-    assert runtime._native_account_binary(tmp_path, route) == nested_client(bundle).resolve(
+    assert codex_desktop._native_account_binary(tmp_path, route) == nested_client(bundle).resolve(
         strict=True
     )
 
@@ -327,13 +327,13 @@ def test_account_binary_selects_the_bound_client_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications, nested=True)
     executables, parents = standard_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
     route = codex_route(tmp_path, 300)
 
-    assert runtime._native_account_binary(tmp_path, route) == (
+    assert codex_desktop._native_account_binary(tmp_path, route) == (
         bundle / "Contents" / "Resources" / "codex"
     ).resolve(strict=True)
 
@@ -353,7 +353,7 @@ def test_unrelated_bundled_descendants_are_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: tuple[str, ...]
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications, nested=True)
     patch_process_chain(
         monkeypatch,
@@ -365,15 +365,15 @@ def test_unrelated_bundled_descendants_are_rejected(
         {300: 200, 200: 100},
     )
 
-    assert runtime.native_desktop_bundle(300) is None
-    assert runtime.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert codex_desktop.native_desktop_process(300)
 
 
 def test_nested_client_under_foreign_app_root_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications)
     patch_process_chain(
         monkeypatch,
@@ -395,15 +395,15 @@ def test_nested_client_under_foreign_app_root_is_rejected(
         {300: 200, 200: 100},
     )
 
-    assert runtime.native_desktop_bundle(300) is None
-    assert runtime.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert codex_desktop.native_desktop_process(300)
 
 
 def test_nested_child_and_desktop_ancestor_must_share_one_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     child_bundle = fake_desktop_bundle(applications, nested=True)
     ancestor_bundle = fake_desktop_bundle(tmp_path / "home" / "Applications")
     patch_process_chain(
@@ -416,23 +416,23 @@ def test_nested_child_and_desktop_ancestor_must_share_one_bundle(
         {300: 200, 200: 100},
     )
 
-    assert runtime.native_desktop_process(300)
-    assert runtime.native_desktop_bundle(300) is None
-    assert not runtime._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
+    assert codex_desktop.native_desktop_process(300)
+    assert codex_desktop.native_desktop_bundle(300) is None
+    assert not codex_desktop._native_desktop_route(tmp_path, codex_route(tmp_path, 300))
 
 
 def test_nested_account_binary_rejects_route_bound_to_another_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     applications = tmp_path / "Applications"
-    monkeypatch.setattr(runtime, "NATIVE_DESKTOP_APPLICATIONS", applications)
+    monkeypatch.setattr(codex_desktop, "NATIVE_DESKTOP_APPLICATIONS", applications)
     bundle = fake_desktop_bundle(applications, nested=True)
     executables, parents = nested_chain(bundle)
     patch_process_chain(monkeypatch, executables, parents)
     route = codex_route(tmp_path, 300)
     monkeypatch.setattr(
-        runtime, "recipient_owner_identity", lambda *_args: ("b" * 64, executables[300])
+        ownership, "recipient_owner_identity", lambda *_args: ("b" * 64, executables[300])
     )
 
     with pytest.raises(ChatError, match="account identity is unavailable"):
-        runtime._native_account_binary(tmp_path, route)
+        codex_desktop._native_account_binary(tmp_path, route)

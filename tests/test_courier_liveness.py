@@ -22,17 +22,21 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from support import local_target
 
-from cross_agent_chat import runtime
-from cross_agent_chat.core import (
-    ChatError,
-    Intent,
-    IntentStore,
-    Registry,
-    Route,
-    UnknownDeliveryError,
-    session_key,
+from cross_agent_chat import (
+    claude_runtime,
+    codex_desktop,
+    couriers,
+    ownership,
+    receiving,
+    roster,
+    sending,
+    wire,
 )
+from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
+from cross_agent_chat.courier_server import courier_server
+from cross_agent_chat.intents import Intent, IntentStore
 from cross_agent_chat.native_helper import (
     NATIVE_QUEUE_BINARY_ENV_VAR,
     NATIVE_QUEUE_ENV_VALUE,
@@ -42,8 +46,8 @@ from cross_agent_chat.native_helper import (
     native_helper_dispatch_hook_group,
 )
 from cross_agent_chat.recipient import local_token
-from cross_agent_chat.runtime import courier_server, request_socket
 from cross_agent_chat.transport import remote_envelope
+from cross_agent_chat.wire import request_socket
 
 
 def _route(tmp_path: Path) -> Route:
@@ -109,13 +113,13 @@ def _start_courier(root: Path, item: Route) -> threading.Thread:
         daemon=True,
     )
     worker.start()
-    _wait_for_courier_socket(runtime.socket_path(root, item))
+    _wait_for_courier_socket(wire.socket_path(root, item))
     return worker
 
 
 def _stop_courier(root: Path, item: Route, worker: threading.Thread) -> None:
     request_socket(
-        runtime.socket_path(root, item),
+        wire.socket_path(root, item),
         {"schema_version": 1, "operation": "shutdown", "generation": item.generation},
         timeout=30.0,
     )
@@ -125,7 +129,7 @@ def _stop_courier(root: Path, item: Route, worker: threading.Thread) -> None:
 
 def _bootstrap(root: Path, item: Route) -> None:
     assert request_socket(
-        runtime.socket_path(root, item),
+        wire.socket_path(root, item),
         {"schema_version": 1, "operation": "bootstrap", "generation": item.generation},
         timeout=5.0,
     ) == {
@@ -139,8 +143,8 @@ def _held_claude_provider(
     monkeypatch: pytest.MonkeyPatch, item: Route
 ) -> tuple[threading.Event, threading.Event, list[str]]:
     """Stub the Claude provider boundary so one accept can be held open."""
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
-    monkeypatch.setattr(runtime, "discover_target_ref", lambda _name: "API A [ref]")
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "discover_target_ref", lambda _name: "API A [ref]")
     accept_entered = threading.Event()
     release_accept = threading.Event()
     send_calls: list[str] = []
@@ -150,7 +154,7 @@ def _held_claude_provider(
         accept_entered.set()
         release_accept.wait(timeout=30.0)
 
-    monkeypatch.setattr(runtime, "sendmessage", held_sendmessage)
+    monkeypatch.setattr(claude_runtime, "sendmessage", held_sendmessage)
     return accept_entered, release_accept, send_calls
 
 
@@ -158,7 +162,7 @@ def _accept(
     root: Path, item: Route, event_id: str, message: str, timeout: float
 ) -> dict[str, object]:
     return request_socket(
-        runtime.socket_path(root, item),
+        wire.socket_path(root, item),
         {
             "schema_version": 1,
             "operation": "accept",
@@ -184,19 +188,19 @@ def _source_route(tmp_path: Path, name: str = "source-project") -> Route:
 
 def _counted_accept_frames(monkeypatch: pytest.MonkeyPatch, attempts: list[str]) -> None:
     """Record every accept frame sent, whether admitted or busy-rejected."""
-    real_request = runtime.request_socket
+    real_request = wire.request_socket
 
     def counted(
         path: Path,
         payload: dict[str, object],
         *,
-        timeout: float = runtime.SOCKET_TIMEOUT_SECONDS,
+        timeout: float = wire.SOCKET_TIMEOUT_SECONDS,
     ) -> dict[str, object]:
         if payload.get("operation") == "accept":
             attempts.append(str(payload["event_id"]))
         return real_request(path, payload, timeout=timeout)
 
-    monkeypatch.setattr(runtime, "request_socket", counted)
+    monkeypatch.setattr(wire, "request_socket", counted)
 
 
 def _wait_until(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
@@ -234,14 +238,33 @@ def test_idle_courier_health_returns_the_live_target(
     item = _route(tmp_path)
     root = tmp_path / "state"
     Registry(root).upsert(item)
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
     worker = _start_courier(root, item)
     try:
         _bootstrap(root, item)
-        target = runtime._local_target(root, item, timeout=5.0)
+        target = local_target(root, item, timeout=5.0)
         assert target is not None
         assert target.alias == "claude@studio:project:API A"
         assert target.generation == item.generation
+    finally:
+        _stop_courier(root, item, worker)
+
+
+def test_courier_left_by_a_killed_startup_hook_serves_its_live_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _route(tmp_path)
+    root = tmp_path / "state"
+    Registry(root).upsert(item)
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    worker = _start_courier(root, item)
+    try:
+        # The hook is still at work: a slow one must not be overtaken.
+        time.sleep(1.5)
+        assert local_target(root, item, timeout=5.0) is None
+        monkeypatch.setattr("cross_agent_chat.courier_server.os.getppid", lambda: 1)
+        _wait_until(lambda: local_target(root, item, timeout=5.0) is not None)
+        assert Registry(root).current(item)
     finally:
         _stop_courier(root, item, worker)
 
@@ -254,8 +277,8 @@ def test_dead_or_replaced_route_still_reports_no_target(
     root = tmp_path / "state"
     Registry(root).upsert(item)
     # A route with no courier behind it is dead to discovery.
-    assert runtime._local_target(root, item, timeout=2.0) is None
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    assert local_target(root, item, timeout=2.0) is None
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
     worker = _start_courier(root, item)
     try:
         _bootstrap(root, item)
@@ -271,8 +294,8 @@ def test_dead_or_replaced_route_still_reports_no_target(
         assert not worker.is_alive()
         # Replaced-owner route: the old generation must keep refusing even
         # while a fresh registration exists for the same session.
-        assert runtime._local_target(root, item, timeout=2.0) is None
-        assert runtime._local_target(root, replacement, timeout=2.0) is None
+        assert local_target(root, item, timeout=2.0) is None
+        assert local_target(root, replacement, timeout=2.0) is None
     finally:
         if worker.is_alive():
             _stop_courier(root, item, worker)
@@ -299,7 +322,7 @@ def test_busy_courier_still_answers_health(tmp_path: Path, monkeypatch: pytest.M
         # The provider effect is provably still in flight: a live courier that
         # cannot answer its health probe now is exactly the sender-facing
         # "recipient is unavailable or changed" this regression repairs.
-        target = runtime._local_target(root, item, timeout=5.0)
+        target = local_target(root, item, timeout=5.0)
         assert not release_accept.is_set()
         assert target is not None, "a busy courier is reported as unavailable/changed"
         release_accept.set()
@@ -350,7 +373,7 @@ def test_second_accept_is_rejected_while_one_delivery_is_in_flight(
         # The precise reason may cross the tailnet to a remote sender.
         assert (
             "session courier is busy with another delivery"
-            in runtime.FORWARDABLE_PRE_EFFECT_REASONS
+            in receiving.FORWARDABLE_PRE_EFFECT_REASONS
         )
         # Exactly one provider effect ran; the second send never reached it.
         assert send_calls == ["API A [ref]"]
@@ -376,7 +399,7 @@ def test_shutdown_still_answers_while_one_delivery_is_in_flight(
     Registry(root).upsert(item)
     accept_entered, release_accept, _send_calls = _held_claude_provider(monkeypatch, item)
     worker = _start_courier(root, item)
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     try:
         _bootstrap(root, item)
         responses: list[dict[str, object]] = []
@@ -433,7 +456,7 @@ def test_local_send_retries_busy_courier_until_the_held_delivery_finishes(
         def send() -> None:
             try:
                 results.append(
-                    runtime.send(
+                    sending.send(
                         root,
                         source,
                         local_token(
@@ -491,9 +514,9 @@ def test_local_send_busy_until_the_deadline_fails_pre_effect(
         )
         sender.start()
         assert accept_entered.wait(10.0)
-        monkeypatch.setattr(runtime, "OPERATION_TIMEOUT_SECONDS", 4.0)
+        monkeypatch.setattr(sending, "OPERATION_TIMEOUT_SECONDS", 4.0)
         with pytest.raises(ChatError) as caught:
-            runtime.send(
+            sending.send(
                 root,
                 source,
                 local_token(root, session_key(item.provider, item.session_id), item.generation),
@@ -522,11 +545,11 @@ def test_local_send_does_not_retry_a_decided_non_busy_rejection(
     Registry(root).upsert(item)
     source = _source_route(tmp_path)
     Registry(root).upsert(source)
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
     accept_calls: list[str] = []
 
     def reject_accept(
-        _route: Route, _courier: object, event_id: str, _message: str
+        _route: Route, _courier: object, event_id: str, _message: str, **_: object
     ) -> dict[str, object]:
         accept_calls.append(event_id)
         return {
@@ -537,12 +560,12 @@ def test_local_send_does_not_retry_a_decided_non_busy_rejection(
             "error": "Claude Code executable is unavailable",
         }
 
-    monkeypatch.setattr(runtime, "courier_accept", reject_accept)
+    monkeypatch.setattr(couriers, "courier_accept", reject_accept)
     worker = _start_courier(root, item)
     try:
         _bootstrap(root, item)
         with pytest.raises(ChatError, match="Claude Code executable is unavailable"):
-            runtime.send(
+            sending.send(
                 root,
                 source,
                 local_token(root, session_key(item.provider, item.session_id), item.generation),
@@ -570,7 +593,7 @@ def test_remote_receive_retries_busy_courier_with_one_authorization(
         authorize_calls.append(payload)
         return {k: v for k, v in payload.items() if k != "operation"} | {"status": "AUTHORIZED"}
 
-    monkeypatch.setattr(runtime, "request_tailnet", authorize)
+    monkeypatch.setattr(wire, "request_tailnet", authorize)
     worker = _start_courier(root, item)
     try:
         _bootstrap(root, item)
@@ -595,7 +618,9 @@ def test_remote_receive_retries_busy_courier_with_one_authorization(
         )
         responses: list[dict[str, object]] = []
         receiver = threading.Thread(
-            target=lambda: responses.append(runtime.receive_remote(root, envelope, "100.64.0.11")),
+            target=lambda: responses.append(
+                receiving.receive_remote(root, envelope, "100.64.0.11")
+            ),
             daemon=True,
         )
         receiver.start()
@@ -620,7 +645,7 @@ def test_idle_courier_answers_many_concurrent_health_probes(
     item = _route(tmp_path)
     root = tmp_path / "state"
     Registry(root).upsert(item)
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
     worker = _start_courier(root, item)
     try:
         _bootstrap(root, item)
@@ -629,7 +654,7 @@ def test_idle_courier_answers_many_concurrent_health_probes(
 
         def probe(index: int) -> None:
             start.wait(timeout=10.0)
-            targets[index] = runtime._local_target(root, item, timeout=10.0)
+            targets[index] = local_target(root, item, timeout=10.0)
 
         probes = [threading.Thread(target=probe, args=(index,), daemon=True) for index in range(10)]
         for probe_thread in probes:
@@ -666,7 +691,7 @@ def test_busy_courier_answers_many_concurrent_health_probes(
 
         def probe(index: int) -> None:
             start.wait(timeout=10.0)
-            targets[index] = runtime._local_target(root, item, timeout=10.0)
+            targets[index] = local_target(root, item, timeout=10.0)
 
         probes = [threading.Thread(target=probe, args=(index,), daemon=True) for index in range(10)]
         for probe_thread in probes:
@@ -698,7 +723,7 @@ def test_two_senders_to_one_busy_target_each_complete_once(
     ]
     for source in sources:
         Registry(root).upsert(source)
-    target = runtime.Target(
+    target = roster.Target(
         alias="claude@studio:project:API A",
         provider="claude",
         device="studio",
@@ -713,8 +738,8 @@ def test_two_senders_to_one_busy_target_each_complete_once(
     # The real provider boundary, held like _held_claude_provider but
     # recording the exact body handed to sendmessage -- not the body the
     # sender intended or the event the stored row describes.
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
-    monkeypatch.setattr(runtime, "discover_target_ref", lambda _name: "API A [ref]")
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "discover_target_ref", lambda _name: "API A [ref]")
     accept_entered = threading.Event()
     release_accept = threading.Event()
     deliveries: list[tuple[str, str]] = []
@@ -724,7 +749,7 @@ def test_two_senders_to_one_busy_target_each_complete_once(
         accept_entered.set()
         release_accept.wait(timeout=30.0)
 
-    monkeypatch.setattr(runtime, "sendmessage", held_sendmessage)
+    monkeypatch.setattr(claude_runtime, "sendmessage", held_sendmessage)
     attempts: list[str] = []
     _counted_accept_frames(monkeypatch, attempts)
     worker = _start_courier(root, item)
@@ -744,7 +769,7 @@ def test_two_senders_to_one_busy_target_each_complete_once(
 
         def send(index: int, source: Route) -> None:
             try:
-                results[index] = runtime._send_local_target(
+                results[index] = sending._send_local_target(
                     root,
                     source,
                     target,
@@ -828,7 +853,7 @@ def test_codex_native_accept_does_not_block_queue_controls(
 
     monkeypatch.setattr("cross_agent_chat.codex.queue_native_input", held_queue_native_input)
     worker = _start_courier(root, item)
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     event_id = str(uuid4())
     responses: list[dict[str, object]] = []
     sender = threading.Thread(
@@ -893,7 +918,7 @@ def test_local_send_deadline_dying_in_the_retry_pause_ends_decided(
     Registry(root).upsert(item)
     source = _source_route(tmp_path)
     Registry(root).upsert(source)
-    target = runtime.Target(
+    target = roster.Target(
         alias="claude@studio:project:API A",
         provider="claude",
         device="studio",
@@ -914,10 +939,10 @@ def test_local_send_deadline_dying_in_the_retry_pause_ends_decided(
             "event_id": payload["event_id"],
             "status": "PRE_EFFECT_REJECTED",
             "provider": "claude",
-            "error": runtime.COURIER_BUSY_PRE_EFFECT_REASON,
+            "error": couriers.COURIER_BUSY_PRE_EFFECT_REASON,
         }
 
-    monkeypatch.setattr(runtime, "request_socket", busy)
+    monkeypatch.setattr(wire, "request_socket", busy)
 
     def burning_pause(_deadline: float, delay: float) -> float | None:
         # The sleep itself spends the rest of this send's deadline, so the
@@ -925,10 +950,10 @@ def test_local_send_deadline_dying_in_the_retry_pause_ends_decided(
         time.sleep(0.6)
         return delay
 
-    monkeypatch.setattr(runtime, "_pre_effect_retry_pause", burning_pause)
+    monkeypatch.setattr(wire, "_pre_effect_retry_pause", burning_pause)
 
     with pytest.raises(ChatError) as caught:
-        runtime._send_local_target(
+        sending._send_local_target(
             root,
             source,
             target,
@@ -948,7 +973,7 @@ def test_local_send_deadline_dying_in_the_retry_pause_ends_decided(
 
 def _health(root: Path, item: Route, timeout: float) -> dict[str, object]:
     return request_socket(
-        runtime.socket_path(root, item),
+        wire.socket_path(root, item),
         {"schema_version": 1, "operation": "health", "generation": item.generation},
         timeout=timeout,
     )
@@ -972,7 +997,7 @@ def _held_claude_inventory(
             release_inventory.wait(timeout=30.0)
         return _agent_view(item)
 
-    monkeypatch.setattr(runtime, "exact_agent", held_exact_agent)
+    monkeypatch.setattr(claude_runtime, "exact_agent", held_exact_agent)
     return inventory_entered, release_inventory, calls
 
 
@@ -1025,7 +1050,7 @@ def _registered_helper_courier(
     root = tmp_path / "state"
     profile = tmp_path / "dispatch-codex-home"
     profile.mkdir()
-    owner, _binary = runtime.recipient_owner_identity("codex", os.getpid(), str(profile))
+    owner, _binary = ownership.recipient_owner_identity("codex", os.getpid(), str(profile))
     original_cwd = tmp_path / "dispatch-original"
     original_cwd.mkdir()
     original = Route.create(
@@ -1057,7 +1082,7 @@ def _registered_helper_courier(
     group = native_helper_dispatch_hook_group()
     hooks_path = profile / "hooks.json"
     hooks_path.write_text(json.dumps({"hooks": {"PostToolUse": [group]}}), encoding="utf-8")
-    trusted = runtime._native_hook_hash("post_tool_use", group)
+    trusted = codex_desktop._native_hook_hash("post_tool_use", group)
     (profile / "config.toml").write_text(
         "[features]\n"
         "hooks = true\n\n"
@@ -1065,7 +1090,7 @@ def _registered_helper_courier(
         f'"{hooks_path.resolve()}:post_tool_use:0:0" = {{ trusted_hash = "{trusted}" }}\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr(runtime, "_native_account_digest", lambda *_args: account)
+    monkeypatch.setattr(codex_desktop, "_native_account_digest", lambda *_args: account)
     return root, original, helper
 
 
@@ -1094,9 +1119,9 @@ def test_held_claude_inventory_does_not_serialize_controls_or_delivery(
     inventory_entered, release_inventory, inventory_calls = _held_claude_inventory(
         monkeypatch, item
     )
-    monkeypatch.setattr(runtime, "discover_target_ref", lambda _name: "API A [ref]")
+    monkeypatch.setattr(claude_runtime, "discover_target_ref", lambda _name: "API A [ref]")
     send_calls: list[str] = []
-    monkeypatch.setattr(runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
+    monkeypatch.setattr(claude_runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
     worker = _start_courier(root, item)
     first_health: list[dict[str, object]] = []
     held_probe = threading.Thread(
@@ -1121,7 +1146,7 @@ def test_held_claude_inventory_does_not_serialize_controls_or_delivery(
         # cached identity would leave this count at 2.
         assert len(inventory_calls) == 4
         stopped = request_socket(
-            runtime.socket_path(root, item),
+            wire.socket_path(root, item),
             {"schema_version": 1, "operation": "shutdown", "generation": item.generation},
             timeout=5.0,
         )
@@ -1145,18 +1170,18 @@ def test_a_partial_frame_does_not_serialize_the_listener(
     item = _route(tmp_path)
     root = tmp_path / "state"
     Registry(root).upsert(item)
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
     worker = _start_courier(root, item)
     partial = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         _bootstrap(root, item)
-        partial.connect(str(runtime.socket_path(root, item)))
+        partial.connect(str(wire.socket_path(root, item)))
         partial.sendall(b'{"schema_version": 1, "operation": "heal')
         started = time.monotonic()
         health = _health(root, item, 5.0)
         assert health["status"] == "READY"
         stopped = request_socket(
-            runtime.socket_path(root, item),
+            wire.socket_path(root, item),
             {"schema_version": 1, "operation": "shutdown", "generation": item.generation},
             timeout=5.0,
         )
@@ -1176,7 +1201,7 @@ def _partial_accept(
     """Open a courier connection holding all but the tail of an accept frame."""
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.settimeout(30.0)
-    connection.connect(str(runtime.socket_path(root, item)))
+    connection.connect(str(wire.socket_path(root, item)))
     frame = (
         json.dumps(
             {
@@ -1195,13 +1220,13 @@ def _partial_accept(
 
 
 def _read_stopped_refusal(connection: socket.socket, event_id: str) -> dict[str, object]:
-    raw: dict[str, object] = json.loads(runtime.read_frame(connection))
+    raw: dict[str, object] = json.loads(wire.read_frame(connection))
     assert raw == {
         "schema_version": 1,
         "event_id": event_id,
         "status": "PRE_EFFECT_REJECTED",
         "provider": "claude",
-        "error": runtime.COURIER_STOPPED_PRE_EFFECT_REASON,
+        "error": couriers.COURIER_STOPPED_PRE_EFFECT_REASON,
     }
     return raw
 
@@ -1220,17 +1245,17 @@ def test_an_incomplete_accept_cannot_start_an_effect_after_shutdown(
     item = _route(tmp_path)
     root = tmp_path / "state"
     Registry(root).upsert(item)
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
-    monkeypatch.setattr(runtime, "discover_target_ref", lambda _name: "API A [ref]")
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "discover_target_ref", lambda _name: "API A [ref]")
     send_calls: list[str] = []
-    monkeypatch.setattr(runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
+    monkeypatch.setattr(claude_runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
     worker = _start_courier(root, item)
     event_id = str(uuid4())
     partial, tail = _partial_accept(root, item, event_id, "stale frame delivery")
     try:
         _bootstrap(root, item)
         stopped = request_socket(
-            runtime.socket_path(root, item),
+            wire.socket_path(root, item),
             {"schema_version": 1, "operation": "shutdown", "generation": item.generation},
             timeout=5.0,
         )
@@ -1257,13 +1282,13 @@ def test_a_frame_completed_while_stopped_is_being_emitted_stays_pre_effect(
     item = _route(tmp_path)
     root = tmp_path / "state"
     Registry(root).upsert(item)
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
-    monkeypatch.setattr(runtime, "discover_target_ref", lambda _name: "API A [ref]")
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "discover_target_ref", lambda _name: "API A [ref]")
     send_calls: list[str] = []
-    monkeypatch.setattr(runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
+    monkeypatch.setattr(claude_runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
     emitter_held = threading.Event()
     release_emitter = threading.Event()
-    real_emit_safely = runtime.emit_frame_safely
+    real_emit_safely = wire.emit_frame_safely
 
     def held_emit(connection: socket.socket, payload: dict[str, object]) -> None:
         if payload.get("status") == "STOPPED":
@@ -1273,13 +1298,13 @@ def test_a_frame_completed_while_stopped_is_being_emitted_stays_pre_effect(
         else:
             real_emit_safely(connection, payload)
 
-    monkeypatch.setattr(runtime, "emit_frame_safely", held_emit)
+    monkeypatch.setattr(wire, "emit_frame_safely", held_emit)
     worker = _start_courier(root, item)
     event_id = str(uuid4())
     partial, tail = _partial_accept(root, item, event_id, "post-ack delivery")
     shutdown = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     shutdown.settimeout(30.0)
-    shutdown.connect(str(runtime.socket_path(root, item)))
+    shutdown.connect(str(wire.socket_path(root, item)))
     try:
         _bootstrap(root, item)
         shutdown.sendall(
@@ -1295,7 +1320,7 @@ def test_a_frame_completed_while_stopped_is_being_emitted_stays_pre_effect(
                 + "\n"
             ).encode()
         )
-        stopped: dict[str, object] = json.loads(runtime.read_frame(shutdown))
+        stopped: dict[str, object] = json.loads(wire.read_frame(shutdown))
         assert stopped == {"schema_version": 1, "status": "STOPPED"}
         # The caller has observed STOPPED while the emitter is provably still
         # parked; under the old order the stop flag is still unpublished here.
@@ -1323,10 +1348,10 @@ def test_an_incomplete_accept_cannot_start_an_effect_after_route_replacement(
     item = _route(tmp_path)
     root = tmp_path / "state"
     Registry(root).upsert(item)
-    monkeypatch.setattr(runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
-    monkeypatch.setattr(runtime, "discover_target_ref", lambda _name: "API A [ref]")
+    monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
+    monkeypatch.setattr(claude_runtime, "discover_target_ref", lambda _name: "API A [ref]")
     send_calls: list[str] = []
-    monkeypatch.setattr(runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
+    monkeypatch.setattr(claude_runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
     worker = _start_courier(root, item)
     event_id = str(uuid4())
     partial, tail = _partial_accept(root, item, event_id, "stale frame delivery")
@@ -1386,7 +1411,7 @@ def test_a_guarded_dispatch_handoff_makes_a_late_notice_refusal_unknown(
         assert rpc_entered.wait(10.0)
         # The whole guarded path runs while the notice is still in flight:
         # real socket dispatch, durable UNKNOWN claim, real socket ack.
-        dispatched = runtime.native_dispatch(root, item, event_id)
+        dispatched = codex_desktop.native_dispatch(root, item, event_id)
         assert dispatched["_meta"] == {
             "native_args": {
                 "threadId": original.session_id,
@@ -1402,7 +1427,7 @@ def test_a_guarded_dispatch_handoff_makes_a_late_notice_refusal_unknown(
             encoding="utf-8"
         )
         peeked = request_socket(
-            runtime.socket_path(root, item),
+            wire.socket_path(root, item),
             {"schema_version": 1, "operation": "peek", "generation": item.generation},
             timeout=5.0,
         )
@@ -1424,7 +1449,7 @@ def test_a_guarded_dispatch_handoff_makes_a_late_notice_refusal_unknown(
         ]
         assert rpc_calls == [event_id]
         with pytest.raises(ChatError, match="native helper dispatch is unavailable"):
-            runtime.native_dispatch(root, item, event_id)
+            codex_desktop.native_dispatch(root, item, event_id)
     finally:
         release_rpc.set()
         if sender.ident is not None:
@@ -1483,7 +1508,7 @@ def test_a_definitive_notice_refusal_without_handoff_stays_pre_effect(
         # The never-handed-off body was retracted: no peek, no later dispatch.
         assert (
             request_socket(
-                runtime.socket_path(root, item),
+                wire.socket_path(root, item),
                 {"schema_version": 1, "operation": "peek", "generation": item.generation},
                 timeout=5.0,
             )["messages"]
@@ -1491,7 +1516,7 @@ def test_a_definitive_notice_refusal_without_handoff_stays_pre_effect(
         )
         assert (
             request_socket(
-                runtime.socket_path(root, item),
+                wire.socket_path(root, item),
                 {
                     "schema_version": 1,
                     "operation": "native_dispatch",
@@ -1552,7 +1577,7 @@ def test_a_dispatch_racing_rollback_lands_on_one_coherent_outcome(
 
         def dispatch() -> None:
             try:
-                dispatch_result.append(runtime.native_dispatch(root, item, event_id))
+                dispatch_result.append(codex_desktop.native_dispatch(root, item, event_id))
             except BaseException as error:
                 dispatch_errors.append(error)
 
@@ -1579,7 +1604,7 @@ def test_a_dispatch_racing_rollback_lands_on_one_coherent_outcome(
             assert claims == []
             assert (
                 request_socket(
-                    runtime.socket_path(root, item),
+                    wire.socket_path(root, item),
                     {
                         "schema_version": 1,
                         "operation": "peek",
@@ -1620,7 +1645,7 @@ def test_unknown_native_notification_keeps_the_unclaimed_body(
 
     monkeypatch.setattr("cross_agent_chat.codex.queue_native_input", held_queue_native_input)
     worker = _start_courier(root, item)
-    path = runtime.socket_path(root, item)
+    path = wire.socket_path(root, item)
     event_id = str(uuid4())
     responses: list[dict[str, object]] = []
     sender = threading.Thread(
@@ -1697,9 +1722,9 @@ def test_a_saturated_courier_refuses_an_overflow_accept_with_decided_busy(
         gate.wait(timeout=30.0)
         return _agent_view(item)
 
-    monkeypatch.setattr(runtime, "exact_agent", held_inventory)
+    monkeypatch.setattr(claude_runtime, "exact_agent", held_inventory)
     send_calls: list[str] = []
-    monkeypatch.setattr(runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
+    monkeypatch.setattr(claude_runtime, "sendmessage", lambda _r, _m, _e: send_calls.append(_r))
     worker = _start_courier(root, item)
     probes = 20
     probe_results: list[dict[str, object]] = []
@@ -1721,8 +1746,8 @@ def test_a_saturated_courier_refuses_an_overflow_accept_with_decided_busy(
         # Every worker seat is provably occupied inside the provider read;
         # the refused remainder never reaches the inventory at all, so the
         # count staying at the limit is the bound itself.
-        _wait_until(lambda: calls >= runtime.COURIER_CONNECTION_LIMIT)
-        assert calls == runtime.COURIER_CONNECTION_LIMIT
+        _wait_until(lambda: calls >= couriers.COURIER_CONNECTION_LIMIT)
+        assert calls == couriers.COURIER_CONNECTION_LIMIT
         event_id = str(uuid4())
         rejected = _accept(root, item, event_id, "overflow delivery", 10.0)
         assert rejected == {
@@ -1730,7 +1755,7 @@ def test_a_saturated_courier_refuses_an_overflow_accept_with_decided_busy(
             "event_id": event_id,
             "status": "PRE_EFFECT_REJECTED",
             "provider": "claude",
-            "error": runtime.COURIER_BUSY_PRE_EFFECT_REASON,
+            "error": couriers.COURIER_BUSY_PRE_EFFECT_REASON,
         }
         # No provider effect ran for the refused event.
         assert send_calls == []
@@ -1743,6 +1768,6 @@ def test_a_saturated_courier_refuses_an_overflow_accept_with_decided_busy(
     # The seated probes all answered READY; the overflow was refused, not
     # silently admitted beyond the bound.
     assert [probe.get("status") for probe in probe_results] == ["READY"] * (
-        runtime.COURIER_CONNECTION_LIMIT
+        couriers.COURIER_CONNECTION_LIMIT
     )
-    assert len(probe_errors) == probes - runtime.COURIER_CONNECTION_LIMIT
+    assert len(probe_errors) == probes - couriers.COURIER_CONNECTION_LIMIT

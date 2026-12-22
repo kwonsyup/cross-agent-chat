@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0 - 2026-12-21
+
+- One install command: it shows the plan, asks, and installs. It downloads the
+  built release and checks its SHA-256, so Git is no longer needed.
+- Listing peers takes one request per Mac. Macs on 0.6.x work with it in both
+  directions; anything older must be updated.
+- A session whose startup was interrupted becomes reachable by itself. It
+  used to answer "unavailable" for as long as its provider ran, which also kept
+  discovery incomplete.
+- `peers` includes external endpoints and always says how each peer receives.
+- Messages tell the recipient which reply instruction counts.
+- `runtime.py` (7,285 lines) and `install.py` (3,896) are split into modules by
+  job. The tests run in 25 seconds instead of 130.
+
 ## 0.6.8 - 2026-12-21
 
 - A Claude session stays reachable after `/resume`. Claude runs the start hook

@@ -26,9 +26,7 @@ from cross_agent_chat.core import (
     valid_name,
     valid_uuid,
 )
-from cross_agent_chat.core import (
-    atomic_json as atomic_json,
-)
+from cross_agent_chat.core import atomic_json as atomic_json
 from cross_agent_chat.recipient import local_origin, parse_recipient_token
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")

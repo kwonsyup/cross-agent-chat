@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from cross_agent_chat.core import ChatError, UnknownDeliveryError
-from cross_agent_chat.runtime import request_socket
 from cross_agent_chat.transport import remote_envelope
+from cross_agent_chat.wire import request_socket
 
 
 def test_remote_envelope_binds_target_generation_without_body_persistence() -> None:
