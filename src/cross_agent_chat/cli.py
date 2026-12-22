@@ -28,7 +28,7 @@ from cross_agent_chat.core import (
     valid_name,
     valid_uuid,
 )
-from cross_agent_chat.couriers import courier_server
+from cross_agent_chat.courier_server import courier_server
 from cross_agent_chat.devin import DevinCapabilityExpiredError
 from cross_agent_chat.devin_hooks import (
     authenticate_devin_capability,

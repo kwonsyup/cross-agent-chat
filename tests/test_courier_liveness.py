@@ -41,7 +41,7 @@ from cross_agent_chat.core import (
     UnknownDeliveryError,
     session_key,
 )
-from cross_agent_chat.couriers import courier_server
+from cross_agent_chat.courier_server import courier_server
 from cross_agent_chat.native_helper import (
     NATIVE_QUEUE_BINARY_ENV_VAR,
     NATIVE_QUEUE_ENV_VALUE,
@@ -535,7 +535,7 @@ def test_local_send_does_not_retry_a_decided_non_busy_rejection(
     accept_calls: list[str] = []
 
     def reject_accept(
-        _route: Route, _courier: object, event_id: str, _message: str
+        _route: Route, _courier: object, event_id: str, _message: str, **_: object
     ) -> dict[str, object]:
         accept_calls.append(event_id)
         return {

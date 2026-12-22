@@ -11,7 +11,7 @@ Requires macOS and Python 3.11+.
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 
-.venv/bin/pytest                    # contained suite (CI runs the same checks)
+.venv/bin/pytest -n auto --dist worksteal   # contained suite (CI runs the same checks)
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/mypy --strict src tests
 ```

@@ -25,6 +25,7 @@ import pytest
 
 from cross_agent_chat import (
     claude_runtime,
+    courier_server,
     couriers,
     devin,
     devin_hooks,
@@ -1761,7 +1762,7 @@ def test_courier_binds_its_socket_private_from_the_start(tmp_path: Path) -> None
     Registry(root).upsert(item)
     path = wire.socket_path(root, item)
     worker = threading.Thread(
-        target=couriers.courier_server,
+        target=courier_server.courier_server,
         kwargs={
             "provider": "claude",
             "state_root_value": str(root),

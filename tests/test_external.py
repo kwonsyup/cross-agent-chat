@@ -21,7 +21,7 @@ import pytest
 from cross_agent_chat import (
     cli,
     codex,
-    couriers,
+    courier_server,
     external,
     external_callback,
     ownership,
@@ -77,7 +77,7 @@ def _native_courier(root: Path, cwd: Path) -> Iterator[Route]:
     )
     Registry(root).upsert(route)
     thread = threading.Thread(
-        target=couriers.courier_server,
+        target=courier_server.courier_server,
         kwargs={
             "provider": "codex",
             "state_root_value": str(root),

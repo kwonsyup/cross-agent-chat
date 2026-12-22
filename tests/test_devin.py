@@ -43,6 +43,9 @@ from cross_agent_chat.recipient import remote_token
 from cross_agent_chat.remote import parse_remote_envelope
 from cross_agent_chat.tailnet import TailnetIdentity
 
+# Fixed, because it is part of a test name and parallel runs must agree on those.
+EVENT_SESSION = "6b85d3e0-4827-4d9c-a61b-a1b4fac41cc8"
+
 
 def _hook(event: str, *, session_id: str | None = None, prompt_id: str | None = None) -> str:
     payload: dict[str, object] = {
@@ -422,7 +425,7 @@ def test_stop_requires_prompt_id() -> None:
         ("[]", "JSON object"),
         (json.dumps({"hook_event_name": "Stop", "stop_hook_active": False}), "session identity"),
         (
-            json.dumps({"hook_event_name": "NoSuchEvent", "session_id": str(uuid4())}),
+            json.dumps({"hook_event_name": "NoSuchEvent", "session_id": EVENT_SESSION}),
             "event is invalid",
         ),
         (

@@ -29,7 +29,7 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy --strict src tests
-      - run: pytest -q
+      - run: pytest -q -n auto --dist worksteal
       - run: sh -n install.sh
       - run: python -m build
       - name: Smoke-test the built wheel in a fresh environment

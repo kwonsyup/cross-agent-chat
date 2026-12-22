@@ -2212,7 +2212,13 @@ def test_receipt_keeps_a_refusal_with_a_nonstring_display_uncertain() -> None:
     "result_text",
     [
         pytest.param(
-            json.dumps({"success": False, "message": "gone", "msg_id": str(uuid4())}),
+            json.dumps(
+                {
+                    "success": False,
+                    "message": "gone",
+                    "msg_id": "6b85d3e0-4827-4d9c-a61b-a1b4fac41cc8",
+                }
+            ),
             id="refusal-carrying-a-message-id",
         ),
         pytest.param(json.dumps({"success": False}), id="refusal-without-a-reason"),

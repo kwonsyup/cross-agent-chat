@@ -48,7 +48,8 @@ from cross_agent_chat.core import (
     bounded_message,
     session_key,
 )
-from cross_agent_chat.couriers import courier_health, courier_server, pre_effect_error
+from cross_agent_chat.courier_server import courier_server
+from cross_agent_chat.couriers import courier_health, pre_effect_error
 from cross_agent_chat.recipient import (
     local_token,
     parse_recipient_token,

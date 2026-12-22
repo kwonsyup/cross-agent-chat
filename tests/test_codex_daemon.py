@@ -21,7 +21,7 @@ from uuid import uuid4
 
 import pytest
 
-from cross_agent_chat import codex_daemon, couriers, ownership, wire
+from cross_agent_chat import codex_daemon, courier_server, couriers, ownership, wire
 from cross_agent_chat.codex import CodexCourier
 from cross_agent_chat.codex_daemon import CodexDaemonIngress
 from cross_agent_chat.core import (
@@ -343,7 +343,7 @@ def _running_daemon_report(version: str, endpoint: Path) -> Callable[..., object
 
 def _started_courier(root: Path, route: Route) -> threading.Thread:
     worker = threading.Thread(
-        target=couriers.courier_server,
+        target=courier_server.courier_server,
         kwargs={
             "provider": route.provider,
             "state_root_value": str(root),
