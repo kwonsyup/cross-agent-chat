@@ -99,6 +99,16 @@ def _claimed(root: Path, route: Route, claim: str) -> bool:
     return _state(root, route).get("claim") == claim
 
 
+def _abandoned(state: dict[str, object]) -> bool:
+    """A claim far older than any helper runs: that helper was killed."""
+    claimed_at = state.get("claimed_at")
+    return (
+        "claim" in state
+        and isinstance(claimed_at, float)
+        and not 0 <= time.time() - claimed_at < 4 * _TIMEOUT
+    )
+
+
 def _release(root: Path, route: Route, claim: str) -> None:
     """A turn that starts cancels the claim. While it stands none did: the session is idle."""
     with suppress(OSError, ChatError), state_lock(root, "routes"):
@@ -126,7 +136,7 @@ def wake_if_parked(root: Path, route: Route, *, native_wake: bool) -> bool:
         with state_lock(root, "routes"):
             state = _state(root, route)
             if (
-                state.get("parked") is not True
+                not (state.get("parked") is True or _abandoned(state))
                 or state.get("wake_event") == event_id
                 or not Registry(root).current(route)
             ):
@@ -135,7 +145,13 @@ def wake_if_parked(root: Path, route: Route, *, native_wake: bool) -> bool:
             # repeated. The message stays unread, so the next turn delivers it regardless.
             atomic_json(
                 _state_path(root, route),
-                {**state, "parked": False, "wake_event": event_id, "claim": event_id},
+                {
+                    **state,
+                    "parked": False,
+                    "wake_event": event_id,
+                    "claim": event_id,
+                    "claimed_at": time.time(),
+                },
             )
         try:
             worker = subprocess.Popen(
@@ -172,7 +188,7 @@ def _join(root: Path, route: Route, claim: str) -> None:
     if route.provider == "agy":
         program = _program("agy", Path.home() / ".local/bin/agy")
         _through_terminal(
-            [program, "--server", "--conversation", route.session_id, "-i", CUE], route, taken
+            [program, "--server", "--conversation", route.session_id, "-i", CUE], route, wanted
         )
     elif route.provider == "devin":
         program = _program("devin", Path.home() / ".local/bin/devin")
@@ -253,7 +269,7 @@ def _through_acp(
                 return
 
 
-def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool]) -> None:
+def _through_terminal(command: list[str], route: Route, wanted: Callable[[], bool]) -> None:
     """Antigravity joins a conversation only from a terminal, so give it a hidden one."""
     controller, terminal = pty.openpty()
     try:
@@ -271,7 +287,7 @@ def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool
         terminal = -1
         deadline = time.monotonic() + _TIMEOUT
         with _ended(process):
-            while time.monotonic() < deadline and process.poll() is None and not taken():
+            while time.monotonic() < deadline and process.poll() is None and wanted():
                 if select.select([controller], [], [], 0.2)[0]:
                     os.read(controller, 65536)
             os.close(controller)  # output nobody reads would keep it from exiting

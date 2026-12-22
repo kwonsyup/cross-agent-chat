@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -153,6 +154,21 @@ def test_a_turn_that_starts_meanwhile_cancels_the_wake(service: tuple[Path, Rout
     time.sleep(1)
     assert "session/prompt" not in log.read_text()
     assert wake._state(root, route)["parked"] is False
+
+
+def test_a_killed_helper_does_not_silence_the_session_for_good(
+    service: tuple[Path, Route, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, route, _log = service
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: SimpleNamespace(wait=lambda: 0))
+    Inbox(root, route).put(str(uuid4()), "first")
+    wake.set_parked(root, route, True)
+    assert wake.wake_if_parked(root, route, native_wake=False)  # its helper does nothing
+    Inbox(root, route).put(str(uuid4()), "second")
+    assert not wake.wake_if_parked(root, route, native_wake=False)
+    later = time.time() + 600
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert wake.wake_if_parked(root, route, native_wake=False)
 
 
 def test_a_message_that_arrives_during_a_failing_wake_gets_its_own(
