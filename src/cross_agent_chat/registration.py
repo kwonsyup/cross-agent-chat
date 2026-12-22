@@ -22,6 +22,7 @@ from cross_agent_chat import (
     hook_io,
     iterm2_bridge,
     ownership,
+    wake,
     wire,
 )
 from cross_agent_chat.claude_runtime import ClaudeAgentUnlisted
@@ -447,7 +448,7 @@ def unregister(provider: str, pid: int, state_root_value: str | None) -> None:
 def end_route(root: Path, route: Route) -> None:
     """Take an ended session off the peer list and stop its courier."""
     Registry(root).remove(route.provider, route.session_id, route.pid, generation=route.generation)
-    iterm2_bridge.forget_pane(root, route)
+    wake.forget(root, route)
     try:
         wire.request_socket(
             wire.socket_path(root, route),

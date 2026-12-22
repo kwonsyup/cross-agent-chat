@@ -9,7 +9,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Final, cast
 
-from cross_agent_chat import couriers, hook_io, iterm2_bridge, ownership, wire
+from cross_agent_chat import (
+    couriers,
+    hook_io,
+    ownership,
+    wake,
+    wire,
+)
 from cross_agent_chat.codex import hook_context
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError, Registry, Route, valid_uuid
 from cross_agent_chat.core import UnknownDeliveryError as UnknownDeliveryError
@@ -49,9 +55,9 @@ def drain_hook(provider: str, pid: int, root_value: str | None, event: str) -> N
                 and hook_io._process_consumer_kind(pid) != "interactive"
             ):
                 return
-            iterm2_bridge.set_parked(root, route, event == "Stop")
+            wake.set_parked(root, route, event == "Stop")
             if hook_io.emit_inbox_hook(root, route, event) and event == "Stop":
-                iterm2_bridge.set_parked(root, route, False)
+                wake.set_parked(root, route, False)
             return
 
 
@@ -212,9 +218,9 @@ def codex_stop(pid: int, state_root_value: str | None) -> None:
         )
         print("{}", flush=True)
         return
-    iterm2_bridge.set_parked(root, route, True)
+    wake.set_parked(root, route, True)
     if hook_io.emit_inbox_hook(root, route, "Stop"):
-        iterm2_bridge.set_parked(root, route, False)
+        wake.set_parked(root, route, False)
         return
     if direct_mode != "codex_stop_bound":
         print("{}", flush=True)

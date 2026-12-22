@@ -8,7 +8,10 @@ import re
 import shutil
 from pathlib import Path
 
-from cross_agent_chat import iterm2_bridge
+from cross_agent_chat import (
+    iterm2_bridge,
+    wake,
+)
 from cross_agent_chat.codex import hook_context
 from cross_agent_chat.core import ChatError, Inbox, Registry, Route, canonical_cwd, valid_uuid
 
@@ -85,7 +88,7 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
         # alias names a provider it does not know, and open sessions keep their version.
         route = register_route("grok", device, owner, root, session_id, canonical_cwd(cwd), None)
         iterm2_bridge.register_pane(root, route)
-        iterm2_bridge.set_parked(root, route, False)
+        wake.set_parked(root, route, False)
         return
     # Tool hooks also fire inside subagents, whose session ids were never registered.
     known = _route(root, session_id, owner)
@@ -108,4 +111,4 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
 
     delivered = Inbox(root, known).drain(emit)
     if event == "Stop":
-        iterm2_bridge.set_parked(root, known, not delivered)
+        wake.set_parked(root, known, not delivered)

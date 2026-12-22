@@ -83,13 +83,12 @@ session off the peer list, start it with `CROSS_AGENT_CHAT_PRESENCE=off`.
 | Claude Code | Right away, through Claude Code's cross-session messaging, or at the next turn. |
 | Codex CLI | Right away when its app-server supports queued input; otherwise when the current turn ends. |
 | Codex Desktop | Through a managed helper that hands the message to the original thread. |
-| Antigravity CLI | At its next turn; a session that has just gone idle is asked to continue. |
-| Devin | At the next tool call, turn end or prompt; while idle when started through [Devin Desktop's ACP entry](docs/guide.md#devin-desktop). |
-| Grok CLI | After its next tool call, or when its turn ends. |
+| Antigravity CLI | While it works; when idle, see [waking idle sessions](docs/guide.md#waking-idle-sessions). |
+| Devin | At the next tool call, turn end or prompt; when idle, see [waking idle sessions](docs/guide.md#waking-idle-sessions) or [Devin Desktop](docs/guide.md#devin-desktop). |
+| Grok CLI | After its next tool call, or when its turn ends; when idle, see [waking idle sessions](docs/guide.md#waking-idle-sessions). |
 
 Unread messages wait in a private local inbox and are delivered at the next
-opportunity. In iTerm2, turn on the [iTerm2 wake](docs/guide.md#iterm2-wake) so
-an idle Antigravity, Devin or Grok session answers without you typing there.
+opportunity.
 
 ## Update and uninstall
 

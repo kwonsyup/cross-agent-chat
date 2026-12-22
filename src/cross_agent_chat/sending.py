@@ -12,12 +12,12 @@ from uuid import uuid4
 from cross_agent_chat import (
     claude_runtime,
     couriers,
-    iterm2_bridge,
     ownership,
     receiving,
     roster,
     tailnet,
     tracking,
+    wake,
     wire,
 )
 from cross_agent_chat import codex as codex_client
@@ -293,7 +293,7 @@ def _send_local_target(
             ) from error
         store.mark(identifier, "TRANSPORT_ACCEPTED")
         if native_unavailable:
-            iterm2_bridge.wake_if_parked(root, target_route, native_wake=False)
+            wake.wake_if_parked(root, target_route, native_wake=False)
         return {
             "schema_version": SCHEMA_VERSION,
             "event_id": identifier,

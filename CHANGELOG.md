@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0 - 2026-12-21
+
+- Idle Antigravity, Devin and Grok sessions wake in any terminal when they run in
+  the tool's shared background service; see "Waking idle sessions" in the guide.
+- Sessions that share one such service are told apart when they send.
+- An Antigravity session keeps working with Cross Agent Chat after Antigravity
+  updates itself.
+
 ## 0.8.0 - 2026-12-21
 
 - Grok CLI sessions can send and receive. Verified with Grok 1.0.116.

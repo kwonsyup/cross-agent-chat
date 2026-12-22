@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, NoReturn, cast
 
-from cross_agent_chat import __version__
+from cross_agent_chat import __version__, agy
 from cross_agent_chat.codex_desktop import (
     native_bootstrap,
     native_bootstrap_context,
@@ -329,6 +329,8 @@ def _mcp_call_tool(
         raw_thread = metadata.get("threadId")
         if isinstance(raw_thread, str):
             thread_id = raw_thread
+    if provider == "agy" and isinstance(metadata, dict):
+        thread_id = agy.conversation_id(metadata)
     if name in MCP_INTERNAL_TOOLS:
         # Internal native lifecycle results are returned verbatim, including
         # private _meta, and every failure is a tool result, not a protocol error.

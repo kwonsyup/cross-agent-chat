@@ -99,7 +99,7 @@ def recipient_owner_identity(
     if libproc.proc_pidpath(pid, path_buffer, len(path_buffer)) <= 0:
         raise ChatError("provider process identity is unavailable")
     uid, start_seconds, start_microseconds = _process_identity_facts(pid)
-    binary = Path(path_buffer.value.decode()).resolve(strict=True)
+    binary = _installed_name(Path(path_buffer.value.decode())).resolve(strict=True)
     if provider == "agy" and binary != _provider_binary("agy"):
         raise ChatError("process does not own the installed Antigravity CLI")
     if provider == "grok" and not grok.is_grok(binary):
@@ -433,9 +433,16 @@ def _hook_invoker_binary(pid: int) -> Path | None:
     if libproc.proc_pidpath(pid, path_buffer, len(path_buffer)) <= 0:
         return None
     try:
-        return Path(path_buffer.value.decode()).resolve(strict=True)
+        return _installed_name(Path(path_buffer.value.decode())).resolve(strict=True)
     except OSError:
         return None
+
+
+def _installed_name(running: Path) -> Path:
+    """Antigravity updates itself by renaming the running program to ``agy.<time>.old``."""
+    if re.fullmatch(r"agy\.\d+\.old", running.name):
+        return running.with_name("agy")
+    return running
 
 
 def nearest_owner(pid: int, owns: Callable[[Path], bool]) -> int | None:
@@ -620,6 +627,19 @@ def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) 
     return selected
 
 
+def _named_sender(root: Path, provider: str, pid: int, session_id: str) -> Route | None:
+    """The session that names itself in a call; several can share one service process."""
+    from cross_agent_chat.wake import in_shared_service
+
+    routes = [r for r in Registry(root).routes() if r.provider == provider and r.pid == pid]
+    for route in routes:
+        if route.session_id == session_id:
+            return route
+    if routes and in_shared_service(routes[0]):
+        raise ChatError(f"exact {provider.capitalize()} sender is unavailable")
+    return None  # a process of its own holds one session, whatever name it started under
+
+
 def authenticate_mcp_sender(
     root: Path, provider: str, parent_pid: int, thread_id: str | None
 ) -> Route:
@@ -630,9 +650,17 @@ def authenticate_mcp_sender(
         if owner is None:
             raise ChatError("exact Antigravity sender is unavailable")
         parent_pid = owner
+        # Conversations in Antigravity's shared server have one process between them.
+        named = None if thread_id is None else _named_sender(root, provider, owner, thread_id)
+        if named is not None:
+            return named
     if provider == "grok":
         owner = nearest_owner(parent_pid, grok.is_grok)
         if owner is None:
             raise ChatError("exact Grok sender is unavailable")
         parent_pid = owner
+        session_id = os.environ.get("GROK_SESSION_ID")
+        named = None if session_id is None else _named_sender(root, provider, owner, session_id)
+        if named is not None:
+            return named
     return authenticate_sender(Registry(root).routes(), provider, parent_pid, thread_id)

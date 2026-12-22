@@ -8,7 +8,15 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Final, cast
 
-from cross_agent_chat import couriers, envelope, external, iterm2_bridge, ownership, roster, wire
+from cross_agent_chat import (
+    couriers,
+    envelope,
+    external,
+    ownership,
+    roster,
+    wake,
+    wire,
+)
 from cross_agent_chat.core import (
     SCHEMA_VERSION,
     ChatError,
@@ -254,7 +262,7 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
             if _keep_in_inbox(root, delivery_route, rejection, event_id, message):
                 couriers._record_transport_receipt(root, delivery_route, accepted)
                 with suppress(ChatError, OSError):
-                    iterm2_bridge.wake_if_parked(root, delivery_route, native_wake=False)
+                    wake.wake_if_parked(root, delivery_route, native_wake=False)
                 return accepted
             return refused(
                 rejection if rejection in FORWARDABLE_PRE_EFFECT_REASONS else REMOTE_COURIER_REFUSAL

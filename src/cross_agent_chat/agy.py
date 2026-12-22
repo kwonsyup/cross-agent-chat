@@ -7,7 +7,10 @@ import os
 import shutil
 from pathlib import Path
 
-from cross_agent_chat import iterm2_bridge
+from cross_agent_chat import (
+    iterm2_bridge,
+    wake,
+)
 from cross_agent_chat.codex import hook_context
 from cross_agent_chat.core import AliasInUse, ChatError, Inbox, Registry, canonical_cwd, valid_uuid
 
@@ -25,6 +28,12 @@ def binary() -> Path:
     if not candidate.is_file() or not os.access(candidate, os.X_OK):
         raise ChatError("installed Antigravity CLI is unavailable")
     return candidate.resolve(strict=True)
+
+
+def conversation_id(metadata: dict[str, object]) -> str | None:
+    """The conversation a tool call belongs to; a subagent's calls belong to its root."""
+    value = metadata.get("antigravity.google/root_conversation_id")
+    return value if isinstance(value, str) else None
 
 
 def owner_pid(pid: int) -> int | None:
@@ -80,9 +89,9 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
             and raw.get("continuationActive") is not True
             and raw.get("terminationReason") not in {"USER_CANCELED", "ERROR"}
         )
-        iterm2_bridge.set_parked(root, route, idle)
+        wake.set_parked(root, route, idle)
         if idle and Inbox(root, route).peek():
-            iterm2_bridge.set_parked(root, route, False)
+            wake.set_parked(root, route, False)
             print(
                 json.dumps({"decision": "continue", "reason": "Check cross-agent-chat inbox"}),
                 flush=True,
@@ -105,7 +114,7 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
         print("{}", flush=True)
         return
     iterm2_bridge.register_pane(root, route)
-    iterm2_bridge.set_parked(root, route, False)
+    wake.set_parked(root, route, False)
     # PostToolUse has no context-injection output. Its lazy registration keeps
     # the original reachable; pending text is retained for PreInvocation.
     if event == "PostToolUse":
