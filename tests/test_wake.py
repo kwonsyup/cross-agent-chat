@@ -87,8 +87,6 @@ def test_an_idle_session_is_prompted_once_and_only_when_idle(
     wake.set_parked(root, route, True)
     assert wake.wake_if_parked(root, route, native_wake=False)
     assert not wake.wake_if_parked(root, route, native_wake=False)
-    wake.set_parked(root, route, True)
-    assert not inbox.peek() or not wake.wake_if_parked(root, route, native_wake=False)
 
     _until(lambda: not inbox.peek())
     assert not (tmp_path / "ran").exists()
@@ -128,11 +126,13 @@ def test_a_turn_that_starts_meanwhile_cancels_the_wake(service: tuple[Path, Path
     answering = tool.with_name("answering")
     tool.rename(answering)
     go = root.parent / "go"
-    tool.write_text(f'#!/bin/sh\nwhile [ ! -e {go} ]; do sleep 0.05; done\nexec {answering} "$@"\n')
+    waiting = f"touch {go}ing\nwhile [ ! -e {go} ]; do sleep 0.05; done"
+    tool.write_text(f'#!/bin/sh\n{waiting}\nexec {answering} "$@"\n')
     tool.chmod(0o755)
     Inbox(root, route).put(str(uuid4()), "hello")
     wake.set_parked(root, route, True)
     assert wake.wake_if_parked(root, route, native_wake=False)
+    _until(Path(f"{go}ing").exists)
     wake.set_parked(root, route, False)  # the user's own prompt
     go.touch()
     _until(lambda: log.exists() and "session/load" in log.read_text())

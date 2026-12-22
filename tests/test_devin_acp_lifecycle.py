@@ -249,7 +249,7 @@ def test_inherited_read_end_cannot_keep_the_engine_writer_alive(
             engine.wait()
         mediator.close()
         if grandchild_file.exists():
-            with suppress(ProcessLookupError, OSError):
+            with suppress(ProcessLookupError, OSError, ValueError):
                 os.kill(int(grandchild_file.read_text().strip()), signal.SIGKILL)
 
 
