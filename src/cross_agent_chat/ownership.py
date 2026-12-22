@@ -630,13 +630,13 @@ def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) 
 
 def _named_sender(root: Path, provider: str, pid: int, session_id: str | None) -> Route | None:
     """The session that names itself in a call; several can share one service process."""
-    from cross_agent_chat.wake import in_shared_service
+    from cross_agent_chat.wake import runs_in_shared_service
 
     routes = [r for r in Registry(root).routes() if r.provider == provider and r.pid == pid]
     for route in routes:
         if route.session_id == session_id:
             return route
-    if routes and in_shared_service(routes[0]):
+    if routes and runs_in_shared_service(routes[0]):
         raise ChatError(f"exact {provider.capitalize()} sender is unavailable")
     return None  # a process of its own holds one session, whatever name it started under
 

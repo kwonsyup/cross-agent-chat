@@ -42,15 +42,20 @@ _SERVICES = {"agy": ("server", "run"), "devin": ("daemon", "run"), "grok": ("age
 _TIMEOUT = 30.0
 
 
-def in_shared_service(route: Route) -> bool:
+def runs_in_shared_service(route: Route) -> bool:
+    """Raises when the process cannot be inspected."""
     from cross_agent_chat.ownership import _darwin_process_argv
 
     service = _SERVICES.get(route.provider)
     if service is None:
         return False
+    argv = _darwin_process_argv(route.pid)
+    return any(tuple(argv[i : i + 2]) == service for i in range(1, len(argv)))
+
+
+def in_shared_service(route: Route) -> bool:
     with suppress(ChatError, OSError):
-        argv = _darwin_process_argv(route.pid)
-        return any(tuple(argv[i : i + 2]) == service for i in range(1, len(argv)))
+        return runs_in_shared_service(route)
     return False
 
 
@@ -76,12 +81,28 @@ def set_parked(root: Path, route: Route, parked: bool) -> None:
 
 
 def _mark(root: Path, route: Route, parked: bool) -> None:
+    """A hook's word on the session. It also cancels a wake that is still on its way."""
     with suppress(OSError, ChatError), state_lock(root, "routes"):
         state = _state(root, route)
-        if state.get("parked") is not parked and Registry(root).current(route):
+        if state.get("parked") is parked and "claim" not in state:
+            return
+        if Registry(root).current(route):
             path = _state_path(root, route)
             path.parent.mkdir(mode=0o700, exist_ok=True)
+            state.pop("claim", None)
             atomic_json(path, {**state, "parked": parked})
+
+
+def _claimed(root: Path, route: Route, claim: str) -> bool:
+    return _state(root, route).get("claim") == claim
+
+
+def _release(root: Path, route: Route, claim: str) -> None:
+    """The session was certainly not prompted: it is idle again unless a hook spoke since."""
+    with suppress(OSError, ChatError), state_lock(root, "routes"):
+        state = _state(root, route)
+        if state.pop("claim", None) == claim:
+            atomic_json(_state_path(root, route), {**state, "parked": True})
 
 
 def forget(root: Path, route: Route) -> None:
@@ -111,16 +132,21 @@ def wake_if_parked(root: Path, route: Route, *, native_wake: bool) -> bool:
             # Claimed before anything is sent: a prompt whose outcome is unknown is never
             # repeated. The message stays unread, so the next turn delivers it regardless.
             atomic_json(
-                _state_path(root, route), {**state, "parked": False, "wake_event": event_id}
+                _state_path(root, route),
+                {**state, "parked": False, "wake_event": event_id, "claim": event_id},
             )
-        worker = subprocess.Popen(
-            # -P: never import from the folder a session happens to work in.
-            [sys.executable, "-P", "-m", __name__, str(root), route.generation],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        try:
+            worker = subprocess.Popen(
+                # -P: never import from the folder a session happens to work in.
+                [sys.executable, "-P", "-m", __name__, str(root), route.generation, event_id],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            _release(root, route, event_id)
+            return False
         threading.Thread(target=worker.wait, daemon=True).start()
         return True
     return False
@@ -130,7 +156,7 @@ def _program(name: str, fallback: Path) -> str:
     return shutil.which(name) or str(fallback)
 
 
-def _join(root: Path, route: Route) -> bool:
+def _join(root: Path, route: Route, claim: str) -> bool:
     """Prompt the open conversation as one more client, and leave once it took the message.
 
     False when it certainly was not prompted.
@@ -139,6 +165,11 @@ def _join(root: Path, route: Route) -> bool:
     def taken() -> bool:
         return not Inbox(root, route).peek()
 
+    def wanted() -> bool:
+        return _claimed(root, route, claim)
+
+    if not wanted():
+        return False
     if route.provider == "agy":
         program = _program("agy", Path.home() / ".local/bin/agy")
         return _through_terminal(
@@ -146,11 +177,13 @@ def _join(root: Path, route: Route) -> bool:
         )
     elif route.provider == "devin":
         program = _program("devin", Path.home() / ".local/bin/devin")
-        return _through_acp([program, "acp", "--process-model=daemon"], route, taken)
+        return _through_acp([program, "acp", "--process-model=daemon"], route, wanted, taken)
     elif route.provider == "grok":
         from cross_agent_chat import grok
 
-        return _through_acp([str(grok.binary()), "agent", "--leader", "stdio"], route, taken)
+        return _through_acp(
+            [str(grok.binary()), "agent", "--leader", "stdio"], route, wanted, taken
+        )
     return False
 
 
@@ -168,7 +201,9 @@ def _ended(process: subprocess.Popen[bytes]) -> Iterator[None]:
             process.wait(timeout=3)
 
 
-def _through_acp(command: list[str], route: Route, taken: Callable[[], bool]) -> bool:
+def _through_acp(
+    command: list[str], route: Route, wanted: Callable[[], bool], taken: Callable[[], bool]
+) -> bool:
     """Load the conversation over the Agent Client Protocol and send one prompt."""
     process = subprocess.Popen(
         command,
@@ -214,7 +249,7 @@ def _through_acp(command: list[str], route: Route, taken: Callable[[], bool]) ->
         if not answered(1):
             return False
         request(2, "session/load", {**session, "cwd": route.cwd, "mcpServers": []})
-        if not answered(2) or taken():  # the user may have started a turn meanwhile
+        if not answered(2) or not wanted():  # a turn may have started meanwhile
             return False
         request(3, "session/prompt", {**session, "prompt": [{"type": "text", "text": CUE}]})
         while time.monotonic() < deadline and not taken():
@@ -253,16 +288,18 @@ def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool
                 os.close(descriptor)
 
 
-def _run(root: Path, generation: str) -> None:
+def _run(root: Path, generation: str, claim: str) -> None:
     for route in Registry(root).routes():
         if route.generation != generation or route.provider not in _SERVICES:
             continue
         prompted = False
         with suppress(OSError, ChatError):
-            prompted = _join(root, route)
-        if not prompted and Inbox(root, route).peek():
-            _mark(root, route, True)  # still idle, so the next message tries again
+            prompted = _join(root, route, claim)
+        if not prompted:
+            _release(root, route, claim)
+            # A message that came meanwhile gets its own try; this one does not repeat.
+            wake_if_parked(root, route, native_wake=False)
 
 
 if __name__ == "__main__":
-    _run(Path(sys.argv[1]), sys.argv[2])
+    _run(Path(sys.argv[1]), *sys.argv[2:])

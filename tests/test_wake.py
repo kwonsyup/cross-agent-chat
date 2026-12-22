@@ -121,6 +121,26 @@ def test_a_wake_that_certainly_failed_is_tried_again_for_the_next_message(
     _until(lambda: wake._state(root, route)["parked"] is True)
 
 
+def test_a_turn_that_starts_meanwhile_cancels_the_wake(service: tuple[Path, Path]) -> None:
+    root, log = service
+    route = _route(root)
+    tool = Path(os.environ["PATH"].split(":")[0]) / "devin"
+    answering = tool.with_name("answering")
+    tool.rename(answering)
+    go = root.parent / "go"
+    tool.write_text(f'#!/bin/sh\nwhile [ ! -e {go} ]; do sleep 0.05; done\nexec {answering} "$@"\n')
+    tool.chmod(0o755)
+    Inbox(root, route).put(str(uuid4()), "hello")
+    wake.set_parked(root, route, True)
+    assert wake.wake_if_parked(root, route, native_wake=False)
+    wake.set_parked(root, route, False)  # the user's own prompt
+    go.touch()
+    _until(lambda: log.exists() and "session/load" in log.read_text())
+    time.sleep(1)
+    assert "session/prompt" not in log.read_text()
+    assert wake._state(root, route)["parked"] is False
+
+
 def test_the_iterm2_helper_never_imports_from_the_project(
     tmp_path: Path, service: tuple[Path, Path]
 ) -> None:
@@ -135,7 +155,7 @@ def test_sessions_sharing_a_process_are_told_apart(
 ) -> None:
     first = _route(tmp_path, provider)
     monkeypatch.setattr(ownership, "nearest_owner", lambda *_args: os.getpid())
-    monkeypatch.setattr(wake, "in_shared_service", lambda _route: True)
+    monkeypatch.setattr(wake, "runs_in_shared_service", lambda _route: True)
 
     monkeypatch.delenv("GROK_SESSION_ID", raising=False)
     with pytest.raises(ChatError, match="sender is unavailable"):  # even with only one known
