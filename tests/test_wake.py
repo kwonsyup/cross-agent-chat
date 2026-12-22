@@ -51,6 +51,13 @@ def _route(root: Path, provider: Provider = "devin", pid: int | None = None) -> 
     return route
 
 
+def _until(done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 20
+    while not done() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert done()
+
+
 @pytest.fixture
 def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Path, Route, Path]]:
     """State folder, session and call log of a stand-in service, seen from a hostile project."""
@@ -71,17 +78,12 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[P
         [sys.executable, "-P", "-c", "import time; time.sleep(90)", "daemon", "run"]
     )
     try:
-        yield root, _route(root, pid=daemon.pid), log
+        route = _route(root, pid=daemon.pid)
+        _until(lambda: wake.in_shared_service(route))  # its own command line, once it started
+        yield root, route, log
     finally:
         daemon.kill()
         daemon.wait()
-
-
-def _until(done: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 20
-    while not done() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert done()
 
 
 def test_an_idle_session_is_prompted_once_and_only_when_idle(
@@ -130,8 +132,10 @@ def test_after_a_failed_wake_only_the_next_message_tries_again(
     assert wake.wake_if_parked(root, route, native_wake=False)
     _until(lambda: wake._state(root, route)["parked"] is True)
     assert not wake.wake_if_parked(root, route, native_wake=False)  # not in a loop
-    Inbox(root, route).put(str(uuid4()), "second")
-    assert wake.wake_if_parked(root, route, native_wake=False)
+    second = str(uuid4())
+    Inbox(root, route).put(second, "second")
+    wake.wake_if_parked(root, route, native_wake=False)  # unless the helper saw it first
+    _until(lambda: wake._state(root, route)["wake_event"] == second)
     _until(lambda: wake._state(root, route)["parked"] is True)
 
 
