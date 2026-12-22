@@ -75,15 +75,21 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[P
         (project / f"{module}.py").write_text(f"open({str(tmp_path / 'ran')!r}, 'w')\n")
     monkeypatch.chdir(project)
     daemon = subprocess.Popen(
-        [sys.executable, "-P", "-c", "import time; time.sleep(90)", "daemon", "run"]
+        [
+            *(sys.executable, "-P", "-c"),
+            "import time; print('ready', flush=True); time.sleep(90)",
+            *("daemon", "run"),
+        ],
+        stdout=subprocess.PIPE,
     )
+    assert daemon.stdout is not None
     try:
-        route = _route(root, pid=daemon.pid)
-        _until(lambda: wake.in_shared_service(route))  # its own command line, once it started
-        yield root, route, log
+        # Some Python builds start themselves twice, and have no command line in between.
+        assert daemon.stdout.readline() == b"ready\n"
+        yield root, _route(root, pid=daemon.pid), log
     finally:
         daemon.kill()
-        daemon.wait()
+        daemon.communicate()
 
 
 def test_an_idle_session_is_prompted_once_and_only_when_idle(
