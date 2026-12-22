@@ -5,6 +5,8 @@
 - Idle Antigravity, Devin and Grok sessions wake in any terminal when they run in
   the tool's shared background service; see "Waking idle sessions" in the guide.
 - Sessions that share one such service are told apart when they send.
+- **Security:** the iTerm2 wake no longer imports Python files from the folder the
+  session works in, where a project could have placed code of its own.
 - An Antigravity session keeps working with Cross Agent Chat after Antigravity
   updates itself.
 

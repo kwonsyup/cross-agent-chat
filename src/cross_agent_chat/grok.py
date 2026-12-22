@@ -109,6 +109,8 @@ def hook(operation: str, device: str, pid: int, state_root_value: str | None) ->
         )
         print(json.dumps(reply), flush=True)
 
-    delivered = Inbox(root, known).drain(emit)
+    # Idle first: a message that arrives after the drain below then finds it so.
     if event == "Stop":
-        wake.set_parked(root, known, not delivered)
+        wake.set_parked(root, known, True)
+    if Inbox(root, known).drain(emit) and event == "Stop":
+        wake.set_parked(root, known, False)

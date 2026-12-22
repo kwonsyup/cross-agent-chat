@@ -440,6 +440,7 @@ def _hook_invoker_binary(pid: int) -> Path | None:
 
 def _installed_name(running: Path) -> Path:
     """Antigravity updates itself by renaming the running program to ``agy.<time>.old``."""
+    # Whoever can put a file beside the installed program could replace that one as well.
     if re.fullmatch(r"agy\.\d+\.old", running.name):
         return running.with_name("agy")
     return running
@@ -627,7 +628,7 @@ def outbound_parent(root: Path, provider: str, pid: int, thread_id: str | None) 
     return selected
 
 
-def _named_sender(root: Path, provider: str, pid: int, session_id: str) -> Route | None:
+def _named_sender(root: Path, provider: str, pid: int, session_id: str | None) -> Route | None:
     """The session that names itself in a call; several can share one service process."""
     from cross_agent_chat.wake import in_shared_service
 
@@ -651,7 +652,7 @@ def authenticate_mcp_sender(
             raise ChatError("exact Antigravity sender is unavailable")
         parent_pid = owner
         # Conversations in Antigravity's shared server have one process between them.
-        named = None if thread_id is None else _named_sender(root, provider, owner, thread_id)
+        named = _named_sender(root, provider, owner, thread_id)
         if named is not None:
             return named
     if provider == "grok":
@@ -659,8 +660,7 @@ def authenticate_mcp_sender(
         if owner is None:
             raise ChatError("exact Grok sender is unavailable")
         parent_pid = owner
-        session_id = os.environ.get("GROK_SESSION_ID")
-        named = None if session_id is None else _named_sender(root, provider, owner, session_id)
+        named = _named_sender(root, provider, owner, os.environ.get("GROK_SESSION_ID"))
         if named is not None:
             return named
     return authenticate_sender(Registry(root).routes(), provider, parent_pid, thread_id)

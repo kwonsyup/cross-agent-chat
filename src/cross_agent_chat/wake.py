@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -32,7 +33,6 @@ from cross_agent_chat.core import (
     Route,
     atomic_json,
     require_private_file,
-    session_key,
     state_lock,
 )
 from cross_agent_chat.iterm2_bridge import CUE
@@ -55,7 +55,7 @@ def in_shared_service(route: Route) -> bool:
 
 
 def _state_path(root: Path, route: Route) -> Path:
-    return root / "idle" / (session_key(route.provider, route.session_id) + ".json")
+    return root / "idle" / f"{route.generation}.json"
 
 
 def _state(root: Path, route: Route) -> dict[str, object]:
@@ -63,7 +63,7 @@ def _state(root: Path, route: Route) -> dict[str, object]:
     with suppress(OSError, ValueError, ChatError):
         require_private_file(path)
         record = json.loads(path.read_bytes())
-        if isinstance(record, dict) and record.get("generation") == route.generation:
+        if isinstance(record, dict):
             return record
     return {}
 
@@ -71,14 +71,17 @@ def _state(root: Path, route: Route) -> dict[str, object]:
 def set_parked(root: Path, route: Route, parked: bool) -> None:
     """Record whether the session just went idle; only an idle one is ever woken."""
     iterm2_bridge.set_parked(root, route, parked)
-    if not in_shared_service(route):
-        return
+    if in_shared_service(route):
+        _mark(root, route, parked)
+
+
+def _mark(root: Path, route: Route, parked: bool) -> None:
     with suppress(OSError, ChatError), state_lock(root, "routes"):
         state = _state(root, route)
         if state.get("parked") is not parked and Registry(root).current(route):
             path = _state_path(root, route)
             path.parent.mkdir(mode=0o700, exist_ok=True)
-            atomic_json(path, {**state, "generation": route.generation, "parked": parked})
+            atomic_json(path, {**state, "parked": parked})
 
 
 def forget(root: Path, route: Route) -> None:
@@ -96,7 +99,7 @@ def wake_if_parked(root: Path, route: Route, *, native_wake: bool) -> bool:
         unread = Inbox(root, route).peek()  # takes the routes lock itself
         if not unread:
             return False
-        event_id = unread[0]["event_id"]
+        event_id = unread[-1]["event_id"]
         with state_lock(root, "routes"):
             state = _state(root, route)
             if (
@@ -110,14 +113,15 @@ def wake_if_parked(root: Path, route: Route, *, native_wake: bool) -> bool:
             atomic_json(
                 _state_path(root, route), {**state, "parked": False, "wake_event": event_id}
             )
-        subprocess.Popen(
-            [sys.executable, "-m", __name__, str(root), route.generation],
+        worker = subprocess.Popen(
+            # -P: never import from the folder a session happens to work in.
+            [sys.executable, "-P", "-m", __name__, str(root), route.generation],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            cwd=route.cwd,
         )
+        threading.Thread(target=worker.wait, daemon=True).start()
         return True
     return False
 
@@ -126,24 +130,28 @@ def _program(name: str, fallback: Path) -> str:
     return shutil.which(name) or str(fallback)
 
 
-def _join(root: Path, route: Route) -> None:
-    """Prompt the open conversation as one more client, and leave once it took the message."""
+def _join(root: Path, route: Route) -> bool:
+    """Prompt the open conversation as one more client, and leave once it took the message.
+
+    False when it certainly was not prompted.
+    """
 
     def taken() -> bool:
         return not Inbox(root, route).peek()
 
     if route.provider == "agy":
         program = _program("agy", Path.home() / ".local/bin/agy")
-        _through_terminal(
+        return _through_terminal(
             [program, "--server", "--conversation", route.session_id, "-i", CUE], route, taken
         )
     elif route.provider == "devin":
         program = _program("devin", Path.home() / ".local/bin/devin")
-        _through_acp([program, "acp", "--process-model=daemon"], route, taken)
+        return _through_acp([program, "acp", "--process-model=daemon"], route, taken)
     elif route.provider == "grok":
         from cross_agent_chat import grok
 
-        _through_acp([str(grok.binary()), "agent", "--leader", "stdio"], route, taken)
+        return _through_acp([str(grok.binary()), "agent", "--leader", "stdio"], route, taken)
+    return False
 
 
 @contextmanager
@@ -160,7 +168,7 @@ def _ended(process: subprocess.Popen[bytes]) -> Iterator[None]:
             process.wait(timeout=3)
 
 
-def _through_acp(command: list[str], route: Route, taken: Callable[[], bool]) -> None:
+def _through_acp(command: list[str], route: Route, taken: Callable[[], bool]) -> bool:
     """Load the conversation over the Agent Client Protocol and send one prompt."""
     process = subprocess.Popen(
         command,
@@ -204,17 +212,18 @@ def _through_acp(command: list[str], route: Route, taken: Callable[[], bool]) ->
     with _ended(process):
         request(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         if not answered(1):
-            return
+            return False
         request(2, "session/load", {**session, "cwd": route.cwd, "mcpServers": []})
-        if not answered(2):
-            return
+        if not answered(2) or taken():  # the user may have started a turn meanwhile
+            return False
         request(3, "session/prompt", {**session, "prompt": [{"type": "text", "text": CUE}]})
         while time.monotonic() < deadline and not taken():
             if select.select([source], [], [], 0.2)[0] and not os.read(source.fileno(), 65536):
-                return
+                break
+    return True
 
 
-def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool]) -> None:
+def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool]) -> bool:
     """Antigravity joins a conversation only from a terminal, so give it a hidden one."""
     controller, terminal = pty.openpty()
     try:
@@ -237,14 +246,23 @@ def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool
                     os.read(controller, 65536)
             os.close(controller)  # output nobody reads would keep it from exiting
             controller = -1
+        return True
     finally:
         for descriptor in (controller, terminal):
             if descriptor >= 0:
                 os.close(descriptor)
 
 
+def _run(root: Path, generation: str) -> None:
+    for route in Registry(root).routes():
+        if route.generation != generation or route.provider not in _SERVICES:
+            continue
+        prompted = False
+        with suppress(OSError, ChatError):
+            prompted = _join(root, route)
+        if not prompted and Inbox(root, route).peek():
+            _mark(root, route, True)  # still idle, so the next message tries again
+
+
 if __name__ == "__main__":
-    state_directory, generation = Path(sys.argv[1]), sys.argv[2]
-    for candidate in Registry(state_directory).routes():
-        if candidate.generation == generation and candidate.provider in _SERVICES:
-            _join(state_directory, candidate)
+    _run(Path(sys.argv[1]), sys.argv[2])
