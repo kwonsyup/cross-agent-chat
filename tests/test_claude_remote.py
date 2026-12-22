@@ -852,7 +852,7 @@ except ClaudeSendMessageUnknownDelivery as error:
         env=environment,
         capture_output=True,
         text=True,
-        timeout=1,
+        timeout=30,  # a blocking open would never return; starting Python may take a while
         check=False,
     )
 

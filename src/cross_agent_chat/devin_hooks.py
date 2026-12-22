@@ -12,7 +12,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
-from cross_agent_chat import couriers, iterm2_bridge, ownership, registration, wire
+from cross_agent_chat import (
+    couriers,
+    iterm2_bridge,
+    ownership,
+    registration,
+    wake,
+    wire,
+)
 from cross_agent_chat.core import (
     SCHEMA_VERSION,
     AliasInUse,
@@ -222,7 +229,7 @@ def unregister_devin(pid: int, state_root_value: str | None) -> None:
             Registry(root).remove(
                 route.provider, route.session_id, route.pid, generation=route.generation
             )
-            iterm2_bridge.forget_pane(root, route)
+            wake.forget(root, route)
             couriers.devin_tool_boundary_path(root, route).unlink(missing_ok=True)
         # A genuinely absent session still gets idempotent cleanup; inside the lock no
         # live current route can exist.
@@ -394,16 +401,16 @@ def devin_stop(pid: int, state_root_value: str | None) -> None:
         # hand the message to that subagent instead of the root.
         print("{}", flush=True)
         return
-    iterm2_bridge.set_parked(root, route, True)
+    wake.set_parked(root, route, True)
     if _drain_devin(root, route, build_stop_callback_payload):
-        iterm2_bridge.set_parked(root, route, False)
+        wake.set_parked(root, route, False)
         return
     messages = _devin_messages(root, route)
     if not messages:
         print("{}", flush=True)
         return
     selected = messages[0]
-    iterm2_bridge.set_parked(root, route, False)
+    wake.set_parked(root, route, False)
     payload = build_stop_callback_payload(selected["event_id"], selected["message"])
     _ack_devin(root, route, [selected])
     print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), flush=True)
@@ -435,7 +442,7 @@ def devin_user_prompt(
     if route is None or not ownership._route_current(root, route):
         return
     iterm2_bridge.register_pane(root, route)
-    iterm2_bridge.set_parked(root, route, False)
+    wake.set_parked(root, route, False)
     if _drain_devin(
         root, route, lambda _event, message: build_user_prompt_callback_payload(message)
     ):

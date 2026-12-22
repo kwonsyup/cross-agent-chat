@@ -74,6 +74,7 @@ def _call(root: Path, route: Route, operation: str, identifier: str) -> bool:
             subprocess.run(
                 [
                     sys.executable,
+                    "-P",  # never import from the folder the session works in
                     "-m",
                     __name__,
                     operation,

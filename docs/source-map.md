@@ -40,6 +40,7 @@ chat_status         tracking
 | `devin`, `devin_hooks`, `devin_acp` | Devin's sender capability, hooks and ACP entry. |
 | `agy` | Antigravity hooks and ACP entry. |
 | `grok` | Grok CLI hooks. |
+| `wake` | Wakes an idle session through its tool's shared service, else through iTerm2. |
 | `iterm2_bridge` | Optional wake cue for a parked iTerm2 pane. |
 
 ## Messaging

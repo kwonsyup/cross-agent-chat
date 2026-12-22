@@ -733,10 +733,10 @@ class Registry:
                 atomic_json(path, records)
             else:
                 path.unlink(missing_ok=True)
-        self._prune_owner_anchors(routes)
+        self._prune_generations(routes)
 
-    def _prune_owner_anchors(self, retained: list[Route]) -> None:
-        """Drop image anchors whose generation no registry entry still owns."""
+    def _prune_generations(self, retained: list[Route]) -> None:
+        """Drop image anchors and idle marks whose generation no registry entry still owns."""
         generations = {item.generation for item in retained}
         try:
             entries = list(self.root.iterdir())
@@ -747,6 +747,10 @@ class Registry:
             if match is not None and match.group(1) not in generations:
                 with suppress(OSError):
                     entry.unlink()
+        for mark in (self.root / "idle").glob("*.json"):
+            if mark.stem not in generations:
+                with suppress(OSError):
+                    mark.unlink()
 
     def _publish_owner_anchor(self, route: Route, anchor: dict[str, object] | None) -> None:
         """Write an image anchor inside the routes lock, before the route.
@@ -931,7 +935,7 @@ class Registry:
             if len(retained) != len(existing):
                 self._write(retained)
             else:
-                self._prune_owner_anchors(retained)
+                self._prune_generations(retained)
             return retained
 
 

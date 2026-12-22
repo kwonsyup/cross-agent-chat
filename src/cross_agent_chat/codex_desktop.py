@@ -11,7 +11,12 @@ import tomllib
 from pathlib import Path
 from typing import Final, cast
 
-from cross_agent_chat import hook_io, iterm2_bridge, ownership, wire
+from cross_agent_chat import (
+    hook_io,
+    ownership,
+    wake,
+    wire,
+)
 from cross_agent_chat.codex import native_account_digest
 from cross_agent_chat.core import (
     SCHEMA_VERSION,
@@ -97,7 +102,7 @@ def native_startup(
     if len(candidates) != 1 or not ownership._route_current(root, candidates[0]):
         return {}
     route = candidates[0]
-    iterm2_bridge.set_parked(root, route, False)
+    wake.set_parked(root, route, False)
     base = (
         native_bootstrap_context(root, route, "UserPromptSubmit")
         if _native_desktop_route(root, route)

@@ -111,7 +111,9 @@ def _feed(proc: subprocess.Popen[bytes], payload: bytes) -> None:
 
 
 def _engine_pid(path: Path, timeout: float = 15.0) -> int:
-    assert _until(path.exists, timeout), "fixture engine did not report its pid"
+    # The file exists a moment before its content does.
+    written = _until(lambda: path.exists() and bool(path.read_text().strip()), timeout)
+    assert written, "fixture engine did not report its pid"
     return int(path.read_text().strip())
 
 
@@ -249,7 +251,7 @@ def test_inherited_read_end_cannot_keep_the_engine_writer_alive(
             engine.wait()
         mediator.close()
         if grandchild_file.exists():
-            with suppress(ProcessLookupError, OSError):
+            with suppress(ProcessLookupError, OSError, ValueError):
                 os.kill(int(grandchild_file.read_text().strip()), signal.SIGKILL)
 
 

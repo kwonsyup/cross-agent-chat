@@ -173,3 +173,29 @@ def test_late_lazy_hook_cannot_replace_new_account(tmp_path: Path) -> None:
     with pytest.raises(AliasInUse):
         registry.upsert_or_reuse_live_owner(route(700001))
     assert registry.bound_alias("terminal") == current
+
+
+def test_a_session_survives_antigravity_updating_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The update renames the program that is still running; its owner must stay the same."""
+    installed = tmp_path / "agy"
+    installed.write_bytes(b"new")
+    renamed = tmp_path / "agy.1797924287829869000.old"
+    renamed.write_bytes(b"running")
+
+    class Library:
+        path = installed
+
+        def proc_pidpath(self, _pid: int, buffer: Any, _size: int) -> int:
+            buffer.value = os.fsencode(self.path)
+            return len(buffer.value)
+
+    library = Library()
+    monkeypatch.setattr("cross_agent_chat.ownership.ctypes.CDLL", lambda _name: library)
+    before = ownership._hook_invoker_binary(1)
+    library.path = renamed
+    assert ownership._hook_invoker_binary(1) == before == installed.resolve()
+    library.path = tmp_path / "agy.backup.old"
+    library.path.write_bytes(b"other")
+    assert ownership._hook_invoker_binary(1) == library.path.resolve()

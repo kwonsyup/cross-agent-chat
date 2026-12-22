@@ -20,7 +20,7 @@ session starts inherit `CAC_ALIAS` but register without it.
 
 ## Custom provider profiles
 
-Setup uses `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when they are set:
+Setup uses `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GROK_HOME` when they are set:
 
 ```sh
 CODEX_HOME=~/.codex-work CLAUDE_CONFIG_DIR=~/.claude-work cross-agent-chat setup --yes
@@ -29,10 +29,27 @@ CODEX_HOME=~/.codex-work CLAUDE_CONFIG_DIR=~/.claude-work cross-agent-chat setup
 `--provider NAME` (repeatable) limits setup to the named providers. Providers
 recorded by an earlier install are kept.
 
-## iTerm2 wake
+## Waking idle sessions
 
-When unread mail has no other way to wake an idle terminal session, the bridge
-can type the cue `Check cross-agent-chat inbox` into that exact pane. It first
+Claude Code and Codex wake by themselves. Antigravity, Devin and Grok do when
+their sessions run in the tool's own shared background service: Cross Agent Chat
+then joins the conversation as one more client and prompts it. This works in any
+terminal and leaves a draft you are typing alone. Turn the service on in the
+tool's settings; it applies to sessions you open afterwards:
+
+| Tool | Setting |
+| --- | --- |
+| Antigravity | `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json`, or **Shared Server** in `/config` |
+| Devin | `"process_model": "daemon"` in `~/.config/devin/config.json` |
+| Grok | `use_leader = true` under `[cli]` in `~/.grok/config.toml` |
+
+A session can then outlive its window. In particular, stopping the `devin`
+process no longer stops its work, and an Antigravity conversation stays listed,
+and can be woken, until `agy server stop`.
+
+### iTerm2 wake
+
+For sessions outside a shared service, the bridge can type the cue `Check cross-agent-chat inbox` into that exact pane. It first
 checks the pane, the provider process, the foreground job and that the prompt
 is empty. Enable iTerm2's Python API, then:
 

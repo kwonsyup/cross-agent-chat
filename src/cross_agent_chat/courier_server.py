@@ -19,8 +19,8 @@ from cross_agent_chat import (
     codex_desktop,
     couriers,
     devin,
-    iterm2_bridge,
     ownership,
+    wake,
     wire,
 )
 from cross_agent_chat.claude_runtime import COURIER_ENV_KEYS
@@ -396,17 +396,13 @@ class _CourierServer:
                 self.accept_lock.release()
 
     def wake_parked_pane(self) -> None:
-        if (
-            self.courier is None
-            or self.courier.inbox is None
-            or not iterm2_bridge.pane_identity(self.root, self.route)
-        ):
+        if self.courier is None or self.courier.inbox is None:
             return
         native_wake = (self.daemon_ingress is not None and self.daemon_ingress.available) or (
             self.route.provider in {"agy", "devin"}
             and devin.acp_host_observed(self.root, self.route)
         )
-        iterm2_bridge.wake_if_parked(self.root, self.route, native_wake=native_wake)
+        wake.wake_if_parked(self.root, self.route, native_wake=native_wake)
 
     # --- Requests. Each returns its reply, or None to close without one.
 
