@@ -104,10 +104,13 @@ def test_atomic_retry_ttl_and_concurrent_writers(
     assert event + "-message" not in inbox.path.read_text()
     with pytest.raises(ChatError, match="conflicts"):
         inbox.put(event, "other")
+    unread = inbox.peek()[0]
     later = time.time() + Inbox.ttl_seconds + 1
     monkeypatch.setattr(time, "time", lambda: later)
     assert not inbox.peek()
-    assert not inbox.path.read_bytes()
+    # The text is gone, but status can still say nobody read it.
+    assert unread["message"] not in inbox.path.read_text()
+    assert inbox.inspect(unread["event_id"])["event_state"] == "expired"
 
 
 def test_child_chat_send_and_return_to_parent(
@@ -381,7 +384,9 @@ def test_registration_flag_overrides_environment_without_stealing_parent(
     # still lists the process itself, so the session keeps its alias.
     resumed = str(uuid4())
     monkeypatch.setattr(
-        runtime, "hook_input", lambda _: {"session_id": resumed, "cwd": str(tmp_path)}
+        runtime,
+        "hook_input",
+        lambda _: {"session_id": resumed, "cwd": str(tmp_path), "source": "resume"},
     )
     monkeypatch.setattr(claude_runtime, "session_of_process", lambda _pid: {"name": "listed"})
     run()

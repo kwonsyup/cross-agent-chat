@@ -626,9 +626,43 @@ def registration_lock(root: Path, key: str) -> AbstractContextManager[None]:
 def remove_retired_locks(root: Path) -> None:
     """Delete the per-session registration locks that releases before 0.6.8 left behind."""
     for path in root.glob(".register-*.lock"):
-        if re.fullmatch(r"\.register-[0-9a-f]{64}\.lock", path.name):
-            with suppress(OSError):
-                path.unlink()
+        if re.fullmatch(r"\.register-[0-9a-f]{64}\.lock", path.name) is None:
+            continue
+        with suppress(OSError), path.open("w") as handle:
+            # A hook of the old release may still hold it; the next update removes it.
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path.unlink()
+
+
+class KnownBrokers:
+    """Tailnet nodes that have ever answered as a Cross Agent Chat Mac.
+
+    A device that does not answer is ignored when choosing a recipient by name only
+    if it never ran Cross Agent Chat. One that did may be restarting and could hold a
+    session with the same name, so it keeps discovery incomplete.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.path = root / "known-brokers.json"
+
+    def nodes(self) -> set[str]:
+        if not self.path.exists():
+            return set()
+        require_private_file(self.path)
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ChatError("known broker list is invalid") from error
+        if not isinstance(raw, list) or not all(isinstance(node, str) for node in raw):
+            raise ChatError("known broker list is invalid")
+        return set(raw)
+
+    def add(self, nodes: set[str]) -> None:
+        if nodes <= self.nodes():
+            return
+        with state_lock(self.root, "known-brokers"):
+            atomic_json(self.path, sorted(self.nodes() | nodes))
 
 
 class Registry:
@@ -925,12 +959,27 @@ class Inbox:
         require_private_file(self.path)
         try:
             rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()]
-            keep = [row for row in rows if row["created"] > time.time() - self.ttl_seconds]
+            keep = [row for row in map(self._aged, rows) if row is not None]
         except (ValueError, KeyError, TypeError) as error:
             raise ChatError("local inbox is invalid") from error
-        if prune and len(keep) != len(rows):
+        if prune and keep != rows:
             self._write(keep)
         return keep
+
+    def _aged(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """Drop an old row, but remember that an unread message expired undelivered."""
+        age = time.time() - row["created"]
+        if age < self.ttl_seconds:
+            return row
+        unread = "message" in row or "pinned_message" in row
+        if (unread or row.get("expired")) and age < RECEIPT_RETENTION_SECONDS:
+            return {
+                "created": row["created"],
+                "digest": row["digest"],
+                "event_id": row["event_id"],
+                "expired": True,
+            }
+        return None
 
     def has_unread_locked(self) -> bool:
         return any("message" in row for row in self._read())
@@ -1023,6 +1072,8 @@ class Inbox:
                 "event_state": "unseen"
                 if match is None
                 or match.get("generation", self.route.generation) != self.route.generation
+                else "expired"
+                if match.get("expired")
                 else "pending"
                 if self._body_key(match) is not None
                 else "pre_effect_rejected"

@@ -8,13 +8,15 @@
 - Child sessions can send through their parent whichever way Claude Code was
   installed; before, only the native installer was recognised.
 - Listing peers no longer waits on tailnet devices that are not Macs, and a Mac
-  that does not run Cross Agent Chat no longer makes discovery incomplete.
+  that never ran Cross Agent Chat no longer makes discovery incomplete.
 - When discovery is incomplete, `unanswered` names the Macs and sessions that
   did not answer.
 - Peers that use `CAC_ALIAS` show their Claude session name as `title`, and so
   do the messages they send.
 - Updating removes old releases that no running session uses, and the lock
   files that accumulated one per session.
+- `chat_status` says `expired` for a message nobody read within seven days,
+  instead of calling it handed off.
 - `doctor` and setup give one short next step.
 
 ## 0.6.7 - 2026-12-16

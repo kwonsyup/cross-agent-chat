@@ -621,6 +621,7 @@ def _external_call_tool(
             rows = cast(list[dict[str, str]], result["peers"])
             rows = [row for row in rows if row["handle"] in source.allowed_recipients]
             result["peers"] = rows
+            result.pop("unanswered", None)  # names devices outside this endpoint's scope
         if exact_query is not None:
             # Search completeness and counts must describe only this
             # endpoint's authorized recipient scope. Owner-wide endpoints use

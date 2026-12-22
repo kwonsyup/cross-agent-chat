@@ -81,6 +81,7 @@ from cross_agent_chat.core import (
     Intent,
     IntentStatus,
     IntentStore,
+    KnownBrokers,
     Provider,
     Registry,
     Route,
@@ -1537,9 +1538,12 @@ def register(
             try:
                 exact_agent(session_id, cast(str, raw["cwd"]))
             except ClaudeAgentUnlisted:
-                # On /resume this hook runs before Claude's listing shows the resumed
-                # session. A process Claude lists at all is no hidden child.
-                if claude_runtime.session_of_process(pid) is None:
+                # On /resume and /clear this hook runs before Claude's listing shows the
+                # new session. A process Claude lists at all is then no hidden child.
+                if (
+                    raw.get("source") not in {"resume", "clear"}
+                    or claude_runtime.session_of_process(pid) is None
+                ):
                     return None
     shared_hook = False
     if provider == "codex":
@@ -4170,6 +4174,7 @@ def _remote_discovery(
     include_devin: bool = True,
     include_external: bool = False,
     include_current_boundary: bool = False,
+    root: Path | None = None,
     identity: TailnetIdentity | None = None,
     unanswered: list[str] | None = None,
 ) -> tuple[list[Target], bool]:
@@ -4179,6 +4184,9 @@ def _remote_discovery(
     if identity is None or not identity.peers:
         return [], False
     unverified = identity.unverified
+    known = KnownBrokers(state_root() if root is None else root)
+    ran_here = known.nodes()
+    answered: set[str] = set()
     targets: list[Target] = []
     deadline = time.monotonic() + REMOTE_DISCOVERY_TIMEOUT_SECONDS
     workers = ThreadPoolExecutor(max_workers=min(16, len(identity.peers)))
@@ -4189,9 +4197,9 @@ def _remote_discovery(
         metadata["include_current_boundary"] = True
 
     def node_targets(node_id: str, address: str) -> tuple[list[Target], bool]:
-        if node_id in unverified and not _broker_is_reachable(address):
+        if node_id in unverified - ran_here and not _broker_is_reachable(address):
             return [], True
-        return _remote_node_targets(
+        found, complete = _remote_node_targets(
             address,
             deadline,
             include_delivery_mode=include_delivery_mode,
@@ -4201,6 +4209,9 @@ def _remote_discovery(
             **_external_option(include_external),
             node_id=node_id,
         )
+        if found or complete:
+            answered.add(node_id)
+        return found, complete
 
     futures = {
         workers.submit(node_targets, node_id, address): node_id
@@ -4213,7 +4224,7 @@ def _remote_discovery(
                 try:
                     discovered, node_complete = future.result()
                 except BrokerNotRunning:
-                    discovered, node_complete = [], True  # that Mac has no peers
+                    discovered, node_complete = [], futures[future] not in ran_here
                 except ChatError:
                     # A per-node refusal (e.g. a broker at capacity) still leaves discovery
                     # incomplete; the reason only matters on the exact-token send path.
@@ -4227,6 +4238,7 @@ def _remote_discovery(
         for future in futures:
             future.cancel()
         workers.shutdown(wait=False, cancel_futures=True)
+    known.add(answered)
     if unanswered is not None:
         unanswered.extend(
             sorted(identity.names.get(node, identity.peers[node]) for node in pending)
@@ -5106,7 +5118,10 @@ def send(
         )
     unanswered: list[str] = []
     remote, remote_complete = _remote_discovery(
-        include_title=True, unanswered=unanswered, **_external_option(include_external)
+        root=root,
+        include_title=True,
+        unanswered=unanswered,
+        **_external_option(include_external),
     )
     if not remote_complete:
         missing = f" ({', '.join(unanswered)} did not fully answer)" if unanswered else ""
@@ -5788,7 +5803,13 @@ def _devin_display_title(key: str) -> str:
 
 def peer_title_metadata(items: list[dict[str, str]]) -> dict[str, object]:
     """Report whether title search covered every provider that exposes titles."""
-    candidates = [item for item in items if item.get("provider") in {"codex", "external"}]
+    candidates = [
+        item
+        for item in items
+        if item.get("provider") in {"codex", "external"}
+        # An unaliased Claude session carries its name in the alias itself.
+        or (item.get("provider") == "claude" and not item["alias"].startswith("claude@"))
+    ]
     missing = sum(not item.get("title") for item in candidates)
     return {
         "status": "complete" if missing == 0 else "incomplete",
@@ -5843,6 +5864,7 @@ def peers(
                     if not internal or include_current_boundary
                     else {}
                 ),
+                root=root,
                 identity=identity,
                 unanswered=unanswered,
                 **_external_option(include_external),
@@ -6460,7 +6482,7 @@ INSPECT_TIMEOUT_SECONDS: Final = 1.0
 ReceivingObserver = Literal["original_courier", "native_helper"]
 
 _COURIER_EVENT_STATES: Final = frozenset(
-    {"pending", "handed_off", "unseen", "no_courier_queue", "pre_effect_rejected"}
+    {"pending", "handed_off", "unseen", "expired", "no_courier_queue", "pre_effect_rejected"}
 )
 # The failure tokens a remote inspect answer may carry; the requester maps each
 # to its own prose, so a peer can never inject body text into a status read.
@@ -6722,6 +6744,9 @@ def _receiving_state_observation(
             "whether the provider took custody or the original session consumed "
             f"the event; {_RECEIVER_CHECK_ACTION}"
         )
+    elif state == "expired":
+        observation["stage"] = "expired"
+        observation["detail"] = "nobody read the message within seven days, so it was deleted"
     elif state == "unseen":
         observation["stage"] = "unknown"
         observation["reason"] = "no_courier_record"
@@ -7425,13 +7450,16 @@ def _installed_claude_caller(pid: int) -> bool:
         return False
     try:
         home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-        installed = home / ".local/bin/claude"
-        binary = (
-            installed.resolve(strict=True) if installed.exists() else claude_runtime.claude_binary()
+        # Fixed places only: PATH and other variables belong to the caller.
+        installs = (
+            home / ".local/bin/claude",
+            Path("/opt/homebrew/bin/claude"),
+            Path("/usr/local/bin/claude"),
         )
+        binary = next(path for path in installs if path.exists()).resolve(strict=True)
         image = binary.stat()
         return invoker == binary and _owner_image_vnode(pid) == (image.st_dev, image.st_ino)
-    except (ChatError, KeyError, OSError, RuntimeError):
+    except (ChatError, KeyError, OSError, RuntimeError, StopIteration):
         return False
 
 

@@ -12,14 +12,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 from unittest import mock
 from uuid import uuid4
 
 import pytest
 
 import cross_agent_chat.tailnet_broker as tailnet_broker_module
-from cross_agent_chat import __version__, runtime
+from cross_agent_chat import __version__, runtime, tailnet
 from cross_agent_chat.cli import parser
 from cross_agent_chat.core import (
     MAX_MESSAGE_BYTES,
@@ -3387,7 +3387,6 @@ def test_cli_has_private_tailnet_broker_entrypoint(tmp_path: Path) -> None:
 def test_launchd_path_prefers_installed_standalone_tailscale(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cross_agent_chat import tailnet
 
     standalone, gui = tmp_path / "standalone", tmp_path / "gui"
     for binary in (standalone, gui):
@@ -3402,7 +3401,6 @@ def test_launchd_path_prefers_installed_standalone_tailscale(
 def test_unavailable_status_uses_only_exact_previously_validated_interface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from cross_agent_chat import tailnet
 
     monkeypatch.setattr(tailnet, "_status_output", lambda: None)
     monkeypatch.setenv("CROSS_AGENT_CHAT_TAILNET_ADDRESS", "100.64.0.13")
@@ -4226,3 +4224,30 @@ def test_remote_queue_full_preserves_old_and_current_provider_wording(
     }
     monkeypatch.setattr(runtime, "request_socket", lambda *_args, **_kwargs: response)
     assert receive_remote(tmp_path, envelope, "100.64.0.11") == response
+
+
+def test_a_silent_mac_that_ran_cac_before_still_blocks_sending_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its broker may only be restarting and could hold a session of the same name."""
+    identity = tailnet.TailnetIdentity(
+        self_node_id="nSelfCNTRL",
+        peers={"nPhoneCNTRL": "100.64.0.8", "nStudioCNTRL": "100.64.0.9"},
+        names={"nPhoneCNTRL": "phone", "nStudioCNTRL": "studio"},
+        unverified=frozenset({"nPhoneCNTRL"}),
+    )
+
+    def refused(*_args: object, **_kwargs: object) -> NoReturn:
+        raise runtime.BrokerNotRunning("not running")
+
+    monkeypatch.setattr(runtime, "_broker_is_reachable", lambda _address: False)
+    monkeypatch.setattr(runtime, "_remote_node_targets", refused)
+    silent: list[str] = []
+    assert runtime._remote_discovery(root=tmp_path, identity=identity, unanswered=silent)[1]
+    assert silent == []
+
+    monkeypatch.setattr(runtime, "_remote_node_targets", lambda *_a, **_k: ([], True))
+    runtime._remote_discovery(root=tmp_path, identity=identity)
+    monkeypatch.setattr(runtime, "_remote_node_targets", refused)
+    assert not runtime._remote_discovery(root=tmp_path, identity=identity, unanswered=silent)[1]
+    assert silent == ["studio"]

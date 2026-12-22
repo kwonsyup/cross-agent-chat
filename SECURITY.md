@@ -51,7 +51,7 @@ perimeter to your own machines.
 
 | What | Where | Contents |
 | --- | --- | --- |
-| Unread messages | `~/.local/state/cross-agent-chat/inbox/*.jsonl` (`0600`) | Message text until handed to the provider, then only event ID and digest. Pruned after seven days on next access. |
+| Unread messages | `~/.local/state/cross-agent-chat/inbox/*.jsonl` (`0600`) | Message text until handed to the provider or for seven days, then only event ID and digest. |
 | Routes, intents, receipts | `~/.local/state/cross-agent-chat/` | Metadata and payload digests, no message bodies. |
 | Configuration backups | `~/.cache/cross-agent-chat/backups/` (`0700`) | Whole copies of edited provider files, **including any secrets in them**. Removed when the last profile is uninstalled. |
 | Claude delivery file | a fresh `0700` directory under `$TMPDIR` | The message body for one send, removed when it finishes. |
