@@ -296,7 +296,7 @@ def _stub_peer_discovery(monkeypatch: pytest.MonkeyPatch, targets: list[Target])
         "cross_agent_chat.roster._local_discovery", lambda *_args, **_kwargs: (targets, True)
     )
     monkeypatch.setattr("cross_agent_chat.tailnet.tailnet_identity", lambda: None)
-    monkeypatch.setattr("cross_agent_chat.tailnet.tailscale_binary", lambda: None)
+    monkeypatch.setattr("cross_agent_chat.tailnet.tailscale_is_absent", lambda: True)
     monkeypatch.setattr(
         "cross_agent_chat.roster._with_session_titles",
         lambda _root, found, _deadline: found,

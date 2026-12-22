@@ -309,19 +309,26 @@ def test_a_failed_contact_record_never_breaks_an_exact_lookup(
 
 
 @pytest.mark.parametrize(
-    ("installed", "known", "complete"),
-    [(False, False, True), (False, True, False), (True, False, False)],
+    ("installed", "address", "known", "complete"),
+    [
+        (False, "10.0.0.5", False, True),
+        (False, "10.0.0.5", True, False),
+        (False, "100.64.0.13", False, False),  # Tailscale installed somewhere unusual
+        (True, "10.0.0.5", False, False),
+    ],
 )
 def test_one_mac_without_tailscale_can_send_by_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     installed: bool,
+    address: str,
     known: bool,
     complete: bool,
 ) -> None:
     binary = Path("/fixture/tailscale") if installed else None
     monkeypatch.setattr(tailnet, "tailnet_identity", lambda: None)
     monkeypatch.setattr(tailnet, "tailscale_binary", lambda: binary)
+    monkeypatch.setattr(tailnet, "_ifconfig_output", lambda: f"utun4: flags\n  inet {address}\n")
     if known:
         KnownBrokers(tmp_path).add("nMac")
 

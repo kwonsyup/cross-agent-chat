@@ -604,7 +604,7 @@ def _remote_discovery(
     known = KnownBrokers(root)
     if identity is None:
         # Without Tailscale there is only this Mac. Stopped or failing, it hides the others.
-        alone = tailnet.tailscale_binary() is None and not known.nodes()
+        alone = tailnet.tailscale_is_absent() and not known.nodes()
         if not alone and unanswered is not None:
             unanswered.append("other Macs (Tailscale is not running)")
         return [], alone
