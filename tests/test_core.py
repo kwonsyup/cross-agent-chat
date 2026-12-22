@@ -21,6 +21,7 @@ from typing import cast
 from uuid import uuid4
 
 import pytest
+from support import begin, local_target, remote_targets
 
 from cross_agent_chat import (
     codex,
@@ -61,7 +62,6 @@ from cross_agent_chat.roster import (
     REMOTE_DISCOVERY_TIMEOUT_SECONDS,
     Target,
     _local_discovery,
-    _local_target,
     local_targets,
     sender_readiness,
 )
@@ -535,7 +535,7 @@ def test_event_status_reads_only_an_exact_source_owned_intent(
     source = route(tmp_path, project="source", pid=os.getpid())
     target = route(tmp_path, project="target", pid=os.getpid())
     store = IntentStore(root)
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     before = store.path.read_bytes()
     monkeypatch.setattr("cross_agent_chat.ownership._route_current", lambda *_: True)
 
@@ -762,7 +762,8 @@ def test_intent_store_never_persists_message_body(tmp_path: Path) -> None:
     store = IntentStore(tmp_path / "state")
     source = route(tmp_path, project="source")
     target = route(tmp_path)
-    event_id = store.begin(
+    event_id = begin(
+        store,
         source,
         target,
         source_alias=source.alias,
@@ -783,23 +784,23 @@ def test_pending_intent_blocks_a_second_send_but_unknown_quarantines_only_its_ev
     source = route(tmp_path, project="source")
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
-    store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
 
     with pytest.raises(ChatError, match="unresolved"):
-        store.begin(source, target, source_alias=source.alias, payload_digest="b" * 64)
+        begin(store, source, target, source_alias=source.alias, payload_digest="b" * 64)
 
     authorized = IntentStore(tmp_path / "authorized-state")
-    authorized_event = authorized.begin(
-        source, target, source_alias=source.alias, payload_digest="a" * 64
+    authorized_event = begin(
+        authorized, source, target, source_alias=source.alias, payload_digest="a" * 64
     )
     authorized.mark(authorized_event, "REMOTE_AUTHORIZED")
     with pytest.raises(ChatError, match="unresolved"):
-        authorized.begin(source, target, source_alias=source.alias, payload_digest="b" * 64)
+        begin(authorized, source, target, source_alias=source.alias, payload_digest="b" * 64)
 
     other = IntentStore(tmp_path / "other-state")
-    event_id = other.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(other, source, target, source_alias=source.alias, payload_digest="a" * 64)
     other.mark(event_id, "UNKNOWN_DELIVERY")
-    fresh_event = other.begin(source, target, source_alias=source.alias, payload_digest="b" * 64)
+    fresh_event = begin(other, source, target, source_alias=source.alias, payload_digest="b" * 64)
 
     assert fresh_event != event_id
     assert other.intent_for_source(
@@ -814,7 +815,8 @@ def test_unknown_event_id_cannot_be_reused_for_a_fresh_delivery(tmp_path: Path) 
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
     event_id = str(uuid4())
-    store.begin(
+    begin(
+        store,
         source,
         target,
         source_alias=source.alias,
@@ -825,7 +827,8 @@ def test_unknown_event_id_cannot_be_reused_for_a_fresh_delivery(tmp_path: Path) 
     before = store.path.read_bytes()
 
     with pytest.raises(ChatError, match="event id is unavailable"):
-        store.begin(
+        begin(
+            store,
             source,
             target,
             source_alias=source.alias,
@@ -840,11 +843,11 @@ def test_pre_effect_rejection_does_not_block_fresh_intent(tmp_path: Path) -> Non
     source = route(tmp_path, project="source")
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
 
     store.mark(event_id, "PRE_EFFECT_REJECTED")
 
-    assert store.begin(source, target, source_alias=source.alias, payload_digest="b" * 64)
+    assert begin(store, source, target, source_alias=source.alias, payload_digest="b" * 64)
 
 
 def test_another_sessions_in_flight_send_does_not_block_a_distinct_event(
@@ -859,12 +862,12 @@ def test_another_sessions_in_flight_send_does_not_block_a_distinct_event(
     second_source = route(tmp_path, project="lane-w")
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
-    first_event = store.begin(
-        first_source, target, source_alias=first_source.alias, payload_digest="a" * 64
+    first_event = begin(
+        store, first_source, target, source_alias=first_source.alias, payload_digest="a" * 64
     )
 
-    second_event = store.begin(
-        second_source, target, source_alias=second_source.alias, payload_digest="b" * 64
+    second_event = begin(
+        store, second_source, target, source_alias=second_source.alias, payload_digest="b" * 64
     )
 
     assert second_event != first_event
@@ -891,12 +894,12 @@ def test_same_sender_second_send_to_same_target_is_refused_with_event_guidance(
     source = route(tmp_path, project="source")
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     if status != "PENDING":
         store.mark(event_id, status)
 
     with pytest.raises(ChatError, match="unresolved delivery intent") as caught:
-        store.begin(source, target, source_alias=source.alias, payload_digest="b" * 64)
+        begin(store, source, target, source_alias=source.alias, payload_digest="b" * 64)
 
     message = str(caught.value)
     assert event_id in message
@@ -920,10 +923,10 @@ def test_restarted_generation_of_one_session_is_still_the_same_sender(
     assert restarted.generation != previous.generation
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
-    event_id = store.begin(previous, target, source_alias=previous.alias, payload_digest="a" * 64)
+    event_id = begin(store, previous, target, source_alias=previous.alias, payload_digest="a" * 64)
 
     with pytest.raises(ChatError, match="unresolved delivery intent") as caught:
-        store.begin(restarted, target, source_alias=restarted.alias, payload_digest="b" * 64)
+        begin(store, restarted, target, source_alias=restarted.alias, payload_digest="b" * 64)
 
     assert event_id in str(caught.value)
     assert [item.event_id for item in store.intents()] == [event_id]
@@ -938,11 +941,11 @@ def test_aged_unresolved_intent_refusal_points_at_owner_resolve(tmp_path: Path) 
     source = route(tmp_path, project="source")
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     _backdate_intent(store, event_id, ABANDONED_INTENT_SECONDS + 60)
 
     with pytest.raises(ChatError, match="unresolved delivery intent") as caught:
-        store.begin(source, target, source_alias=source.alias, payload_digest="b" * 64)
+        begin(store, source, target, source_alias=source.alias, payload_digest="b" * 64)
 
     message = str(caught.value)
     assert event_id in message
@@ -968,11 +971,11 @@ def test_remote_authorization_claims_exactly_one_row_among_same_target_sends(
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
     target_key = session_key(target.provider, target.session_id)
-    first_event = store.begin(
-        first_source, target, source_alias=first_source.alias, payload_digest="a" * 64
+    first_event = begin(
+        store, first_source, target, source_alias=first_source.alias, payload_digest="a" * 64
     )
-    second_event = store.begin(
-        second_source, target, source_alias=second_source.alias, payload_digest="b" * 64
+    second_event = begin(
+        store, second_source, target, source_alias=second_source.alias, payload_digest="b" * 64
     )
     first_claim = {
         "event_id": first_event,
@@ -1016,7 +1019,7 @@ def test_an_exact_frame_replay_dedupes_but_a_new_send_is_a_new_attempt(
     source = route(tmp_path, project="source")
     target = route(tmp_path)
     store = IntentStore(tmp_path / "state")
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     claim = {
         "event_id": event_id,
         "source_generation": source.generation,
@@ -1031,7 +1034,8 @@ def test_an_exact_frame_replay_dedupes_but_a_new_send_is_a_new_attempt(
     assert store.claim_remote_authorization(**claim)
     assert not store.claim_remote_authorization(**claim)
     with pytest.raises(ChatError, match="event id is unavailable"):
-        store.begin(
+        begin(
+            store,
             source,
             target,
             source_alias=source.alias,
@@ -1043,12 +1047,12 @@ def test_an_exact_frame_replay_dedupes_but_a_new_send_is_a_new_attempt(
     # A repeated chat_send gets no such dedup: even the identical body is a new
     # attempt, refused by the pair gate while the first is unresolved.
     with pytest.raises(ChatError, match="unresolved delivery intent"):
-        store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+        begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
 
     # Once the first outcome is recorded uncertain, a second event for the same body
     # can be minted. The store records a new attempt; it does not authorize one.
     store.mark(event_id, "UNKNOWN_DELIVERY")
-    second = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    second = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     assert second != event_id
     assert {item.event_id: item.status for item in store.intents()} == {
         event_id: "UNKNOWN_DELIVERY",
@@ -1067,7 +1071,7 @@ def test_concurrent_begins_hold_one_pending_row_per_source_target_pair(
     store = IntentStore(tmp_path / "state")
 
     def begin_once(sender: Route, digest: str) -> str:
-        return store.begin(sender, target, source_alias=sender.alias, payload_digest=digest)
+        return begin(store, sender, target, source_alias=sender.alias, payload_digest=digest)
 
     admitted: list[str] = []
     refusals: list[ChatError] = []
@@ -1231,7 +1235,7 @@ def test_local_send_by_exact_token_skips_remote_discovery_and_title_metadata(
         lambda _root, *, handle=None: ([local] if handle == local.session_key else [], True),
     )
     monkeypatch.setattr(
-        "cross_agent_chat.roster.remote_targets",
+        "cross_agent_chat.roster._remote_discovery",
         lambda _: pytest.fail("local delivery must not wait for Tailnet discovery"),
     )
     monkeypatch.setattr(
@@ -1269,7 +1273,7 @@ def test_new_local_send_after_unknown_keeps_old_event_quarantined(
     Registry(root).upsert(source)
     Registry(root).upsert(target)
     store = IntentStore(root)
-    old_event = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    old_event = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     store.mark(old_event, "UNKNOWN_DELIVERY")
     resolved = Target(
         alias=target.alias,
@@ -2791,7 +2795,7 @@ def test_local_target_keeps_the_observed_delivery_mechanism(
     }
     monkeypatch.setattr("cross_agent_chat.wire.request_socket", lambda *_args, **_kwargs: health)
 
-    target = _local_target(tmp_path / "state", item)
+    target = local_target(tmp_path / "state", item)
 
     assert target is not None
     assert target.delivery_mode == "codex_experimental_queue"
@@ -2813,7 +2817,7 @@ def test_local_target_reads_an_unrecognized_delivery_mechanism_as_unknown(
     }
     monkeypatch.setattr("cross_agent_chat.wire.request_socket", lambda *_args, **_kwargs: health)
 
-    target = _local_target(tmp_path / "state", item)
+    target = local_target(tmp_path / "state", item)
 
     assert target is not None and target.delivery_mechanism is None
 
@@ -2869,7 +2873,7 @@ def test_local_target_drops_an_unavailable_health_response(
     }
     monkeypatch.setattr("cross_agent_chat.wire.request_socket", lambda *_args, **_kwargs: health)
 
-    assert _local_target(tmp_path / "state", item) is None
+    assert local_target(tmp_path / "state", item) is None
 
 
 @pytest.mark.parametrize(
@@ -2910,7 +2914,7 @@ def test_invalid_local_health_response_drops_only_that_route(
 
     monkeypatch.setattr("cross_agent_chat.wire.request_socket", health)
 
-    assert _local_target(root, item) is None
+    assert local_target(root, item) is None
     assert [target.alias for target in local_targets(root)] == [healthy.alias]
 
 
@@ -2972,7 +2976,8 @@ def test_local_pre_effect_response_closes_intent_and_allows_fresh_send(
 
     rejected = IntentStore(root).intents()[0]
     assert rejected.status == "PRE_EFFECT_REJECTED"
-    assert IntentStore(root).begin(
+    assert begin(
+        IntentStore(root),
         source,
         target,
         source_alias=source.alias,
@@ -3050,7 +3055,7 @@ def test_remote_discovery_uses_one_deadline_for_queued_workers(
     monkeypatch.setattr(roster, "REMOTE_DISCOVERY_TIMEOUT_SECONDS", 0.05)
     start = time.monotonic()
     try:
-        assert roster.remote_targets(tmp_path) == []
+        assert remote_targets(tmp_path) == []
         assert time.monotonic() - start < 0.5
         assert len(started) <= 16
     finally:
@@ -3136,7 +3141,7 @@ def test_disappeared_courier_closes_intent_as_pre_effect(
     assert not isinstance(error.value, UnknownDeliveryError)
     store = IntentStore(root)
     assert [item.status for item in store.intents()] == ["PRE_EFFECT_REJECTED"]
-    assert store.begin(source, destination, source_alias=source.alias, payload_digest="b" * 64)
+    assert begin(store, source, destination, source_alias=source.alias, payload_digest="b" * 64)
 
 
 def _resolve_cli(home: Path, monkeypatch: pytest.MonkeyPatch, event_id: str) -> tuple[int, str]:
@@ -3154,7 +3159,7 @@ def _seeded_intent(
     store = IntentStore(home / ".local/state/cross-agent-chat")
     source = route(tmp_path, project="source")
     target = route(tmp_path)
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     if status != "PENDING":
         store.mark(event_id, status)
     if age_seconds:
@@ -3197,7 +3202,8 @@ def test_resolve_clears_an_intent_abandoned_in_flight(
     assert "still unknown" in output
     assert "Do not re-send" in output
     # The target must actually be sendable again.
-    store.begin(
+    begin(
+        store,
         route(tmp_path, project="source"),
         route(tmp_path),
         source_alias="source",
@@ -3370,12 +3376,12 @@ def test_a_late_result_replaces_the_owner_disposition(
     store = IntentStore(home / ".local/state/cross-agent-chat")
     source = route(tmp_path, project="source")
     target = route(tmp_path)
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     _backdate_intent(store, event_id, 1200)
     assert _resolve_cli(home, monkeypatch, event_id)[0] == 0
 
     # The disposition reopens the pair gate for a genuinely new attempt...
-    new_event = store.begin(source, target, source_alias=source.alias, payload_digest="b" * 64)
+    new_event = begin(store, source, target, source_alias=source.alias, payload_digest="b" * 64)
     assert new_event != event_id
 
     # ...but the delayed original completion is still attributed to its own

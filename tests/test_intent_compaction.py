@@ -18,6 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from support import begin
 
 from cross_agent_chat import core
 from cross_agent_chat import intents as intents_module
@@ -46,7 +47,7 @@ def _backdate(store: IntentStore, seconds: float) -> None:
 
 
 def _begin(store: IntentStore, source: Route, target: Route, status: IntentStatus) -> str:
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     if status != "PENDING":
         store.mark(event_id, status)
     return event_id
@@ -203,7 +204,7 @@ def test_undecided_writes_never_compact(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(store, "_maybe_compact", explode)
 
     # The PENDING row lands and the send proceeds on a clean store.
-    event_id = store.begin(source, decided, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, decided, source_alias=source.alias, payload_digest="a" * 64)
     assert _stored(store, event_id).status == "PENDING"
 
     # The in-flight claim is an undecided transition; it does not compact.

@@ -13,6 +13,7 @@ from typing import Literal, NoReturn, cast
 from uuid import uuid4
 
 import pytest
+from support import begin
 
 from cross_agent_chat import codex, ownership, receiving, roster, sending, tailnet
 from cross_agent_chat import envelope as envelope_module
@@ -273,7 +274,7 @@ def test_malformed_recipient_refuses_before_intent_or_provider_without_settling_
 ) -> None:
     source, target = _source(tmp_path), _route(tmp_path)
     store = IntentStore(tmp_path)
-    old_event = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    old_event = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     store.mark(old_event, "UNKNOWN_DELIVERY")
     before = store.path.read_bytes()
 

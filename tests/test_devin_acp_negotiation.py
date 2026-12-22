@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from support import local_target
 
 from cross_agent_chat import couriers, devin, roster, wire
 from cross_agent_chat.core import Route
@@ -129,7 +130,7 @@ def test_local_health_probe_negotiates_the_acp_host_flag(
         }
 
     monkeypatch.setattr(wire, "request_socket", courier)
-    target = roster._local_target(root, route)
+    target = local_target(root, route)
 
     assert target is not None
     assert asked[0]["include_devin_acp_host"] is True

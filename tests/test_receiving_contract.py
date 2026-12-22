@@ -10,6 +10,7 @@ from typing import Literal, cast
 from uuid import uuid4
 
 import pytest
+from support import begin, local_target
 
 from cross_agent_chat import couriers, devin_hooks, ownership, roster, sending, tailnet, tracking
 from cross_agent_chat import wire as wire_module
@@ -436,13 +437,13 @@ def test_local_target_reads_the_custody_store_and_validates_the_shape(
         return socket
 
     monkeypatch.setattr(wire_module, "request_socket", answer())
-    parsed = roster._local_target(root, route)
+    parsed = local_target(root, route)
     assert parsed is not None
     assert parsed.current_boundary == "next_prompt_unobserved_launch"
     # An old courier ignores the flag and omits the key: keep the peer, and
     # the boundary still comes from the store the courier itself reads.
     monkeypatch.setattr(wire_module, "request_socket", answer(boundary=None))
-    legacy = roster._local_target(root, route)
+    legacy = local_target(root, route)
     assert legacy is not None
     assert legacy.current_boundary == "next_prompt_unobserved_launch"
     # It never attaches to a non-Devin route.
@@ -460,7 +461,7 @@ def test_local_target_reads_the_custody_store_and_validates_the_shape(
             "current_boundary": "unrestricted",
         },
     )
-    parsed = roster._local_target(root, codex_route)
+    parsed = local_target(root, codex_route)
     assert parsed is not None and parsed.current_boundary is None
 
 
@@ -492,7 +493,7 @@ def test_owner_event_status_reads_courier_custody_without_touching_state(
     root = tmp_path / "state"
     source, target = _route(root, tmp_path), _route(root, tmp_path)
     store = IntentStore(root)
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     store.mark(event_id, "TRANSPORT_ACCEPTED")
     before = store.path.read_bytes()
     requests: list[dict[str, object]] = []
@@ -604,7 +605,7 @@ def test_local_devin_capability_comes_from_the_receivers_own_health_answer(
         }
 
     monkeypatch.setattr(wire_module, "request_socket", courier)
-    target = roster._local_target(tmp_path, route)
+    target = local_target(tmp_path, route)
 
     assert target is not None
     assert asked[0]["include_devin_tool_boundary"] is True
@@ -647,7 +648,7 @@ def test_cli_status_prints_the_observation_and_stays_read_only(
     monkeypatch.setenv("HOME", str(home))
     source, target = _route(root, tmp_path), _route(root, tmp_path)
     store = IntentStore(root)
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     store.mark(event_id, "TRANSPORT_ACCEPTED")
     before = store.path.read_bytes()
 
@@ -727,7 +728,7 @@ def _inspect_answer(generation: str, state: str, **extra: object) -> dict[str, o
 
 def _accepted_intent(root: Path, source: Route, target: Route) -> tuple[IntentStore, str]:
     store = IntentStore(root)
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     store.mark(event_id, "TRANSPORT_ACCEPTED")
     return store, event_id
 
@@ -1153,7 +1154,7 @@ def test_chat_status_schema_and_callers_carry_the_optional_recipient(
         pid=os.getpid(),
     )
     store = IntentStore(root)
-    event_id = store.begin(source, _target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, _target, source_alias=source.alias, payload_digest="a" * 64)
     seen: list[str | None] = []
 
     def fake_status(

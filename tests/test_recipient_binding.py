@@ -12,6 +12,7 @@ from typing import cast
 from uuid import uuid4
 
 import pytest
+from support import remote_targets
 
 from cross_agent_chat import roster, tailnet, wire
 from cross_agent_chat.core import ChatError, Registry, Route, session_key
@@ -22,7 +23,7 @@ from cross_agent_chat.recipient import (
     parse_recipient_token,
     remote_token,
 )
-from cross_agent_chat.roster import peers, remote_targets
+from cross_agent_chat.roster import peers
 from cross_agent_chat.sending import send
 from cross_agent_chat.tailnet import TailnetIdentity
 from cross_agent_chat.transport import remote_envelope

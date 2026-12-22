@@ -261,13 +261,6 @@ def _local_target_before_deadline(
     return _local_target_probe(root, route, timeout=min(HEALTH_TIMEOUT_SECONDS, remaining))
 
 
-def _local_target(
-    root: Path, route: Route, *, timeout: float = HEALTH_TIMEOUT_SECONDS
-) -> Target | None:
-    target = _local_target_probe(root, route, timeout=timeout)
-    return target if isinstance(target, Target) else None
-
-
 def _discoverable_routes(root: Path, *, handle: str | None = None) -> list[Route]:
     helpers = NativeHelperStore(root)
     return [
@@ -595,10 +588,6 @@ def _remote_discovery(
             sorted(identity.names.get(node, identity.peers[node]) for node in pending)
         )
     return targets, not pending
-
-
-def remote_targets(root: Path) -> list[Target]:
-    return _remote_discovery(root)[0]
 
 
 def _receiving_qualification(

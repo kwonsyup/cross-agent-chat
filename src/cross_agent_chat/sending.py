@@ -6,7 +6,7 @@ import hashlib
 import re
 import time
 from pathlib import Path
-from typing import Final, TypedDict
+from typing import Final
 from uuid import uuid4
 
 from cross_agent_chat import (
@@ -66,22 +66,6 @@ REMOTE_LEGACY_REFUSAL: Final = (
     "Receiver refusal stage is unavailable; cause is unknown. Ask the recipient owner to inspect "
     "this event; preserve it and do not replay automatically."
 )
-
-
-class _EventOption(TypedDict, total=False):
-    event_id: str
-
-
-def _event_option(event_id: str | None) -> _EventOption:
-    return {} if event_id is None else {"event_id": event_id}
-
-
-class _SourceLockOption(TypedDict, total=False):
-    source_lock_fd: int
-
-
-def _source_lock_option(descriptor: int | None) -> _SourceLockOption:
-    return {} if descriptor is None else {"source_lock_fd": descriptor}
 
 
 def _begin_delivery(
@@ -226,7 +210,7 @@ def _send_local_target(
             message,
             deadline=deadline,
             event_id=event_id,
-            **_source_lock_option(source_lock_fd),
+            source_lock_fd=source_lock_fd,
         )
     if target.session_id is None or target.pid is None or target.cwd is None:
         raise ChatError("target route is incomplete")
@@ -445,8 +429,8 @@ def _send_local_token_target(
         matches[0],
         message,
         deadline=deadline,
-        **_source_lock_option(source_lock_fd),
-        **_event_option(event_id),
+        source_lock_fd=source_lock_fd,
+        event_id=event_id,
     )
 
 
@@ -530,8 +514,8 @@ def _send_remote_token_target(
         message,
         deadline=deadline,
         self_node_id=self_node_id,
-        **_source_lock_option(source_lock_fd),
-        **_event_option(event_id),
+        source_lock_fd=source_lock_fd,
+        event_id=event_id,
     )
 
 
@@ -619,8 +603,8 @@ def send(
                 token,
                 message,
                 deadline=deadline,
-                **_source_lock_option(source_lock_fd),
-                **_event_option(event_id),
+                source_lock_fd=source_lock_fd,
+                event_id=event_id,
             )
         return _send_remote_token_target(
             root,
@@ -628,8 +612,8 @@ def send(
             token,
             message,
             deadline=deadline,
-            **_source_lock_option(source_lock_fd),
-            **_event_option(event_id),
+            source_lock_fd=source_lock_fd,
+            event_id=event_id,
         )
     bound = _bound_alias_send(
         root,
@@ -702,8 +686,8 @@ def send(
             target,
             message,
             deadline=deadline,
-            **_source_lock_option(source_lock_fd),
-            **_event_option(event_id),
+            source_lock_fd=source_lock_fd,
+            event_id=event_id,
         )
     if target.tailnet_node_id is None:
         raise ChatError("remote target route is incomplete")
@@ -720,8 +704,8 @@ def send(
         ),
         message,
         deadline=deadline,
-        **_source_lock_option(source_lock_fd),
-        **_event_option(event_id),
+        source_lock_fd=source_lock_fd,
+        event_id=event_id,
     )
 
 
@@ -905,7 +889,7 @@ def _send_external_target(
             source_alias,
             source.generation,
             timeout_seconds=remaining,
-            **_source_lock_option(source_lock_fd),
+            source_lock_fd=source_lock_fd,
         )
     except UnknownDeliveryError:
         store.mark(identifier, "UNKNOWN_DELIVERY")

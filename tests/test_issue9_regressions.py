@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from support import local_target
 
 from cross_agent_chat import config_files, provider_config, roster, sending, tailnet, wire
 from cross_agent_chat.config_files import SettingsError
@@ -502,14 +503,14 @@ def test_optional_delivery_mode_preserves_legacy_local_health_shape(
     }
 
     monkeypatch.setattr(wire, "request_socket", lambda *args, **kwargs: baseline)
-    legacy = roster._local_target(tmp_path / "state", route)
+    legacy = local_target(tmp_path / "state", route)
 
     assert legacy is not None
     assert legacy.delivery_mode is None
 
     extended = {**baseline, "delivery_mode": "codex_experimental_queue"}
     monkeypatch.setattr(wire, "request_socket", lambda *args, **kwargs: extended)
-    observed = roster._local_target(tmp_path / "state", route)
+    observed = local_target(tmp_path / "state", route)
 
     assert observed is not None
     assert observed.delivery_mode == "codex_experimental_queue"

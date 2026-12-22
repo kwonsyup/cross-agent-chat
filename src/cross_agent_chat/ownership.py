@@ -225,14 +225,6 @@ def _owner_image_identity_for_vnode(
     )
 
 
-def recipient_owner_image_identity(provider: str, pid: int, profile_root: str | None = None) -> str:
-    """Bind a route to the running image's vnode rather than its executable path."""
-    device, inode = _owner_image_vnode(pid)
-    return _owner_image_identity_for_vnode(
-        provider, pid, device, inode, profile_root or recipient_profile_root(provider)
-    )
-
-
 OWNER_ANCHOR_FIELDS: Final = frozenset(
     {
         "provider",

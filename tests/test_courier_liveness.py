@@ -22,6 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from support import local_target
 
 from cross_agent_chat import (
     claude_runtime,
@@ -241,7 +242,7 @@ def test_idle_courier_health_returns_the_live_target(
     worker = _start_courier(root, item)
     try:
         _bootstrap(root, item)
-        target = roster._local_target(root, item, timeout=5.0)
+        target = local_target(root, item, timeout=5.0)
         assert target is not None
         assert target.alias == "claude@studio:project:API A"
         assert target.generation == item.generation
@@ -257,7 +258,7 @@ def test_dead_or_replaced_route_still_reports_no_target(
     root = tmp_path / "state"
     Registry(root).upsert(item)
     # A route with no courier behind it is dead to discovery.
-    assert roster._local_target(root, item, timeout=2.0) is None
+    assert local_target(root, item, timeout=2.0) is None
     monkeypatch.setattr(claude_runtime, "exact_agent", lambda *_a, **_k: _agent_view(item))
     worker = _start_courier(root, item)
     try:
@@ -274,8 +275,8 @@ def test_dead_or_replaced_route_still_reports_no_target(
         assert not worker.is_alive()
         # Replaced-owner route: the old generation must keep refusing even
         # while a fresh registration exists for the same session.
-        assert roster._local_target(root, item, timeout=2.0) is None
-        assert roster._local_target(root, replacement, timeout=2.0) is None
+        assert local_target(root, item, timeout=2.0) is None
+        assert local_target(root, replacement, timeout=2.0) is None
     finally:
         if worker.is_alive():
             _stop_courier(root, item, worker)
@@ -302,7 +303,7 @@ def test_busy_courier_still_answers_health(tmp_path: Path, monkeypatch: pytest.M
         # The provider effect is provably still in flight: a live courier that
         # cannot answer its health probe now is exactly the sender-facing
         # "recipient is unavailable or changed" this regression repairs.
-        target = roster._local_target(root, item, timeout=5.0)
+        target = local_target(root, item, timeout=5.0)
         assert not release_accept.is_set()
         assert target is not None, "a busy courier is reported as unavailable/changed"
         release_accept.set()
@@ -634,7 +635,7 @@ def test_idle_courier_answers_many_concurrent_health_probes(
 
         def probe(index: int) -> None:
             start.wait(timeout=10.0)
-            targets[index] = roster._local_target(root, item, timeout=10.0)
+            targets[index] = local_target(root, item, timeout=10.0)
 
         probes = [threading.Thread(target=probe, args=(index,), daemon=True) for index in range(10)]
         for probe_thread in probes:
@@ -671,7 +672,7 @@ def test_busy_courier_answers_many_concurrent_health_probes(
 
         def probe(index: int) -> None:
             start.wait(timeout=10.0)
-            targets[index] = roster._local_target(root, item, timeout=10.0)
+            targets[index] = local_target(root, item, timeout=10.0)
 
         probes = [threading.Thread(target=probe, args=(index,), daemon=True) for index in range(10)]
         for probe_thread in probes:

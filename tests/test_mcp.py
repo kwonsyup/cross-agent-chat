@@ -8,6 +8,7 @@ from typing import Literal, NoReturn, cast
 from uuid import uuid4
 
 import pytest
+from support import begin
 
 from cross_agent_chat import cli, ownership, receiving, roster, sending, tailnet
 from cross_agent_chat import wire as wire_module
@@ -117,8 +118,8 @@ def test_mcp_status_requires_the_trusted_codex_thread_and_current_generation(
         pid=parent_pid + 1,
     )
     Registry(root).upsert(source)
-    event_id = IntentStore(root).begin(
-        source, target, source_alias=source.alias, payload_digest="a" * 64
+    event_id = begin(
+        IntentStore(root), source, target, source_alias=source.alias, payload_digest="a" * 64
     )
     monkeypatch.delenv("CROSS_AGENT_CHAT_PRESENCE", raising=False)
     monkeypatch.setattr("cross_agent_chat.cli.os.getppid", lambda: parent_pid)
@@ -529,7 +530,7 @@ def _stub_alias_send(monkeypatch: pytest.MonkeyPatch, targets: list[Target]) -> 
     monkeypatch.setattr("cross_agent_chat.roster._remote_discovery", lambda *_a, **_k: ([], True))
 
     def fake_local_send(
-        _root: Path, _source: Route, target: Target, _message: str, *, deadline: float
+        _root: Path, _source: Route, target: Target, _message: str, *, deadline: float, **_: object
     ) -> dict[str, object]:
         resolved.append(target)
         return {

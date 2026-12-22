@@ -353,12 +353,6 @@ def test_renamed_over_path_keeps_anchor_for_old_image_only(
 
         replacement = _spawn(binary)
         try:
-            assert (
-                ownership.recipient_owner_image_identity(
-                    "claude", replacement.pid, route.profile_root
-                )
-                != bound[2]
-            )
             foreign_pid_route = replace(route, pid=replacement.pid)
             assert not ownership._route_owner_current(root, foreign_pid_route)
         finally:

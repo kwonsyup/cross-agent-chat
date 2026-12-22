@@ -18,13 +18,11 @@ from cross_agent_chat.core import (
     SCHEMA_VERSION,
     UUID_RE,
     ChatError,
-    Route,
     _parse_timestamp,
     ensure_private_dir,
     fail,
     intent_age_seconds,
     require_private_file,
-    session_key,
     utc_now,
     valid_name,
     valid_uuid,
@@ -278,25 +276,6 @@ class IntentStore:
         ):
             return item
         return None
-
-    def begin(
-        self,
-        source: Route,
-        target: Route,
-        *,
-        source_alias: str,
-        payload_digest: str,
-        event_id: str | None = None,
-    ) -> str:
-        return self.begin_identity(
-            source_key=session_key(source.provider, source.session_id),
-            source_generation=source.generation,
-            source_alias=source_alias,
-            target_key=session_key(target.provider, target.session_id),
-            target_generation=target.generation,
-            payload_digest=payload_digest,
-            event_id=event_id,
-        )
 
     def begin_identity(
         self,

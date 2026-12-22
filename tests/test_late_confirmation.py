@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from support import begin
 
 from cross_agent_chat import tailnet, wire
 from cross_agent_chat.core import Registry, Route, session_key
@@ -54,7 +55,7 @@ def _intent(
     target: Route,
     status: IntentStatus,
 ) -> str:
-    event_id = store.begin(source, target, source_alias=source.alias, payload_digest="a" * 64)
+    event_id = begin(store, source, target, source_alias=source.alias, payload_digest="a" * 64)
     if status != "PENDING":
         store.mark(event_id, status)
     return event_id

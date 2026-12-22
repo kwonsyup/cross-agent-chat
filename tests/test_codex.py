@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from support import begin
 
 from cross_agent_chat import __version__, codex_hooks, couriers, hook_io, tracking, wire
 from cross_agent_chat.codex import (
@@ -166,7 +167,8 @@ def test_exec_queued_event_is_terminalized_before_courier_teardown(tmp_path: Pat
     )
     Registry(root).upsert(source)
     Registry(root).upsert(target)
-    event_id = IntentStore(root).begin(
+    event_id = begin(
+        IntentStore(root),
         source,
         target,
         source_alias=source.alias,
@@ -211,7 +213,8 @@ def test_sender_status_surfaces_exec_refusal_as_terminal_no_effect(
     )
     Registry(root).upsert(source)
     Registry(root).upsert(target)
-    event_id = IntentStore(root).begin(
+    event_id = begin(
+        IntentStore(root),
         source,
         target,
         source_alias=source.alias,
