@@ -14,6 +14,7 @@ from cross_agent_chat.core import (
     ChatError,
     Inbox,
     Registry,
+    Route,
     session_key,
     valid_name,
     valid_uuid,
@@ -177,108 +178,44 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
         if binding is None or binding.generation != generation:
             raise ChatError("remote target changed before transport acceptance")
         target_provider = binding.provider
-    if target_provider not in {"claude", "codex", "devin", "agy", "external"}:
+    if target_provider not in roster.PEER_PROVIDERS:
         raise ChatError("remote target provider is invalid")
+
+    def refused(reason: str) -> dict[str, object]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "event_id": event_id,
+            "status": "PRE_EFFECT_REJECTED",
+            "provider": target_provider,
+            "error": reason,
+        }
+
+    # What to tell the sender if the current step fails for a private reason.
     failure_reason = REMOTE_TARGET_VALIDATION_FAILURE
     try:
-        # The envelope pins the target generation, and a generation belongs to
-        # exactly one session, so discovery only needs to probe the routes that
-        # generation could resolve to rather than the whole roster.
-        scoped_handles = {
-            session_key(route.provider, route.session_id)
-            for route in Registry(root).routes()
-            if route.generation == generation
-        }
-        if len(scoped_handles) == 1:
-            candidates = roster.local_targets(root, handle=next(iter(scoped_handles)))
-        elif scoped_handles:
-            candidates = roster.local_targets(root)
-        else:
-            candidates = []
-        if target_provider == "external":
-            candidates = roster.external_targets(root)
-        matches = [
-            target
-            for target in candidates
-            if target.alias == target_alias and target.generation == generation
-        ]
-        if len(matches) != 1:
-            raise ChatError("remote target changed before transport acceptance")
-        target = matches[0]
-        if target.provider != "external" and (
-            target.session_id is None or target.pid is None or target.cwd is None
-        ):
-            raise ChatError("remote target route is incomplete")
-        target_key = target.session_key
-        payload_digest = hashlib.sha256(message.encode()).hexdigest()
-        authorization_request: dict[str, object] = {
-            "schema_version": SCHEMA_VERSION,
-            "operation": "authorize",
-            "event_id": event_id,
-            "source_alias": source_alias,
-            "source_generation": source_generation,
-            "target_key": target_key,
-            "target_generation": generation,
-            "payload_digest": payload_digest,
-        }
+        target = _exact_local_target(root, target_provider, target_alias, generation)
         # Authorization and the provider accept share one absolute budget, so together
         # they never hold the receive longer than the configured bound.
         deadline = time.monotonic() + AUTHORIZE_TIMEOUT_SECONDS + couriers.ACCEPT_TIMEOUT_SECONDS
         failure_reason = REMOTE_SOURCE_AUTHORIZATION_FAILURE
-        authorization = wire.request_tailnet(
+        _confirm_with_sender(
             source_address,
-            authorization_request,
-            timeout=min(AUTHORIZE_TIMEOUT_SECONDS, deadline - time.monotonic()),
-        )
-        expected_authorization = {
-            key: value for key, value in authorization_request.items() if key != "operation"
-        }
-        expected_authorization["status"] = "AUTHORIZED"
-        if authorization != expected_authorization:
-            raise ChatError("remote envelope is not authorized")
-        # The sender's own broker authorized this exact envelope. A v2 reply
-        # token inside it must bind to that same authenticated source before
-        # the provider is touched; a malformed head is refused, not ignored.
-        failure_reason = REMOTE_REPLY_BINDING_FAILURE
-        try:
-            source_token = envelope._envelope_reply_token(
-                message, source_alias, event_id, target_provider
-            )
-        except UnknownDeliveryError:
-            raise
-        except ChatError:
-            # This call only parses the deterministic v2 head. Keep malformed
-            # token/header bytes private and name the proven pre-provider guard.
-            return {
+            {
                 "schema_version": SCHEMA_VERSION,
                 "event_id": event_id,
-                "status": "PRE_EFFECT_REJECTED",
-                "provider": target_provider,
-                "error": "reply token is invalid",
-            }
-        if source_token is not None:
-            try:
-                envelope._verify_remote_reply_token(source_token, source_generation, source_address)
-            except UnknownDeliveryError:
-                raise
-            except ChatError as error:
-                reason = str(error)
-                if reason not in {
-                    "reply token scope is invalid",
-                    "reply token does not match the envelope generation",
-                    "reply token does not match the authenticated sender",
-                }:
-                    raise
-                # These fixed strings are raised by the binding predicates in
-                # the verifier above, before any provider call. Other failures
-                # retain the existing generic sanitizer below.
-                return {
-                    "schema_version": SCHEMA_VERSION,
-                    "event_id": event_id,
-                    "status": "PRE_EFFECT_REJECTED",
-                    "provider": target_provider,
-                    "error": reason,
-                }
+                "source_alias": source_alias,
+                "source_generation": source_generation,
+                "target_key": target.session_key,
+                "target_generation": generation,
+                "payload_digest": hashlib.sha256(message.encode()).hexdigest(),
+            },
+        )
+        failure_reason = REMOTE_REPLY_BINDING_FAILURE
+        unbound = _reply_binding_error(
+            message, event_id, target_provider, source_alias, source_generation, source_address
+        )
+        if unbound is not None:
+            return refused(unbound)
         if target.provider == "external":
             failure_reason = REMOTE_EXTERNAL_ADMISSION_FAILURE
             return _accept_external(
@@ -291,115 +228,176 @@ def receive_remote(root: Path, text: str, source_address: str) -> dict[str, obje
                 timeout_seconds=wire._remaining_operation_timeout(deadline, 15.0),
             )
         failure_reason = REMOTE_TARGET_VALIDATION_FAILURE
-        routes = [
-            route
-            for route in Registry(root).routes()
-            if route.session_id == target.session_id
-            and route.pid == target.pid
-            and route.generation == target.generation
-            and route.cwd == target.cwd
-        ]
-        if len(routes) != 1:
-            raise ChatError("remote target changed before transport acceptance")
-        delivery_route = routes[0]
-        if delivery_route.provider == "codex":
-            helper = NativeHelperStore(root).helper_for_original(
-                delivery_route, Registry(root).routes()
-            )
-            if helper is not None:
-                if not ownership._route_current(root, helper):
-                    raise ChatError("native helper is unavailable")
-                delivery_route = helper
-        retry_delay = roster.PRE_EFFECT_RETRY_SECONDS
-        while True:
-            failure_reason = REMOTE_COURIER_ADMISSION_FAILURE
-            response = wire.request_socket(
-                wire.socket_path(root, delivery_route),
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "operation": "accept",
-                    "generation": delivery_route.generation,
-                    "event_id": event_id,
-                    "message": message,
-                },
-                timeout=min(couriers.ACCEPT_TIMEOUT_SECONDS, deadline - time.monotonic()),
-            )
-            if (
-                couriers.pre_effect_error(response, event_id, target.provider)
-                != couriers.COURIER_BUSY_PRE_EFFECT_REASON
-            ):
-                break
-            paused = wire._pre_effect_retry_pause(deadline, retry_delay)
-            if paused is None:
-                # Authorization stays claimed; the forwarded busy rejection is still the
-                # pre-effect outcome for this event.
-                break
-            retry_delay = paused
-            if deadline - time.monotonic() <= 0:
-                # The pause spent the last retry room; forward the proven busy
-                # rejection rather than a generic connect failure.
-                break
-        delivery_expected: dict[str, object] = {
+        original, delivery_route = _receiving_routes(root, target)
+        failure_reason = REMOTE_COURIER_ADMISSION_FAILURE
+        response = _offer_to_courier(
+            root, delivery_route, event_id, message, target.provider, deadline
+        )
+        accepted: dict[str, object] = {
             "schema_version": SCHEMA_VERSION,
             "event_id": event_id,
             "status": "TRANSPORT_ACCEPTED",
             "to": target.alias
-            if delivery_route is routes[0]
+            if delivery_route is original
             else (delivery_route.logical_alias or delivery_route.alias),
             "provider": delivery_route.provider,
         }
-        courier_rejection = couriers.pre_effect_error(response, event_id, target.provider)
-        if (
-            delivery_route.provider == "claude"
-            and courier_rejection in CLAUDE_INBOX_REASONS
-            and Inbox(root, delivery_route).path.exists()
-            and ownership._route_current(root, delivery_route)
-        ):
-            # The receiver already authorized this exact envelope. Publish once
-            # under the generation/alias lock and retain the v1 acceptance shape
-            # for running senders that reject extra response fields.
-            try:
-                Inbox(root, delivery_route).put(event_id, message, pinned=True)
-            except OSError as error:
-                raise UnknownDeliveryError("remote inbox publication is uncertain") from error
-            couriers._record_transport_receipt(root, delivery_route, delivery_expected)
-            with suppress(ChatError, OSError):
-                iterm2_bridge.wake_if_parked(root, delivery_route, native_wake=False)
-            return delivery_expected
-        if courier_rejection is not None:
-            return {
-                "schema_version": SCHEMA_VERSION,
-                "event_id": event_id,
-                "status": "PRE_EFFECT_REJECTED",
-                "provider": target.provider,
-                "error": (
-                    courier_rejection
-                    if courier_rejection in FORWARDABLE_PRE_EFFECT_REASONS
-                    else REMOTE_COURIER_REFUSAL
-                ),
-            }
+        rejection = couriers.pre_effect_error(response, event_id, target.provider)
+        if rejection is not None:
+            if _keep_in_inbox(root, delivery_route, rejection, event_id, message):
+                couriers._record_transport_receipt(root, delivery_route, accepted)
+                with suppress(ChatError, OSError):
+                    iterm2_bridge.wake_if_parked(root, delivery_route, native_wake=False)
+                return accepted
+            return refused(
+                rejection if rejection in FORWARDABLE_PRE_EFFECT_REASONS else REMOTE_COURIER_REFUSAL
+            )
         if couriers.unknown_delivery_diagnostic(response, event_id, target.provider) is not None:
             return response
-        if response != delivery_expected:
+        if response != accepted:
             raise UnknownDeliveryError("remote delivery state is unknown")
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "event_id": event_id,
-            "status": "TRANSPORT_ACCEPTED",
-            "to": target.alias,
-            "provider": target.provider,
-        }
+        return {**accepted, "to": target.alias, "provider": target.provider}
     except UnknownDeliveryError:
         raise
     except ChatError as error:
         reason = str(error)
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "event_id": event_id,
-            "status": "PRE_EFFECT_REJECTED",
-            "provider": target_provider,
-            "error": (reason if reason in FORWARDABLE_PRE_EFFECT_REASONS else failure_reason),
+        return refused(reason if reason in FORWARDABLE_PRE_EFFECT_REASONS else failure_reason)
+
+
+def _exact_local_target(root: Path, provider: str, alias: str, generation: str) -> roster.Target:
+    """The one session here with this alias and generation, checked live."""
+    if provider == "external":
+        candidates = roster.external_targets(root)
+    else:
+        # A generation belongs to one session, so only the routes it could name are probed.
+        handles = {
+            session_key(route.provider, route.session_id)
+            for route in Registry(root).routes()
+            if route.generation == generation
         }
+        candidates = [
+            target for handle in handles for target in roster.local_targets(root, handle=handle)
+        ]
+    matches = [
+        target for target in candidates if target.alias == alias and target.generation == generation
+    ]
+    if len(matches) != 1:
+        raise ChatError("remote target changed before transport acceptance")
+    target = matches[0]
+    if target.provider != "external" and (
+        target.session_id is None or target.pid is None or target.cwd is None
+    ):
+        raise ChatError("remote target route is incomplete")
+    return target
+
+
+def _confirm_with_sender(source_address: str, event: dict[str, object]) -> None:
+    """Ask the sending Mac's own broker whether it really sent this exact message."""
+    answer = wire.request_tailnet(
+        source_address, {**event, "operation": "authorize"}, timeout=AUTHORIZE_TIMEOUT_SECONDS
+    )
+    if answer != {**event, "status": "AUTHORIZED"}:
+        raise ChatError("remote envelope is not authorized")
+
+
+def _reply_binding_error(
+    message: str,
+    event_id: str,
+    target_provider: str,
+    source_alias: str,
+    source_generation: str,
+    source_address: str,
+) -> str | None:
+    """Why the reply handle inside the message does not belong to its confirmed sender."""
+    try:
+        token = envelope._envelope_reply_token(message, source_alias, event_id, target_provider)
+    except UnknownDeliveryError:
+        raise
+    except ChatError:
+        return "reply token is invalid"  # never repeat malformed header bytes
+    if token is None:
+        return None
+    try:
+        envelope._verify_remote_reply_token(token, source_generation, source_address)
+    except UnknownDeliveryError:
+        raise
+    except ChatError as error:
+        if str(error) not in {
+            "reply token scope is invalid",
+            "reply token does not match the envelope generation",
+            "reply token does not match the authenticated sender",
+        }:
+            raise
+        return str(error)
+    return None
+
+
+def _receiving_routes(root: Path, target: roster.Target) -> tuple[Route, Route]:
+    """The addressed session's route, and the one that takes delivery for it."""
+    routes = Registry(root).routes()
+    matches = [
+        route
+        for route in routes
+        if route.session_id == target.session_id
+        and route.pid == target.pid
+        and route.generation == target.generation
+        and route.cwd == target.cwd
+    ]
+    if len(matches) != 1:
+        raise ChatError("remote target changed before transport acceptance")
+    original = matches[0]
+    if original.provider == "codex":
+        helper = NativeHelperStore(root).helper_for_original(original, routes)
+        if helper is not None:
+            if not ownership._route_current(root, helper):
+                raise ChatError("native helper is unavailable")
+            return original, helper
+    return original, original
+
+
+def _offer_to_courier(
+    root: Path, route: Route, event_id: str, message: str, provider: str, deadline: float
+) -> dict[str, object]:
+    """Hand the message over, asking again only while the courier is provably busy."""
+    retry_delay = roster.PRE_EFFECT_RETRY_SECONDS
+    while True:
+        response = wire.request_socket(
+            wire.socket_path(root, route),
+            {
+                "schema_version": SCHEMA_VERSION,
+                "operation": "accept",
+                "generation": route.generation,
+                "event_id": event_id,
+                "message": message,
+            },
+            timeout=min(couriers.ACCEPT_TIMEOUT_SECONDS, deadline - time.monotonic()),
+        )
+        if (
+            couriers.pre_effect_error(response, event_id, provider)
+            != couriers.COURIER_BUSY_PRE_EFFECT_REASON
+        ):
+            return response
+        paused = wire._pre_effect_retry_pause(deadline, retry_delay)
+        if paused is None or deadline - time.monotonic() <= 0:
+            return response  # the proven busy refusal is still this event's outcome
+        retry_delay = paused
+
+
+def _keep_in_inbox(root: Path, route: Route, rejection: str, event_id: str, message: str) -> bool:
+    """Queue for the session's next hook when Claude provably received nothing."""
+    inbox = Inbox(root, route)
+    if (
+        route.provider != "claude"
+        or rejection not in CLAUDE_INBOX_REASONS
+        or not inbox.path.exists()
+        or not ownership._route_current(root, route)
+    ):
+        return False
+    try:
+        inbox.put(event_id, message, pinned=True)
+    except OSError as error:
+        raise UnknownDeliveryError("remote inbox publication is uncertain") from error
+    return True
 
 
 def _accept_external(
