@@ -113,11 +113,17 @@ def test_an_idle_session_is_prompted_once_and_only_when_idle(
     assert calls[-1][2]["prompt"] == [{"type": "text", "text": CUE}]
 
 
-def test_a_wake_that_certainly_failed_is_tried_again_for_the_next_message(
-    service: tuple[Path, Route, Path],
+@pytest.mark.parametrize("failure", ["cannot start", "refuses the prompt"])
+def test_after_a_failed_wake_only_the_next_message_tries_again(
+    service: tuple[Path, Route, Path], failure: str
 ) -> None:
     root, route, _log = service
-    (Path(os.environ["PATH"].split(":")[0]) / "devin").write_text("#!/bin/sh\nexit 1\n")
+    tool = Path(os.environ["PATH"].split(":")[0]) / "devin"
+    if failure == "cannot start":
+        tool.write_text("#!/bin/sh\nexit 1\n")
+    else:
+        prompt = '== "session/prompt":'
+        tool.write_text(tool.read_text().replace(prompt, f"{prompt}\n        break"))
     Inbox(root, route).put(str(uuid4()), "first")
     wake.set_parked(root, route, True)
     assert wake.wake_if_parked(root, route, native_wake=False)

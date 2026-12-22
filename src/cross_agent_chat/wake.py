@@ -100,7 +100,7 @@ def _claimed(root: Path, route: Route, claim: str) -> bool:
 
 
 def _release(root: Path, route: Route, claim: str) -> None:
-    """The session was certainly not prompted: it is idle again unless a hook spoke since."""
+    """A turn that starts cancels the claim. While it stands none did: the session is idle."""
     with suppress(OSError, ChatError), state_lock(root, "routes"):
         state = _state(root, route)
         if state.pop("claim", None) == claim:
@@ -158,11 +158,8 @@ def _program(name: str, fallback: Path) -> str:
     return shutil.which(name) or str(fallback)
 
 
-def _join(root: Path, route: Route, claim: str) -> bool:
-    """Prompt the open conversation as one more client, and leave once it took the message.
-
-    False when it certainly was not prompted.
-    """
+def _join(root: Path, route: Route, claim: str) -> None:
+    """Prompt the open conversation as one more client, and leave once it took the message."""
 
     def taken() -> bool:
         return not Inbox(root, route).peek()
@@ -171,22 +168,19 @@ def _join(root: Path, route: Route, claim: str) -> bool:
         return _claimed(root, route, claim)
 
     if not wanted():
-        return False
+        return
     if route.provider == "agy":
         program = _program("agy", Path.home() / ".local/bin/agy")
-        return _through_terminal(
+        _through_terminal(
             [program, "--server", "--conversation", route.session_id, "-i", CUE], route, taken
         )
     elif route.provider == "devin":
         program = _program("devin", Path.home() / ".local/bin/devin")
-        return _through_acp([program, "acp", "--process-model=daemon"], route, wanted, taken)
+        _through_acp([program, "acp", "--process-model=daemon"], route, wanted, taken)
     elif route.provider == "grok":
         from cross_agent_chat import grok
 
-        return _through_acp(
-            [str(grok.binary()), "agent", "--leader", "stdio"], route, wanted, taken
-        )
-    return False
+        _through_acp([str(grok.binary()), "agent", "--leader", "stdio"], route, wanted, taken)
 
 
 @contextmanager
@@ -205,7 +199,7 @@ def _ended(process: subprocess.Popen[bytes]) -> Iterator[None]:
 
 def _through_acp(
     command: list[str], route: Route, wanted: Callable[[], bool], taken: Callable[[], bool]
-) -> bool:
+) -> None:
     """Load the conversation over the Agent Client Protocol and send one prompt."""
     process = subprocess.Popen(
         command,
@@ -249,18 +243,17 @@ def _through_acp(
     with _ended(process):
         request(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         if not answered(1):
-            return False
+            return
         request(2, "session/load", {**session, "cwd": route.cwd, "mcpServers": []})
         if not answered(2) or not wanted():  # a turn may have started meanwhile
-            return False
+            return
         request(3, "session/prompt", {**session, "prompt": [{"type": "text", "text": CUE}]})
         while time.monotonic() < deadline and not taken():
             if select.select([source], [], [], 0.2)[0] and not os.read(source.fileno(), 65536):
-                break
-    return True
+                return
 
 
-def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool]) -> bool:
+def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool]) -> None:
     """Antigravity joins a conversation only from a terminal, so give it a hidden one."""
     controller, terminal = pty.openpty()
     try:
@@ -283,7 +276,6 @@ def _through_terminal(command: list[str], route: Route, taken: Callable[[], bool
                     os.read(controller, 65536)
             os.close(controller)  # output nobody reads would keep it from exiting
             controller = -1
-        return True
     finally:
         for descriptor in (controller, terminal):
             if descriptor >= 0:
@@ -294,10 +286,9 @@ def _run(root: Path, generation: str, claim: str) -> None:
     for route in Registry(root).routes():
         if route.generation != generation or route.provider not in _SERVICES:
             continue
-        prompted = False
         with suppress(OSError, ChatError):
-            prompted = _join(root, route, claim)
-        if not prompted:
+            _join(root, route, claim)
+        if _claimed(root, route, claim):
             _release(root, route, claim)
             # A message that came meanwhile gets its own try; this one does not repeat.
             wake_if_parked(root, route, native_wake=False)
