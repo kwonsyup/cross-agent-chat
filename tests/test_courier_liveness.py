@@ -30,10 +30,12 @@ from cross_agent_chat import (
     couriers,
     ownership,
     receiving,
+    registration,
     roster,
     sending,
     wire,
 )
+from cross_agent_chat import courier_server as courier_server_module
 from cross_agent_chat.core import ChatError, Registry, Route, UnknownDeliveryError, session_key
 from cross_agent_chat.courier_server import courier_server
 from cross_agent_chat.intents import Intent, IntentStore
@@ -267,6 +269,33 @@ def test_courier_left_by_a_killed_startup_hook_serves_its_live_session(
         assert Registry(root).current(item)
     finally:
         _stop_courier(root, item, worker)
+
+
+def test_the_broker_starts_a_killed_courier_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On 25 December 2026 a stray kill ended a session's courier; only the broker came back."""
+    item, ended = _route(tmp_path), _route(tmp_path)
+    root = tmp_path / "state"
+    for route in (item, ended):
+        Registry(root).upsert(route)
+        listener, lock = courier_server_module._bind(root, route)
+        # A killed process closes both and removes neither file.
+        listener.close()
+        os.close(lock)
+    Registry(root).remove(ended.provider, ended.session_id, ended.pid, generation=ended.generation)
+    alive = _route(tmp_path)
+    Registry(root).upsert(alive)
+    worker = _start_courier(root, alive)
+    started: list[Route] = []
+    monkeypatch.setattr(couriers, "_spawn_courier", lambda _root, route: started.append(route))
+    try:
+        assert registration.revive_couriers(root) == [item.alias]
+        assert started == [item]
+        assert not wire.socket_path(root, item).exists()
+    finally:
+        _stop_courier(root, alive, worker)
+        wire.socket_path(root, ended).unlink()
 
 
 def test_dead_or_replaced_route_still_reports_no_target(

@@ -56,11 +56,11 @@ from cross_agent_chat.provider_config import (
     _merge_native_helper_hooks,
     _native_helper_startup_hook_group,
     _owned_hook,
-    _owned_hook_native_queue,
     _remove_owned_codex_tool_approval_overrides,
     _retain_matching_owned_command_hook_trust,
     _strip_owned_toml_block,
     _toml_servers,
+    codex_native_queue_installed,
 )
 from cross_agent_chat.tailnet import valid_tailnet_address
 
@@ -579,18 +579,7 @@ class InstallState:
     def _codex_native_queue_enabled(self) -> bool:
         if self.codex_native_queue is not None:
             return self.codex_native_queue
-        try:
-            hooks = config_files._json_object(self.codex_hooks)
-        except SettingsError:
-            return False
-        raw_hooks = hooks.get("hooks")
-        if not isinstance(raw_hooks, dict):
-            return False
-        session_start = raw_hooks.get("SessionStart")
-        if not isinstance(session_start, list):
-            return False
-        owned = [item for item in session_start if _owned_hook(item)]
-        return len(owned) == 1 and _owned_hook_native_queue(owned[0])
+        return codex_native_queue_installed(self.codex_hooks)
 
     def _ensure_durable_parent(self, parent: Path) -> None:
         resolved = parent.resolve(strict=False)

@@ -8,6 +8,7 @@ import os
 import re
 import select
 import socket
+import sys
 import threading
 import time
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
@@ -19,6 +20,7 @@ from typing import cast
 from cross_agent_chat import __version__
 from cross_agent_chat.core import SCHEMA_VERSION, ChatError
 from cross_agent_chat.receiving import authorize_remote, receive_remote
+from cross_agent_chat.registration import revive_couriers
 from cross_agent_chat.roster import (
     BROKER_CAPACITY_REFUSAL,
     FIRST_PROVIDERS,
@@ -41,6 +43,7 @@ MAX_BROKER_CONNECTIONS_PER_PEER = 2
 MAX_BROKER_REFUSAL_WORKERS = 4
 TAILNET_BIND_RETRY_SECONDS = 5.0
 TAILNET_REFRESH_POLL_SECONDS = 0.1
+COURIER_CHECK_SECONDS = 10.0
 REFUSAL_WRITE_TIMEOUT_SECONDS = 1.0
 PEEK_REQUEST_DEADLINE_SECONDS = 5.0
 PEEK_STALL_WAIT_MIN_SECONDS = 0.005
@@ -460,6 +463,16 @@ def dispatch_ready_brokers(
     return dispatched
 
 
+def keep_couriers(root: Path) -> None:
+    """Bring dead couriers back for as long as the broker runs, which launchd keeps alive."""
+    while True:
+        try:
+            revive_couriers(root)
+        except Exception as error:  # the next look may succeed; the broker must go on either way
+            print(f"couriers could not be checked: {error!r}", file=sys.stderr, flush=True)
+        time.sleep(COURIER_CHECK_SECONDS)
+
+
 def broker_server(state_root_value: str | None) -> None:
     """Serve localhost and, when available, this Mac's private Tailnet address."""
     root = state_root(state_root_value)
@@ -469,6 +482,7 @@ def broker_server(state_root_value: str | None) -> None:
         if local_server is None:  # Defensive: the required local bind never permits deferral.
             raise RuntimeError("local broker listener could not be created")
         servers.append(local_server)
+        threading.Thread(target=keep_couriers, args=(root,), name="couriers", daemon=True).start()
         tailnet_binding: tuple[str, int] | None = None
         tailnet_server: socket.socket | None = None
         admission = BrokerAdmission()

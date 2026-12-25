@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 - 2026-12-25
+
+- A session stays reachable when its courier, the small process that takes its
+  messages, dies: the broker starts it again within ten seconds. Until now only
+  restarting the session helped. `doctor` names sessions that are cut off.
+
 ## 0.9.0 - 2026-12-21
 
 - Idle Antigravity, Devin and Grok sessions wake in any terminal when they run in

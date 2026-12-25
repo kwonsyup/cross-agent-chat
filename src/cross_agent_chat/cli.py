@@ -49,7 +49,7 @@ from cross_agent_chat.mcp_server import (
 from cross_agent_chat.mcp_update import CONTINUE_OPTION, Updater
 from cross_agent_chat.ownership import authenticate_mcp_sender, outbound_parent, runs_inside_claude
 from cross_agent_chat.recipient import local_reply_to, local_token
-from cross_agent_chat.registration import register, unregister
+from cross_agent_chat.registration import cut_off_sessions, register, unregister
 from cross_agent_chat.roster import (
     peer_title_metadata,
     peers,
@@ -1153,6 +1153,13 @@ def _doctor_command(arguments: argparse.Namespace) -> int:
     # Read-only: report unaddressable sessions without creating state.
     default_root = Path.home() / ".local/state/cross-agent-chat"
     unsupported = unsupported_local_sessions(default_root) if default_root.is_dir() else []
+    cut_off = cut_off_sessions(default_root) if default_root.is_dir() else []
+    if cut_off:
+        doctor_result["cut_off_sessions"] = [route.alias for route in cut_off]
+        doctor_result["cut_off_detail"] = (
+            "their courier has died, so nothing can reach them; a healthy broker starts it "
+            "again within seconds. If they stay in this list, restart those sessions."
+        )
     if unsupported:
         doctor_result["unsupported_sessions"] = unsupported
         doctor_result["unsupported_detail"] = (
