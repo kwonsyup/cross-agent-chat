@@ -409,6 +409,36 @@ def register_route(
             raise
 
 
+def cut_off_sessions(root: Path) -> list[Route]:
+    """Live sessions no message can reach, because their courier has died."""
+    return [
+        route
+        for route in Registry(root).routes()
+        if couriers.courier_is_dead(root, route) and ownership._route_current(root, route)
+    ]
+
+
+def revive_couriers(root: Path) -> list[str]:
+    """Start the courier of every live session again whose courier has died; name those sessions.
+
+    A courier runs as long as its session, so only a crash or a stray kill ends one early. The
+    session does not notice, and until it starts again nothing can reach it.
+    """
+    revived: list[str] = []
+    for route in cut_off_sessions(root):
+        with registration_lock(root, session_key(route.provider, route.session_id)):
+            # Meanwhile the session may have ended, or its own hook may have started a courier.
+            if route not in cut_off_sessions(root):
+                continue
+            try:
+                couriers._handover_anchored_route(root, route)
+            except ChatError as error:
+                print(f"courier of {route.alias} could not start again: {error}", file=sys.stderr)
+            else:
+                revived.append(route.logical_alias or route.alias)
+    return revived
+
+
 def unregister(provider: str, pid: int, state_root_value: str | None) -> None:
     if not wire.presence_is_enabled():
         return

@@ -15,7 +15,7 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from cross_agent_chat.agy import HOOK_OPERATIONS as AGY_HOOK_OPERATIONS
-from cross_agent_chat.config_files import SettingsError
+from cross_agent_chat.config_files import SettingsError, _json_object
 from cross_agent_chat.grok import HOOK_OPERATIONS as GROK_HOOK_OPERATIONS
 from cross_agent_chat.native_helper import (
     NATIVE_BOOTSTRAP_MATCHER,
@@ -191,6 +191,17 @@ def _owned_hook_native_queue(value: object) -> bool:
     except ValueError:
         return False
     return bool(tokens) and tokens[0] == f"{NATIVE_QUEUE_ENV_VAR}={NATIVE_QUEUE_ENV_VALUE}"
+
+
+def codex_native_queue_installed(hooks_path: Path) -> bool:
+    """Whether Codex's own SessionStart hook turns the native queue on."""
+    try:
+        events = _json_object(hooks_path).get("hooks")
+    except SettingsError:
+        return False
+    groups = events.get("SessionStart") if isinstance(events, dict) else None
+    owned = [item for item in groups if _owned_hook(item)] if isinstance(groups, list) else []
+    return len(owned) == 1 and _owned_hook_native_queue(owned[0])
 
 
 def _hook_timeout(provider: str, event: str) -> int:

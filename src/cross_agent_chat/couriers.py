@@ -48,9 +48,11 @@ from cross_agent_chat.devin import DevinCurrentBoundary, DevinSubagentStore
 from cross_agent_chat.intents import DeliveryReceiptStore, IntentStatus, IntentStore
 from cross_agent_chat.native_helper import (
     NATIVE_QUEUE_BINARY_ENV_VAR,
+    NATIVE_QUEUE_ENV_VALUE,
     NATIVE_QUEUE_ENV_VAR,
     NativeHelperStore,
 )
+from cross_agent_chat.provider_config import codex_native_queue_installed
 
 ACCEPT_TIMEOUT_SECONDS: Final = (
     2 * AGENTS_TIMEOUT_SECONDS + DISCOVERY_TIMEOUT_SECONDS + SEND_TIMEOUT_SECONDS + 5.0
@@ -282,6 +284,17 @@ def _courier_lock_is_held(root: Path, route: Route) -> bool:
         os.close(descriptor)
 
 
+def courier_is_dead(root: Path, route: Route) -> bool:
+    """True only when this session's courier is proven gone: its lifetime lock is there and free."""
+    descriptor = _open_courier_lock(wire.courier_lock_path(root, route), os.O_RDWR)
+    if descriptor is None:
+        return False
+    try:
+        return _try_courier_lock(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _recorded_socket_identity(descriptor: int) -> tuple[int, int] | None:
     """Parse the (dev, ino) a courier recorded in its lock; None if absent.
 
@@ -450,6 +463,10 @@ def _spawn_courier(root: Path, route: Route) -> None:
             if key in os.environ
         }
         environment["CODEX_HOME"] = route.profile_root or ownership.recipient_profile_root("codex")
+        if codex_native_queue_installed(Path(environment["CODEX_HOME"]) / "hooks.json"):
+            # Set by the hook that starts a session, not by the broker that may start its
+            # courier again.
+            environment[NATIVE_QUEUE_ENV_VAR] = NATIVE_QUEUE_ENV_VALUE
         codex = str(owner_binary) if owner_binary is not None else shutil.which("codex")
         if codex is not None:
             with suppress(OSError):

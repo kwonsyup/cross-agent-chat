@@ -53,7 +53,7 @@ chat_status         tracking
 | `tracking` | What happened to a sent message. |
 | `envelope`, `receiving`, `sending` | Wrap, accept and send a message. |
 | `external`, `external_callback` | Owner-enrolled scripts and MCP clients. |
-| `tailnet_broker` | The one network listener; answers other Macs. |
+| `tailnet_broker` | The one network listener; answers other Macs, and starts dead couriers again. |
 | `mcp_server`, `cli` | The MCP tools and the commands. |
 | `mcp_update` | Moves an open session's tool server to a new version. |
 
